@@ -48,6 +48,14 @@ priv fn settings_update_detail(
             }
             update_rejection.clone()
         }
+        .Ready => {
+            if agent_error is .Some(text)
+                && std.text.starts_with(text, spaceman.runtime.UPDATE_FAILED_PREFIX)
+            {
+                return .Some(text.clone())
+            }
+            .None
+        }
         .NeedsReopen => {
             if agent_error is .Some(text)
                 && std.text.starts_with(text, spaceman.runtime.UPDATE_REOPEN_PREFIX)

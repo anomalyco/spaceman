@@ -2,8 +2,9 @@
 ///
 /// Cancelling after `RESTART_RESTORE_DEADLINE_SECS` (45 s) returns Spaceman to normal operation
 /// before the installer's 60 s wait expires instead of quitting later on unlock. Install & restart
-/// (`ExitIntent.Update`) uses the same deadline so a bundle is never swapped while a window is
-/// still parked. Zero capabilities, zero FFI, zero unsafe.
+/// (`ExitIntent.Update`) uses the same deadline so a bundle is never swapped while a reachable
+/// window is still parked (inaccessible ones stay saved in `parked-windows.json` for the next
+/// launch). Zero capabilities, zero FFI, zero unsafe.
 namespace spaceman.runtime
 
 /// Maximum time a `ctl restart` or Install & restart restore may retry before cancelling cleanly
@@ -105,6 +106,8 @@ priv fn agent_check_restart_deadline(mut agent: AppLoop, now: std.time.Instant) 
 }
 
 priv fn agent_finish_cancelled_restore(mut agent: AppLoop) needs { LoopHost } {
+    agent.next_restore_retry = .None
+    agent.inaccessible_restore_backoff = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
     worker_dispatch_finish_restore(mut agent.worker)
     agent.ui_dirty = true
     if !agent.pending_automatic_start {

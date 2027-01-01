@@ -1,0 +1,254 @@
+/// Regression tests for unreachable parked-window backoff, log/journal deduplication, and
+/// `restore_all_parked_outcome` separation of `failed` vs `inaccessible` (#968, upstream #1049).
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct InaccessibleRestoreSuite {
+}
+
+priv fn InaccessibleRestoreSuite.restore_write_count(
+    target: spaceman.PhysicalWindowId,
+) -> u64 needs { Backend.TestControl } {
+    fake_inspect_state { s =>
+        let count: u64 = 0
+        for (window, _) in s.restore_writes {
+            if window == target {
+                count += 1
+            }
+        }
+        count
+    }
+}
+
+priv fn InaccessibleRestoreSuite.restore_journal_count() -> u64 needs { Backend.TestControl } {
+    fake_inspect_state { s =>
+        let count: u64 = 0
+        for event in s.journal {
+            if event is .Restore {
+                count += 1
+            }
+        }
+        count
+    }
+}
+
+priv fn InaccessibleRestoreSuite.restore_log_count() -> u64 needs { Backend.TestControl } {
+    fake_inspect_state { s =>
+        let count: u64 = 0
+        for line in s.logs {
+            if std.text.starts_with(line, "restore: ") {
+                count += 1
+            }
+        }
+        count
+    }
+}
+
+test "inaccessible_restore: backs off exponentially and resets on space change or gesture" {
+    provide { Backend.Memory } {
+        let orphan = test_window(10)
+        let original = test_frame(100)
+        let parked = test_main_parked_frame(original)
+        fake_update_state { mut s =>
+            s.frames.insert(orphan, parked)
+            s.server_frames.insert(orphan, parked)
+        }
+        let runtime = test_runtime_with_parked([(orphan, original)])
+        let rescued = std.BTreeSet.new<u32>()
+
+        // First attempt hits refuted .Gone -> failure count 1 (1s delay), logged once.
+        fake_update_state { mut s => s.restore_outcomes.push(.Gone) }
+        assert (try recover_unowned_parked(mut runtime, mut rescued)) == .Ok(1)
+        assert InaccessibleRestoreSuite.restore_write_count(orphan) == 1
+        assert InaccessibleRestoreSuite.restore_log_count() == 1
+        assert runtime.inaccessible_since.contains(orphan)
+        assert runtime.inaccessible_restore_failures.get_cloned(orphan) == .Some(1u32)
+
+        // Subsequent retries wait 1, 2, 4, 8, 16, 32, 32 seconds and suppress repeat logs.
+        let expected_secs: Vec<u64> = [1, 2, 4, 8, 16, 32, 32]
+        let writes: u64 = 1
+        for secs in expected_secs {
+            Backend.TestControl.advance(spaceman.duration_from_ms(secs * 1_000 - 10))
+            assert (try recover_unowned_parked(mut runtime, mut rescued)) == .Ok(1)
+            assert InaccessibleRestoreSuite.restore_write_count(orphan) == writes
+
+            Backend.TestControl.advance(spaceman.duration_from_ms(10))
+            fake_update_state { mut s => s.restore_outcomes.push(.Gone) }
+            assert (try recover_unowned_parked(mut runtime, mut rescued)) == .Ok(1)
+            writes += 1
+            assert InaccessibleRestoreSuite.restore_write_count(orphan) == writes
+            assert InaccessibleRestoreSuite.restore_log_count() == 1
+        }
+
+        // A Space change at or after the last attempt clears the failure count and retries now.
+        let moved_at = Backend.now()
+        fake_update_state { mut s =>
+            s.space_changed_at = .Some(moved_at)
+            s.restore_outcomes.push(.Gone)
+        }
+        assert (try recover_unowned_parked(mut runtime, mut rescued)) == .Ok(1)
+        writes += 1
+        assert InaccessibleRestoreSuite.restore_write_count(orphan) == writes
+        assert runtime.inaccessible_restore_failures.get_cloned(orphan) == .Some(1u32)
+
+        // A gesture also resets backoff immediately; clear_inaccessible clears both maps.
+        Backend.TestControl.advance(spaceman.duration_from_ms(50))
+        let gesture_at = Backend.now()
+        fake_update_state { mut s =>
+            s.space_changed_at = .None
+            s.space_gesture_at = .Some(gesture_at)
+        }
+        assert (try recover_unowned_parked(mut runtime, mut rescued)) == .Ok(0)
+        assert !park_table_contains(runtime.parked, orphan)
+        assert !runtime.inaccessible_since.contains(orphan)
+        assert !runtime.inaccessible_restore_failures.contains(orphan)
+    }
+}
+
+test "inaccessible_restore: restore_all separates inaccessible from failed and deduplicates journal" {
+    provide { Backend.Memory } {
+        let reachable = test_window(20)
+        let cross_space = test_window(21)
+        let orig_a = test_frame(50)
+        let orig_b = test_frame(150)
+        fake_update_state { mut s =>
+            s.frames.insert(reachable, test_main_parked_frame(orig_a))
+            s.server_frames.insert(reachable, test_main_parked_frame(orig_a))
+            s.frames.insert(cross_space, test_main_parked_frame(orig_b))
+            s.server_frames.insert(cross_space, test_main_parked_frame(orig_b))
+            s.restore_outcomes.push(.Applied)
+            s.restore_outcomes.push(.Gone)
+        }
+        let runtime = test_runtime_with_parked([(reachable, orig_a), (cross_space, orig_b)])
+
+        // First pass restores `reachable` and leaves `cross_space` as inaccessible (not failed).
+        let first = runtime.execute(.RestoreAll { outputs: .Some(test_outputs()) })
+        assert first == .Some(.Restored { failed: 0, inaccessible: 1 })
+        assert !park_table_contains(runtime.parked, reachable)
+        assert park_table_contains(runtime.parked, cross_space)
+        assert InaccessibleRestoreSuite.restore_journal_count() == 1
+
+        // Identical repeat pass with the same already-inaccessible set does not spam the journal.
+        fake_update_state { mut s => s.restore_outcomes.push(.Gone) }
+        let second = runtime.execute(.RestoreAll { outputs: .Some(test_outputs()) })
+        assert second == .Some(.Restored { failed: 0, inaccessible: 1 })
+        assert InaccessibleRestoreSuite.restore_journal_count() == 1
+
+        // Once the window restores cleanly, the journal records the completion pass.
+        let third = runtime.execute(.RestoreAll { outputs: .Some(test_outputs()) })
+        assert third == .Some(.Restored { failed: 0, inaccessible: 0 })
+        assert !park_table_contains(runtime.parked, cross_space)
+        assert InaccessibleRestoreSuite.restore_journal_count() == 2
+    }
+}
+
+test "inaccessible_restore: restore_all counts unavailable, deferred, ax-blocked, and persist failure as failed" {
+    provide { Backend.Memory } {
+        let win = test_window(30)
+        let original = test_frame(100)
+        let parked = test_main_parked_frame(original)
+        fake_update_state { mut s =>
+            s.frames.insert(win, parked)
+            s.server_frames.insert(win, parked)
+        }
+        let runtime = test_runtime_with_parked([(win, original)])
+        // Even if previously marked inaccessible, a transient .Unavailable or .Deferred on this
+        // pass is counted as `failed`, not `inaccessible`, while keeping `inaccessible_since`.
+        runtime.inaccessible_since.insert(win, Backend.now())
+        fake_update_state { mut s => s.restore_outcomes.push(.Unavailable) }
+        assert restore_all_parked_outcome(mut runtime) == RestoreAllOutcome { failed: 1, inaccessible: 0 }
+        assert runtime.inaccessible_since.contains(win)
+
+        fake_update_state { mut s => s.restore_outcomes.push(.Deferred) }
+        assert restore_all_parked_outcome(mut runtime) == RestoreAllOutcome { failed: 1, inaccessible: 0 }
+        assert runtime.inaccessible_since.contains(win)
+
+        // Per-app AX-blocked .Unavailable (#1069) stays `failed`, never `inaccessible`.
+        fake_update_state { mut s =>
+            let _ = s.accessibility_blocked.insert(win.app)
+            s.restore_outcomes.push(.Unavailable)
+        }
+        assert restore_all_parked_outcome(mut runtime) == RestoreAllOutcome { failed: 1, inaccessible: 0 }
+
+        // If durable unpark persistence fails after .Applied, the entry rolls back and is `failed`.
+        fake_update_state { mut s =>
+            let _ = s.accessibility_blocked.remove(win.app)
+            s.fail_persist_parked = true
+        }
+        assert restore_all_parked_outcome(mut runtime) == RestoreAllOutcome { failed: 1, inaccessible: 0 }
+        assert park_table_contains(runtime.parked, win)
+    }
+}
+
+test "inaccessible_restore: unreadable window server and locked or asleep session never count as inaccessible" {
+    provide { Backend.Memory } {
+        let win = test_window(40)
+        let original = test_frame(100)
+        let parked = test_main_parked_frame(original)
+        let runtime = test_runtime_with_parked([(win, original)])
+
+        // Unreadable WindowServer (absent from single-window map and snapshot returns .None).
+        fake_update_state { mut s =>
+            s.server_snapshot_unavailable = true
+            s.restore_outcomes.push(.Gone)
+        }
+        assert restore_all_parked_outcome(mut runtime) == RestoreAllOutcome { failed: 1, inaccessible: 0 }
+        assert park_table_contains(runtime.parked, win)
+        assert !runtime.inaccessible_since.contains(win)
+
+        // Locked session with a listed window does not mark inaccessible and counts as failed.
+        fake_update_state { mut s =>
+            s.server_snapshot_unavailable = false
+            s.frames.insert(win, parked)
+            s.server_frames.insert(win, parked)
+            s.screen_locked = true
+            s.restore_outcomes.push(.Gone)
+        }
+        assert restore_all_parked_outcome(mut runtime) == RestoreAllOutcome { failed: 1, inaccessible: 0 }
+        assert !runtime.inaccessible_since.contains(win)
+
+        // Screen unlocks mid-pass (locked before, unlocked during confirm_gone and after): failed.
+        fake_update_state { mut s =>
+            s.screen_locked = false
+            s.screen_locked_queue = [true, false, false]
+            s.restore_outcomes.push(.Gone)
+        }
+        assert restore_all_parked_outcome(mut runtime) == RestoreAllOutcome { failed: 1, inaccessible: 0 }
+
+        // Screen locks mid-pass (unlocked before and during confirm_gone, locked after): failed.
+        fake_update_state { mut s =>
+            s.screen_locked = false
+            s.screen_locked_queue = [false, false, true]
+            s.restore_outcomes.push(.Gone)
+        }
+        assert restore_all_parked_outcome(mut runtime) == RestoreAllOutcome { failed: 1, inaccessible: 0 }
+
+        // Displays asleep: failed.
+        fake_update_state { mut s =>
+            s.screen_locked_queue = []
+            s.displays_asleep = true
+            s.restore_outcomes.push(.Gone)
+        }
+        assert restore_all_parked_outcome(mut runtime) == RestoreAllOutcome { failed: 1, inaccessible: 0 }
+    }
+}
+
+test "inaccessible_restore: unreadable window server never confirms unparked gone or starts grace" {
+    provide { Backend.Memory } {
+        let win = test_window(50)
+        let runtime = test_runtime()
+        fake_update_state { mut s => s.server_snapshot_unavailable = true }
+        assert confirm_gone_outcome(mut runtime, win, .None) == .Unreadable
+        assert !runtime.inaccessible_since.contains(win)
+
+        // When already tracked, an unreadable snapshot refreshes grace instead of expiring it.
+        let started = Backend.now()
+        runtime.inaccessible_since.insert(win, started)
+        runtime.inaccessible_checked.insert(win, started)
+        Backend.TestControl.advance(spaceman.duration_from_secs(INACCESSIBLE_GRACE_SECS + 5))
+        let later = Backend.now()
+        assert confirm_gone_outcome(mut runtime, win, .None) == .Unreadable
+        assert runtime.inaccessible_since.get_cloned(win) == .Some(later)
+        assert runtime.inaccessible_checked.get_cloned(win) == .Some(later)
+    }
+}

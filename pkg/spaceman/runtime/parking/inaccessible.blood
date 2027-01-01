@@ -1,6 +1,127 @@
 /// Accessibility-gone confirmation against WindowServer and process liveness.
 namespace spaceman.runtime
 
+/// Outcome of checking an Accessibility `Gone` report against the process and WindowServer.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum GoneCheck {
+    /// Process exited, WindowServer omitted the window, or an unparked window exhausted
+    /// `INACCESSIBLE_GRACE_SECS` while awake and unlocked.
+    Confirmed
+    /// A readable WindowServer still lists the window (and for a parked window, the session is
+    /// awake and unlocked, so it is in `inaccessible_since`).
+    Listed
+    /// WindowServer could not be read, or (for a parked window) displays are asleep or the screen
+    /// is locked.
+    Unreadable
+}
+
+/// Whether a window was already tracked in `inaccessible_since` before a refuted restore write.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum InaccessibleHistory {
+    Fresh
+    Repeat
+}
+
+priv fn clear_inaccessible(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) {
+    let _ = runtime.inaccessible_since.remove(window)
+    let _ = runtime.inaccessible_restore_failures.remove(window)
+}
+
+priv fn note_inaccessible_restore_failure(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    history: InaccessibleHistory,
+) {
+    let stale: Vec<spaceman.PhysicalWindowId> = []
+    runtime.inaccessible_restore_failures.for_each { candidate, _ =>
+        if !runtime.inaccessible_since.contains(candidate) {
+            stale.push(candidate)
+        }
+    }
+    for candidate in stale {
+        let _ = runtime.inaccessible_restore_failures.remove(candidate)
+    }
+    if !runtime.inaccessible_since.contains(window) {
+        return
+    }
+    let next: u32 = match history {
+        .Repeat => {
+            let current = runtime.inaccessible_restore_failures.get_cloned(window).unwrap_or(0u32)
+            std.u32.saturating_add(current, 1u32)
+        }
+        .Fresh => 1u32
+    }
+    runtime.inaccessible_restore_failures.insert(window, next)
+}
+
+/// Returns when a throttled restore retry for `window` becomes due again, or `.None` if it may run
+/// now. Only prior restore or summon attempts (`.Restoring`) throttle; a recent park write does
+/// not. Reachable windows wait `RESTORE_RETRY_INTERVAL_SECS`; `inaccessible_since` windows back off
+/// exponentially (`1s` to `INACCESSIBLE_RESTORE_RETRY_MAX_SECS`) and reset immediately when macOS
+/// reports a Space change or swipe gesture at or after the last attempt (#968).
+priv fn restore_retry_deadline(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    now: std.time.Instant,
+    space_changed_at: Option<std.time.Instant>,
+    space_gesture_at: Option<std.time.Instant>,
+) -> Option<std.time.Instant> {
+    let .Some(attempted_at) = park_table_last_restore_write(runtime.parked, window) else {
+        return .None
+    }
+    let changed = match space_changed_at {
+        .Some(at) => spaceman.instant_ge(at, attempted_at)
+        .None => false
+    }
+    let gestured = match space_gesture_at {
+        .Some(at) => spaceman.instant_ge(at, attempted_at)
+        .None => false
+    }
+    let space_moved = changed || gestured
+    let delay = if !runtime.inaccessible_since.contains(window) {
+        if space_moved {
+            return .None
+        }
+        spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+    } else {
+        if space_moved {
+            let _ = runtime.inaccessible_restore_failures.remove(window)
+            return .None
+        }
+        let count = runtime.inaccessible_restore_failures.get_cloned(window).unwrap_or(1u32)
+        let failures = if count < 1u32 { 1u32 } else { count }
+        let shift = std.num.min(failures - 1u32, 8u32)
+        let factor: u64 = 1u64
+        for _ in 0u32..shift {
+            factor = std.u64.saturating_mul(factor, 2u64)
+        }
+        let delay_secs = std.num.min(
+            std.u64.saturating_mul(RESTORE_RETRY_INTERVAL_SECS, factor),
+            INACCESSIBLE_RESTORE_RETRY_MAX_SECS,
+        )
+        spaceman.duration_from_secs(delay_secs)
+    }
+    if spaceman.duration_lt(spaceman.elapsed_since(attempted_at, now), delay) {
+        .Some(spaceman.instant_add(attempted_at, delay))
+    } else {
+        .None
+    }
+}
+
+/// Whether a restore retry for `window` is still waiting on its throttle.
+priv fn restore_retry_throttled(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    now: std.time.Instant,
+    space_changed_at: Option<std.time.Instant>,
+    space_gesture_at: Option<std.time.Instant>,
+) -> bool {
+    restore_retry_deadline(mut runtime, window, now, space_changed_at, space_gesture_at).is_some()
+}
+
 /// Whether an Accessibility "gone" for `window` is real: the window server no
 /// longer lists it, its process exited, or Accessibility has failed to find it
 /// for `INACCESSIBLE_GRACE_SECS` of continuous checks while a display is awake
@@ -24,10 +145,18 @@ priv fn confirm_gone_with(
     window: spaceman.PhysicalWindowId,
     server_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
 ) -> bool needs { Backend } {
+    confirm_gone_outcome(mut runtime, window, server_frames) == .Confirmed
+}
+
+priv fn confirm_gone_outcome(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    server_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> GoneCheck needs { Backend } {
     if !Backend.is_process_running(window.app) {
-        let _ = runtime.inaccessible_since.remove(window)
+        clear_inaccessible(mut runtime, window)
         let _ = runtime.inaccessible_checked.remove(window)
-        return true
+        return .Confirmed
     }
     let session_unavailable = Backend.displays_asleep() || Backend.screen_locked()
     let server_unreadable = false
@@ -50,13 +179,13 @@ priv fn confirm_gone_with(
         }
     }
     if missing_from_server {
-        let _ = runtime.inaccessible_since.remove(window)
+        clear_inaccessible(mut runtime, window)
         let _ = runtime.inaccessible_checked.remove(window)
-        return true
+        return .Confirmed
     }
     if park_table_contains(runtime.parked, window) {
         if session_unavailable || server_unreadable {
-            return false
+            return .Unreadable
         }
         if !runtime.inaccessible_since.contains(window) {
             Backend.log(
@@ -65,7 +194,15 @@ priv fn confirm_gone_with(
             let now = Backend.now()
             runtime.inaccessible_since.insert(window, now)
         }
-        return false
+        return .Listed
+    }
+    if server_unreadable {
+        if runtime.inaccessible_since.contains(window) {
+            let now = Backend.now()
+            runtime.inaccessible_since.insert(window, now)
+            runtime.inaccessible_checked.insert(window, now)
+        }
+        return .Unreadable
     }
     let now = Backend.now()
     let since = match runtime.inaccessible_since.get_cloned(window) {
@@ -93,21 +230,21 @@ priv fn confirm_gone_with(
         .Some(at) => !spaceman.duration_le(spaceman.elapsed_since(at, now), grace)
         .None => false
     }
-    if unchecked_gap || session_unavailable || server_unreadable {
+    if unchecked_gap || session_unavailable {
         // Asleep or locked, Accessibility misses windows that are still there;
         // a background wake must not run out the grace (#739), nor a grace left
         // over from a brief earlier wake (#961). It restarts once a display is
         // awake and unlocked to recheck.
         runtime.inaccessible_since.insert(window, now)
-        return false
+        return .Listed
     }
     if spaceman.duration_lt(spaceman.elapsed_since(since, now), grace) {
-        return false
+        return .Listed
     }
     Backend.log(
         "forgetting $window: inaccessible for ${INACCESSIBLE_GRACE_SECS}s although the window server lists it",
     )
-    let _ = runtime.inaccessible_since.remove(window)
+    clear_inaccessible(mut runtime, window)
     let _ = runtime.inaccessible_checked.remove(window)
-    true
+    .Confirmed
 }

@@ -2009,7 +2009,7 @@ test "layout: undoing an arrangement puts every window back and forgets it" {
         assert (fake_inspect_state { s => s.frames.clone() }) != originals
 
         let result = runtime.execute(.UndoArrangement { outputs: .Some(test_outputs()) })
-        assert result == .Some(.Restored { failed: 0 })
+        assert result == .Some(.Restored { failed: 0, inaccessible: 0 })
 
         assert (fake_inspect_state { s => s.frames.clone() }) == originals
         assert park_table_is_empty(runtime.parked)
@@ -2026,7 +2026,7 @@ test "layout: undoing an arrangement puts every window back and forgets it" {
         assert runtime.take_undo_kept() == .None
 
         let again = runtime.execute(.UndoArrangement { outputs: .Some(test_outputs()) })
-        assert again == .Some(.Restored { failed: 0 })
+        assert again == .Some(.Restored { failed: 0, inaccessible: 0 })
         assert (fake_inspect_state { s => s.frames.clone() }) == originals
         assert runtime.take_undo_kept() == .None
     }
@@ -2042,7 +2042,7 @@ test "layout: undo arrangement reports windows that kept their tiled size" {
 
         fake_update_state { mut s => s.managed_outcome = .Some(.Constrained) }
         let result = runtime.execute(.UndoArrangement { outputs: .Some(test_outputs()) })
-        assert result == .Some(.Restored { failed: 0 })
+        assert result == .Some(.Restored { failed: 0, inaccessible: 0 })
 
         let .Some(kept) = runtime.take_undo_kept() else {
             assert false

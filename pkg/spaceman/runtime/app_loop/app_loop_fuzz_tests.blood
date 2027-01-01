@@ -191,7 +191,11 @@ priv fn AppLoopFuzz.build_result(
                 .FailRestore => 1
                 .Random => if tape.pick(3) == 0 { 1 } else { 0 }
             }
-            .Restored { failed }
+            let inaccessible: u64 = match mode {
+                .Clean | .FailRestore => 0
+                .Random => if tape.pick(4) == 0 { 1 } else { 0 }
+            }
+            .Restored { failed, inaccessible }
         }
         .Inventory => .Inventory { inventory: spaceman.OnboardingPlan.Inventory.default() }
         .Debug => .Debug { snapshot: .None }

@@ -421,7 +421,7 @@ extern "C" {
 #define SM_SETTINGS_UPDATE_CHECKING      3u
 #define SM_SETTINGS_UPDATE_UP_TO_DATE    4u
 #define SM_SETTINGS_UPDATE_DOWNLOADING   5u
-#define SM_SETTINGS_UPDATE_READY         6u  /* requires update_version */
+#define SM_SETTINGS_UPDATE_READY         6u  /* requires update_version; optional update_detail */
 #define SM_SETTINGS_UPDATE_DOWNLOAD      7u  /* requires update_version */
 #define SM_SETTINGS_UPDATE_INSTALLING    8u
 #define SM_SETTINGS_UPDATE_NEEDS_REOPEN  9u  /* requires update_version; optional update_detail */

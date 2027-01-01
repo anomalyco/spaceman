@@ -30,12 +30,15 @@ priv fn app_loop_select_timer_tolerance(input: TimerToleranceInput) -> std.time.
 
 priv fn agent_timer_tolerance_input(agent: AppLoop) -> TimerToleranceInput {
     let now = agent.last_tick_now
+    let paused_inaccessible_backoff = agent.exit_intent.is_none()
+        && !worker_dispatch_is_busy(agent.worker)
+        && worker_dispatch_is_restoring(agent.worker)
+        && app_loop_is_inaccessible_backoff(agent.inaccessible_restore_backoff)
     let restore_or_exit = worker_dispatch_is_busy(agent.worker)
-        || worker_dispatch_is_restoring_or_pending(agent.worker)
+        || (worker_dispatch_is_restoring_or_pending(agent.worker) && !paused_inaccessible_backoff)
         || agent.exit_intent.is_some()
         || agent.pending_restart.is_some()
         || agent.pending_quit.is_some()
-        || agent.next_restore_retry.is_some()
     let automatic_interactive = if agent.automatic {
         let overlay = agent.input.overlay_hold()
         let opening_active = match agent.opening_until {

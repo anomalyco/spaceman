@@ -144,6 +144,18 @@ priv fn move_tiled_to(
     )
 }
 
+priv fn DisplayWatch.same_identities(left: [DisplayOutput], right: [DisplayOutput]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left[i].id != right[i].id || left[i].frame != right[i].frame {
+            return false
+        }
+    }
+    true
+}
+
 /// Record the current displays. When they differ from the last ones, every
 /// parked window is due a re-park against them.
 priv fn runtime_note_outputs(
@@ -152,11 +164,7 @@ priv fn runtime_note_outputs(
 ) needs { Backend } {
     let first_seen = runtime.displays.known.is_none()
     let changed = match runtime.displays.known {
-        .Some(known) => {
-            let known_frames = known.frames()
-            let current_frames = outputs.frames()
-            !std.slice.eq(known_frames.view_of(), current_frames.view_of())
-        }
+        .Some(known) => !DisplayWatch.same_identities(known.displays(), outputs.displays())
         .None => false
     }
     let display_gaps_changed = runtime.config.has_display_gaps()
@@ -681,8 +689,8 @@ priv fn recovery_target(
 
 /// Pure recovery target for a parked window entering a live workspace.
 ///
-/// When a parked float's recorded display is unplugged (or absent after
-/// restart and off every connected display), or when an oversized float's
+/// When a parked window's recorded display is unplugged (or absent after
+/// restart and off every connected display), or when an oversized window's
 /// center lies outside every connected display, clamps onto its owning
 /// workspace's current display (`output_for`) without mutating `runtime.parked`
 /// or breaking #628 batching. Pause/quit (`restore_all`), unowned, and

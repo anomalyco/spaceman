@@ -75,6 +75,47 @@ test "selector_for_names_main_secondary_and_every_further_display_by_id" {
     assert selectors == expected
 }
 
+test "selector_for_and_selector_at_distinguish_duplicate_display_ids" {
+    let distinct_frames = DisplaysParitySuite.build([
+        DisplaysParitySuite.display("built-in", "Built-in", 0, 0, .Main),
+        DisplaysParitySuite.display("dup-id", "External", 100, 0, .Extra),
+        DisplaysParitySuite.display("dup-id", "External", 200, 0, .Extra),
+    ])
+    let raw = distinct_frames.displays()
+    assert distinct_frames.selector_for(raw[0]) == .Main
+    assert distinct_frames.selector_for(raw[1]) == .Secondary
+    assert distinct_frames.selector_for(raw[2]) == .Preferred("dup-id")
+
+    // Completely identical duplicate-ID displays are still distinguished by index.
+    let identical = DisplaysParitySuite.build([
+        DisplaysParitySuite.display("built-in", "Built-in", 0, 0, .Main),
+        DisplaysParitySuite.display("dup-id", "External", 100, 0, .Extra),
+        DisplaysParitySuite.display("dup-id", "External", 100, 0, .Extra),
+    ])
+    assert identical.selector_at(0) == .Main
+    assert identical.selector_at(1) == .Secondary
+    assert identical.selector_at(2) == .Preferred("dup-id")
+}
+
+test "note_outputs_detects_id_only_monitor_swap_with_identical_geometry" {
+    provide { Backend.Memory } {
+        let before = test_outputs()
+        let swapped_list = std.slice.to_vec(before.displays())
+        let secondary_frame = swapped_list[1].frame
+        swapped_list[1].id = "replacement-secondary-id"
+        let after = DisplaysParitySuite.build(move swapped_list)
+
+        let hidden = test_window(10)
+        let runtime = test_runtime_with_parked([(hidden, test_frame(50))])
+        runtime_note_outputs(mut runtime, before)
+        assert park_table_awaiting_display(runtime.parked).is_empty()
+
+        runtime_note_outputs(mut runtime, after)
+        assert park_table_awaiting_display(runtime.parked) == [hidden]
+        assert std.slice.to_vec(display_watch_lost_displays(runtime.displays)) == [secondary_frame]
+    }
+}
+
 test "label_tells_same_named_displays_apart_by_position" {
     let outputs = DisplaysParitySuite.build([
         DisplaysParitySuite.display("built-in", "Built-in Retina Display", 0, 0, .Main),

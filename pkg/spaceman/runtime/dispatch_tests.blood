@@ -432,7 +432,7 @@ test "dispatch: restoration and stop do not require display outputs" {
     provide { Backend.Memory } {
         let runtime = DispatchSuite.fixture()
         let restored = runtime.execute(.RestoreAll { outputs: .None })
-        assert restored is .Some(.Restored { failed: 0 })
+        assert restored is .Some(.Restored { failed: 0, inaccessible: 0 })
         assert runtime.execute(.Stop).is_none()
     }
 }

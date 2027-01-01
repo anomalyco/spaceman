@@ -179,7 +179,7 @@ priv fn plan_park(
                     && Backend.onscreen_window_frames() is .Some(onscreen)
                     && !onscreen.contains(window.window_id)
                 {
-                    let _ = runtime.inaccessible_since.remove(window)
+                    clear_inaccessible(mut runtime, window)
                     let _ = runtime.inaccessible_checked.remove(window)
                     let off_desktop = match runtime.omitted_windows.get_cloned(window) {
                         .Some(omission) => omission_is_off_desktop(omission)

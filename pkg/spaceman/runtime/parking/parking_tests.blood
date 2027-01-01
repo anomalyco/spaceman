@@ -1404,7 +1404,8 @@ test "parking: cycle keeps inactive unparked binding when window server snapshot
 
         let _ = try cycle_workspace(mut runtime, outputs.clone())
         assert runtime.workspaces.workspace_of(win) == .Some(hidden)
-        assert runtime.inaccessible_since.contains(win)
+        // An unreadable WindowServer does not start inaccessible_since grace (#1049).
+        assert !runtime.inaccessible_since.contains(win)
 
         // Repeated checks past INACCESSIBLE_GRACE_SECS still keep the binding while unreadable.
         for _ in 0u64..(INACCESSIBLE_GRACE_SECS + 2) {

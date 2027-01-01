@@ -5,15 +5,14 @@ native AppKit and Accessibility (AX) integration for macOS 15+ on Apple silicon.
 
 > **This is the `blood` branch (beta).** Looking for Rust Spaceman? See the
 > [`dev` branch](https://github.com/anomalyco/spaceman/tree/dev). Beta downloads and status live at
-> [anoma.ly/spaceman/blood](https://anoma.ly/spaceman/blood/); until the first signed beta is
-> published, build from source below.
+> [anoma.ly/spaceman/blood](https://anoma.ly/spaceman/blood/).
 
 > **Before running:** disable other tiling window managers (such as AeroSpace, yabai, or Amethyst)
 > so they do not fight over window frames, and keep Spaceman's Application Support directory intact
 > while windows are parked (it holds `parked-windows.json` recovery frames).
 
 Based on frozen Rust oracle `anomalyco/spaceman` `611e2519` (`0.3.11`), plus intentionally ported
-upstream fixes through `#1042` (`0b2df7cf`).
+upstream fixes through `#1042` (`0b2df7cf`) and selected later fixes (see `docs/plan.md` section 7).
 
 ## Build from Source
 

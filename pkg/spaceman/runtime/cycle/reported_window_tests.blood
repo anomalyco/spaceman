@@ -3491,7 +3491,10 @@ priv fn ReportedWindowSuite.resize_pause(
         }
     }
     match runtime.execute(.RestoreAll { outputs: .Some(test_single_output()) }) {
-        .Some(.Restored { failed }) => assert failed == 0
+        .Some(.Restored { failed, inaccessible }) => {
+            assert failed == 0
+            assert inaccessible == 0
+        }
         _ => assert false
     }
     Backend.TestControl.set_mouse_down(.Off)

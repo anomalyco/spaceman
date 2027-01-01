@@ -2720,7 +2720,8 @@ test "native settings decode validates all update statuses, channels, and opt_st
             settings_test_encode_update(.Checking, .Some(.Beta), .None),
             settings_test_encode_update(.UpToDate, .Some(.Beta), .None),
             settings_test_encode_update(.Downloading, .Some(.Beta), .None),
-            settings_test_encode_update(.Ready { version: "0.4.0-beta.2" }, .Some(.Beta), .Some("normalized-away")),
+            settings_test_encode_update(.Ready { version: "0.4.0-beta.2" }, .Some(.Beta), .None),
+            settings_test_encode_update(.Ready { version: "0.4.0-beta.2" }, .Some(.Beta), .Some("Update failed: boom")),
             settings_test_encode_update(.Switch { channel: "stable", version: "0.4.0" }, .Some(.Beta), .None),
             settings_test_encode_update(.Download { version: "0.4.0-beta.2" }, .Some(.Beta), .None),
             settings_test_encode_update(.Installing, .Some(.Beta), .None),
@@ -2780,7 +2781,7 @@ test "native settings decode validates all update statuses, channels, and opt_st
             native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_IDLE, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0"), .None),
             native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_IDLE, SM_SETTINGS_CHANNEL_BETA, .None, .Some("boom")),
             native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_IDLE, SM_SETTINGS_CHANNEL_BETA, .None, .Some("")),
-            native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_READY, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0"), .Some("boom")),
+            native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_DOWNLOAD, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0"), .Some("boom")),
             native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_SWITCH, SM_SETTINGS_CHANNEL_BETA, .None, .Some("stable")),
             native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_SWITCH, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0"), .None),
         ]

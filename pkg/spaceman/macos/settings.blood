@@ -495,7 +495,7 @@ priv fn settings_write_update(
         .Checking => (SM_SETTINGS_UPDATE_CHECKING, .None, .None)
         .UpToDate => (SM_SETTINGS_UPDATE_UP_TO_DATE, .None, .None)
         .Downloading => (SM_SETTINGS_UPDATE_DOWNLOADING, .None, .None)
-        .Ready { version } => (SM_SETTINGS_UPDATE_READY, .Some(version.clone()), .None)
+        .Ready { version } => (SM_SETTINGS_UPDATE_READY, .Some(version.clone()), detail.clone())
         .Switch { channel: target_channel, version } =>
             (SM_SETTINGS_UPDATE_SWITCH, .Some(version.clone()), .Some(target_channel.clone()))
         .Download { version } => (SM_SETTINGS_UPDATE_DOWNLOAD, .Some(version.clone()), .None)

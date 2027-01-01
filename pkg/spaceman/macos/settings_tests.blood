@@ -844,8 +844,19 @@ test "settings_encode_all_update_statuses_channels_and_detail_normalization" {
         SM_SETTINGS_UPDATE_DOWNLOADING, SM_SETTINGS_CHANNEL_BETA, .None, .None,
     )?
     settings_test_expect_update(
-        settings_test_encode_update(.Ready { version: "0.4.0-beta.2" }, .Some(.Beta), .Some("ignored")),
+        settings_test_encode_update(.Ready { version: "0.4.0-beta.2" }, .Some(.Beta), .None),
         SM_SETTINGS_UPDATE_READY, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0-beta.2"), .None,
+    )?
+    settings_test_expect_update(
+        settings_test_encode_update(
+            .Ready { version: "0.4.0-beta.2" },
+            .Some(.Beta),
+            .Some("Update failed: windows did not finish restoring"),
+        ),
+        SM_SETTINGS_UPDATE_READY,
+        SM_SETTINGS_CHANNEL_BETA,
+        .Some("0.4.0-beta.2"),
+        .Some("Update failed: windows did not finish restoring"),
     )?
     settings_test_expect_update(
         settings_test_encode_update(

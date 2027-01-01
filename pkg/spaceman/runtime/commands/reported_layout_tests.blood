@@ -885,7 +885,7 @@ priv fn ReportedLayoutSuite.drop_pause(
     }
     gesture_tracker_clear(mut tracker)
     let restored = runtime.execute(.RestoreAll { outputs: .Some(test_single_output()) })
-    assert restored == .Some(.Restored { failed: 0 })
+    assert restored == .Some(.Restored { failed: 0, inaccessible: 0 })
     Backend.TestControl.set_mouse_down(.Off)
     assert gesture_tracker_finish(mut tracker, { _ => .Some(moved) }, .Some(over)).is_none()
     (

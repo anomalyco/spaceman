@@ -18,7 +18,17 @@ priv struct JournalState {
     /// unchecked-gap `clear_pending()` guard.
     priv force_check: bool
     priv observation: Option<spaceman.NativeObservation>
+    /// Parked windows left behind by the previous `RestoreAll` when every remaining failure was
+    /// cross-Space inaccessible, suppressing repeat spam (#968).
+    priv last_restore_all_inaccessible: Option<std.BTreeSet<spaceman.PhysicalWindowId>>
     priv tracker: spaceman.Anomaly.Tracker
+}
+
+/// Whether every parked window entering `RestoreAll` was already in `inaccessible_since`.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum PriorInaccessible {
+    All
+    SomeReachable
 }
 
 priv fn journal_state_default() -> JournalState {
@@ -28,6 +38,7 @@ priv fn journal_state_default() -> JournalState {
         last_check: .None
         force_check: false
         observation: .None
+        last_restore_all_inaccessible: .None
         tracker: spaceman.Anomaly.Tracker.default()
     }
 }
@@ -88,6 +99,35 @@ priv fn runtime_journal_restore(
             failed
         },
     )
+}
+
+/// Journals a `RestoreAll` pass, skipping repeated passes where nothing was restored or newly
+/// failed and the exact same already-inaccessible set remains parked (#968).
+priv fn runtime_journal_restore_all(
+    mut runtime: WorkspaceRuntime,
+    requested: u64,
+    failed: u64,
+    inaccessible: u64,
+    prior: PriorInaccessible,
+) needs { Backend } {
+    let current: Option<std.BTreeSet<spaceman.PhysicalWindowId>> =
+        if failed == 0 && inaccessible > 0 {
+            let set = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+            for window in park_table_keys(runtime.parked) {
+                let _ = set.insert(window)
+            }
+            .Some(move set)
+        } else {
+            .None
+        }
+    let unchanged = current.is_some()
+        && inaccessible == requested
+        && prior is .All
+        && runtime.journal.last_restore_all_inaccessible == current
+    runtime.journal.last_restore_all_inaccessible = move current
+    if !unchanged {
+        runtime_journal_restore(mut runtime, "restore all", requested, failed + inaccessible)
+    }
 }
 
 /// The user noticed something wrong. Mark the moment with a full snapshot of what the screen held

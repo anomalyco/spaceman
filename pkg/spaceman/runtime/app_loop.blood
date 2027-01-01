@@ -86,6 +86,8 @@ pub struct AppLoop {
     priv pending_restart: Option<PendingRestart>
     priv pending_quit: Option<PendingQuit>
     priv next_restore_retry: Option<std.time.Instant>
+    /// Next delay for paused retries when only inaccessible parked windows remain (#968).
+    priv inaccessible_restore_backoff: std.time.Duration
     priv active_workspaces: Vec<spaceman.WorkspaceId>
     /// Last non-empty workspace snapshot emitted or compared for distributed notifications (#1076).
     priv last_workspace_snapshot: Option<WorkspaceChange.Snapshot>
@@ -287,6 +289,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         pending_restart: .None
         pending_quit: .None
         next_restore_retry: .None
+        inaccessible_restore_backoff: spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
         active_workspaces: scope.initial_workspaces()
         last_workspace_snapshot: .None
         last_error: move hotkey_error
@@ -423,6 +426,7 @@ pub fn AppLoop.tick(mut agent: AppLoop) -> TickOutcome needs { LoopHost, spacema
     agent_tick_command_tab(mut agent)
     agent_tick_scrub(mut agent)
 
+    agent_maybe_reset_inaccessible_restore_backoff(mut agent)
     let retry_due = match agent.next_restore_retry {
         .Some(retry) => spaceman.instant_ge(LoopHost.now(), retry)
         .None => false
@@ -558,6 +562,8 @@ priv fn agent_drain_results(
                 agent.session_lock_noted = false
                 agent.pending_session_lock_at = .None
                 agent.next_restore_retry = .None
+                agent.inaccessible_restore_backoff =
+                    spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
                 agent_fail_pending_debug(mut agent, "Worker stopped unexpectedly")
                 agent_fail_pending_state(mut agent, "Worker stopped unexpectedly")
                 agent.ui_dirty = true
@@ -624,57 +630,9 @@ priv fn agent_drain_results(
                     LoopHost.invalidate_events()
                 }
             }
-            .Restored { failed } => {
-                if worker_dispatch_is_cancelling_restore(agent.worker) {
-                    agent_finish_cancelled_restore(mut agent)
-                } else if failed == 0 {
-                    agent.next_restore_retry = .None
-                    if agent.exit_intent == .Some(.Update) {
-                        // Every parked window is back on screen: only now may the bundle be
-                        // swapped and Spaceman relaunch into it.
-                        match try LoopHost.updater_install() {
-                            .Ok(.Installed { version }) => {
-                                agent_sync_paused_after_update(agent, version)
-                                LoopHost.log("update $version installed; relaunching")
-                                worker_dispatch_stop()
-                                LoopHost.allow_next_termination()
-                                return .Some(.Quit)
-                            }
-                            .Ok(.NeedsReopen { version, error }) => {
-                                agent_sync_paused_after_update(agent, version)
-                                LoopHost.log(
-                                    "update $version installed; manual reopen required: $error",
-                                )
-                                let message =
-                                    "${UPDATE_REOPEN_PREFIX}Spaceman $version is installed; quit and reopen Spaceman ($error)"
-                                agent_finish_update_without_exit(mut agent, message, .StayPaused)
-                            }
-                            .Err(error) => {
-                                LoopHost.clear_paused_after_update()
-                                agent_update_failed(mut agent, error.message)
-                            }
-                        }
-                    } else if agent.exit_intent == .Some(.Terminate) {
-                        LoopHost.updater_install_on_quit()
-                        worker_dispatch_stop()
-                        return .Some(.TerminateAppKit)
-                    } else if agent.exit_intent.is_some() {
-                        LoopHost.updater_install_on_quit()
-                        worker_dispatch_stop()
-                        LoopHost.allow_next_termination()
-                        return .Some(.Quit)
-                    } else {
-                        worker_dispatch_finish_restore(mut agent.worker)
-                        LoopHost.set_status_text(agent_paused_status(agent))
-                        agent.ui_dirty = true
-                    }
-                } else {
-                    worker_dispatch_defer_restore_retry(mut agent.worker)
-                    agent.next_restore_retry = .Some(spaceman.instant_add(
-                        LoopHost.now(),
-                        spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS),
-                    ))
-                    LoopHost.set_status_text("Restoring windows \u{00b7} $failed failed")
+            .Restored { failed, inaccessible } => {
+                if agent_handle_restored(mut agent, failed, inaccessible) is .Some(outcome) {
+                    return .Some(outcome)
                 }
                 if LoopHost.has_state_subscribers() {
                     agent.state_stream.dirty = true
@@ -927,6 +885,8 @@ priv fn agent_stop_automatic_and_restore(
     kind: RestoreKind,
 ) needs { LoopHost, spaceman.InputPort } {
     agent_stop_automatic(mut agent)
+    agent.next_restore_retry = .None
+    agent.inaccessible_restore_backoff = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
     worker_dispatch_request_restore(mut agent.worker, kind)
 }
 
@@ -944,19 +904,29 @@ priv fn agent_sync_paused_after_update(agent: AppLoop, version: str) needs { Loo
     }
 }
 
-/// Leaves `ExitIntent.Update` without exiting after parked windows have restored, recording
-/// `message` and optionally resuming automatic tiling.
+/// Leaves `ExitIntent.Update` without exiting after reachable parked windows have restored,
+/// recording `message` and optionally resuming automatic tiling. When staying paused with
+/// inaccessible windows left, keeps the restore retry scheduled instead of dropping to idle.
 priv fn agent_finish_update_without_exit(
     mut agent: AppLoop,
     message: str,
     resume: ResumePolicy,
+    inaccessible: u64,
 ) needs { LoopHost } {
-    worker_dispatch_finish_restore(mut agent.worker)
-    agent.next_restore_retry = .None
     agent.exit_intent = .None
     agent.pending_restart = .None
     let was_resume = std.mem.replace(mut agent.resume_after_update, false)
     let should_resume = was_resume && (resume is .Resume)
+    let base = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+    if inaccessible > 0 && !should_resume {
+        agent.inaccessible_restore_backoff = app_loop_next_inaccessible_backoff(base)
+        worker_dispatch_defer_restore_retry(mut agent.worker)
+        agent.next_restore_retry = .Some(spaceman.instant_add(LoopHost.now(), base))
+    } else {
+        agent.next_restore_retry = .None
+        agent.inaccessible_restore_backoff = base
+        worker_dispatch_finish_restore(mut agent.worker)
+    }
     agent.last_error = .Some(message.clone())
     agent.ui_dirty = true
     LoopHost.set_status_text(message)
