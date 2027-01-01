@@ -354,7 +354,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
 }
 
 /// Keeps explicit switch failure toasts concise, title-free, and free of filesystem paths or raw
-/// window/slot IDs. Returns `.None` for the harmless `"No previous workspace"` no-op.
+/// window, slot, or display IDs. Returns `.None` for the harmless `"No previous workspace"` no-op.
 priv fn app_loop_switch_failure_toast(message: str) -> Option<str> {
     if message == "No previous workspace" {
         return .None
@@ -363,6 +363,7 @@ priv fn app_loop_switch_failure_toast(message: str) -> Option<str> {
         && !message.contains("/")
         && !message.contains("\n")
         && !message.contains(" has no ")
+        && !message.contains(" is not on display ")
     {
         .Some(message.clone())
     } else {
@@ -710,6 +711,9 @@ priv fn agent_handle_automatic_status(
     }
     let status_text = status_worker_update(mut agent.last_error, retention, summary)
     let now = LoopHost.now()
+    if result is .Err(error) && status_error_observed_desk(error) {
+        agent.last_refresh = now
+    }
     let is_cancelled = result is .Err(.Cancelled)
     if is_cancelled {
         // Re-arm the #770 retile if an activation or Space change cancelled it before it bound the

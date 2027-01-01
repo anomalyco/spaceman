@@ -87,6 +87,7 @@ pub enum WorkerAction {
         workspace: WorkspaceId
         target: Option<SwitchWindowTarget>
         origin: SwitchOrigin
+        display: Option<str> = .None
     }
     /// Pointer-initiated workspace selection (skips mouse-follows-focus warping).
     SelectWorkspace { workspace: WorkspaceId }
@@ -97,6 +98,7 @@ pub enum WorkerAction {
     MoveFocused { workspace: WorkspaceId }
     MoveFocusedFollow { workspace: WorkspaceId }
     MoveFocusedStep { step: WorkspaceStep, follow: FollowMode }
+    MoveWindow { window_id: u32, workspace: WorkspaceId, display: Option<str> = .None }
     MoveApp { bundle_id: str, workspace: WorkspaceId }
     MoveTab { target: WorkspaceId, follow: FollowMode }
     CycleFocus
@@ -164,6 +166,8 @@ pub fn WorkerAction.queued_acknowledgement(action: WorkerAction) -> str {
             .Follow => "move ${step.to_str()} and follow queued"
             .Stay => "move ${step.to_str()} queued"
         }
+        .MoveWindow { window_id, workspace, .. } =>
+            "move window $window_id to workspace ${workspace.to_str()} queued"
         .MoveApp { workspace, .. } => "move app to workspace ${workspace.to_str()} queued"
         .MoveTab { target, follow } => match follow {
             .Stay => "move tab to workspace ${target.to_str()} queued"

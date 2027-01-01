@@ -24,6 +24,7 @@ priv fn DispatchSuite.actions() -> Vec<spaceman.WorkerAction> {
         .WorkspaceBackAndForth,
         .MoveWorkspaceToDisplay { target: .Next },
         .MoveFocused { workspace: test_ws(6) },
+        .MoveWindow { window_id: 20, workspace: test_ws(6) },
         .MoveApp { bundle_id: "com.example.Test", workspace: test_ws(6) },
         .CycleFocus,
         .CycleFocusPrevious,
@@ -81,6 +82,8 @@ priv fn DispatchSuite.run_direct_action(
         .MoveWorkspaceToDisplay { target } =>
             try move_workspace_to_display(mut runtime, move target, move outputs)
         .MoveFocused { workspace } => try move_focused(mut runtime, workspace, move outputs)
+        .MoveWindow { window_id, workspace, display } =>
+            try move_window_by_id(mut runtime, window_id, workspace, move display, move outputs)
         .MoveApp { bundle_id, workspace } =>
             try move_app(mut runtime, bundle_id, workspace, move outputs)
         .CycleFocus => try cycle_focus(mut runtime, move outputs)
@@ -375,6 +378,7 @@ test "dispatch: control acknowledgements name each queued action" {
         "workspace back-and-forth queued",
         "move workspace to display queued",
         "move to workspace 6 queued",
+        "move window 20 to workspace 6 queued",
         "move app to workspace 6 queued",
         "focus cycle queued",
         "reverse focus cycle queued",

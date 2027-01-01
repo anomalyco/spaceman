@@ -175,6 +175,8 @@ test "ctl_help_describes_restart_as_exit_without_relaunch" {
     let help = ctl_help("spaceman")
     assert help.contains("  state                      Print live displays, workspaces, windows, and focus JSON")
     assert help.contains("  subscribe                  Stream state JSON snapshots as newline-delimited JSON")
+    assert help.contains("  switch-target <workspace> [--slot <id> | --window <id> | --display <id>]")
+    assert help.contains("  move-window --window <id> <ws> [--display <id>]")
 }
 
 test "every_lab_feature_round_trips_through_cli_config" {

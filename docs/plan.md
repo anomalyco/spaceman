@@ -628,3 +628,13 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   in 12 pt regular SF Mono (vertically centered in the 16 pt template image) and numbers-only mode
   in monospaced menu-bar-sized system font so labels stay fixed-width across letters and digits.
   No new `config.toml` keys are added.
+- **Control-socket `move-window` and `switch-target --display` (`#927`):** `spaceman ctl
+  move-window --window ID WORKSPACE [--display ID]` (options in any order) moves one managed window
+  by `window_id` without switching any display, warping the pointer, or taking keyboard focus,
+  except handing focus to a remaining visible window when parking a focused window off-screen (still
+  without moving the pointer; no `--follow` in v1; refuses unknown flags before connecting), and
+  `spaceman ctl switch-target
+  WORKSPACE --display ID` shows that display's workspace including empty ones (refusing `--display`
+  combined with `--slot` or `--window` in both `parse_command` and `WorkspaceRuntime`). Blood-only:
+  no `capabilities` field is added to `ctl status`, zero `config.toml` changes, and `root_usage` /
+  `root_help` stay unchanged (only `COMMAND_USAGE` and `ctl_help` are extended).

@@ -308,7 +308,7 @@ test "command_tab: quick tap switches without revealing or enabling tap" {
         let commands = LoopHost.TestControl.take_worker_commands()
         assert commands.len() == 1
         match commands[0] {
-            .Action { action: .SwitchTarget { workspace, target, origin }, .. } => {
+            .Action { action: .SwitchTarget { workspace, target, origin, .. }, .. } => {
                 assert workspace == test_ws(2)
                 assert target == .Some(.Slot(spaceman.SlotId.new(20)))
                 assert origin == .Direct
@@ -407,7 +407,7 @@ test "command_tab: hold reveals, steps, navigates, runs actions, and commits on 
         let commands = LoopHost.TestControl.take_worker_commands()
         assert commands.len() == 1
         match commands[0] {
-            .Action { action: .SwitchTarget { workspace, target, origin }, .. } => {
+            .Action { action: .SwitchTarget { workspace, target, origin, .. }, .. } => {
                 assert workspace == test_ws(4)
                 assert target == .None
                 assert origin == .Direct

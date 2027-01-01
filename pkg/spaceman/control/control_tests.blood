@@ -184,8 +184,124 @@ test "parses_switch_target" {
         == .Some(Error { kind: .Parse, message: "expected a number, got \"x\"" })
     assert (try parse_command("switch-target 3 --window 99999999999")).err()
         == .Some(Error { kind: .Parse, message: "window number out of range: 99999999999" })
+    let expected_usage = Error {
+        kind: .Parse
+        message: "expected switch-target WORKSPACE [--slot ID | --window ID | --display ID]"
+    }
+    assert parse_queued_action("switch-target 3 --display secondary-id")? == .SwitchTarget {
+        workspace: three
+        target: .None
+        origin: .Control
+        display: .Some("secondary-id")
+    }
+    assert parse_queued_action("switch-target D --display main")? == .SwitchTarget {
+        workspace: spaceman.WorkspaceId.named('D')?
+        target: .None
+        origin: .Control
+        display: .Some("main")
+    }
+    // Non-whitespace control characters stay opaque in the parsed display ID (escaped when
+    // reported and never echoed in `queued_acknowledgement`).
+    let control_display = "disp\u{001B}[31m\u{0000}"
+    let parsed_control = parse_queued_action("switch-target 3 --display $control_display")?
+    assert parsed_control == .SwitchTarget {
+        workspace: three
+        target: .None
+        origin: .Control
+        display: .Some(control_display.clone())
+    }
+    assert parsed_control.queued_acknowledgement() == "switch to workspace 3 queued"
     assert (try parse_command("switch-target 3 --slot 1 --window 2")).err()
-        == .Some(Error { kind: .Parse, message: "expected switch-target WORKSPACE [--slot ID | --window ID]" })
+        == .Some(expected_usage.clone())
+    assert (try parse_command("switch-target 3 --display sec --window 1")).err()
+        == .Some(expected_usage.clone())
+    assert (try parse_command("switch-target 3 --window 1 --display sec")).err()
+        == .Some(expected_usage.clone())
+    assert (try parse_command("switch-target 3 --display sec --slot 1")).err()
+        == .Some(expected_usage.clone())
+    assert (try parse_command("switch-target 3 --display sec --display main")).err()
+        == .Some(expected_usage.clone())
+    assert (try parse_command("switch-target 3 --display")).err()
+        == .Some(expected_usage.clone())
+    assert (try parse_command("switch-target 3 --display --window")).err()
+        == .Some(expected_usage.clone())
+    assert (try parse_command("switch-target 3 --follow")).err()
+        == .Some(expected_usage)
+}
+
+test "parses_move_window" {
+    let two = spaceman.WorkspaceId.two()
+    let ws_d = spaceman.WorkspaceId.named('D')?
+    let expected_usage = Error {
+        kind: .Parse
+        message: "expected move-window --window ID WORKSPACE [--display ID]"
+    }
+    let without_display: spaceman.WorkerAction = .MoveWindow {
+        window_id: 42u32
+        workspace: two
+        display: .None
+    }
+    assert parse_queued_action("move-window --window 42 2")? == without_display
+    assert parse_queued_action("move-window 2 --window 42")? == without_display
+    assert parse_queued_action("move-window --window +42 2")? == without_display
+
+    let with_display: spaceman.WorkerAction = .MoveWindow {
+        window_id: 4021u32
+        workspace: ws_d
+        display: .Some("secondary-id")
+    }
+    let orders: [str; 6] = [
+        "move-window --window 4021 D --display secondary-id",
+        "move-window --window 4021 --display secondary-id D",
+        "move-window D --window 4021 --display secondary-id",
+        "move-window D --display secondary-id --window 4021",
+        "move-window --display secondary-id --window 4021 D",
+        "move-window --display secondary-id D --window 4021",
+    ]
+    for line in orders {
+        assert parse_queued_action(line)? == with_display
+    }
+
+    let control_display = "id\u{001B}\u{0007}"
+    let parsed_control = parse_queued_action("move-window --window 7 2 --display $control_display")?
+    assert parsed_control == .MoveWindow {
+        window_id: 7u32
+        workspace: two
+        display: .Some(control_display.clone())
+    }
+    assert parsed_control.queued_acknowledgement() == "move window 7 to workspace 2 queued"
+
+    assert (try parse_command("move-window")).err()
+        == .Some(Error { kind: .Parse, message: "expected $COMMAND_USAGE" })
+    assert (try parse_command("move-window --window x 2")).err()
+        == .Some(Error { kind: .Parse, message: "expected a number, got \"x\"" })
+    assert (try parse_command("move-window --window -1 2")).err()
+        == .Some(Error { kind: .Parse, message: "expected a number, got \"-1\"" })
+    assert (try parse_command("move-window --window 4294967296 2")).err()
+        == .Some(Error { kind: .Parse, message: "window number out of range: 4294967296" })
+    assert (try parse_command("move-window --window 1 11")).is_err()
+
+    let malformed: [str; 12] = [
+        "move-window --window 1 2 --follow",
+        "move-window --follow --window 1 2",
+        "move-window --window 1 2 -f",
+        "move-window --window 1 2 --unknown",
+        "move-window --window 1",
+        "move-window 2",
+        "move-window --window",
+        "move-window --window --display sec 2",
+        "move-window --window 1 2 --display",
+        "move-window --window 1 2 --display --follow",
+        "move-window --window 1 --window 2 3",
+        "move-window --window 1 2 3",
+    ]
+    for line in malformed {
+        assert (try parse_command(line)).err() == .Some(expected_usage.clone())
+    }
+    assert (try parse_command("move-window --window 1 2 --display a --display b")).err()
+        == .Some(expected_usage)
+    assert COMMAND_USAGE.contains("switch-target WORKSPACE [--slot ID|--window ID|--display ID]")
+    assert COMMAND_USAGE.contains("move-window --window ID WORKSPACE [--display ID]")
 }
 
 test "parses_control_commands" {
@@ -572,6 +688,25 @@ test "send_with_timeout_at_validates_before_connecting_and_reports_missing_agent
         let invalid_args: [str; 2] = ["resume", "now"]
         assert (try send(invalid_args)).err()
             == .Some(Error { kind: .Parse, message: "expected $COMMAND_USAGE" })
+
+        let combined_switch: [str; 6] = [
+            "switch-target",
+            "3",
+            "--display",
+            "sec",
+            "--window",
+            "1",
+        ]
+        assert (try send(combined_switch)).err() == .Some(Error {
+            kind: .Parse
+            message: "expected switch-target WORKSPACE [--slot ID | --window ID | --display ID]"
+        })
+
+        let move_follow: [str; 5] = ["move-window", "--window", "1", "2", "--follow"]
+        assert (try send(move_follow)).err() == .Some(Error {
+            kind: .Parse
+            message: "expected move-window --window ID WORKSPACE [--display ID]"
+        })
     }
 }
 
@@ -818,6 +953,15 @@ test "worker_action_queued_acknowledgement_parity" {
         step: .Prev
         follow: .Follow
     }).queued_acknowledgement() == "move prev and follow queued"
+    assert (spaceman.WorkerAction.MoveWindow {
+        window_id: 42u32
+        workspace: ws3
+    }).queued_acknowledgement() == "move window 42 to workspace 3 queued"
+    assert (spaceman.WorkerAction.MoveWindow {
+        window_id: 4021u32
+        workspace: ws_d
+        display: .Some("secondary-id")
+    }).queued_acknowledgement() == "move window 4021 to workspace D queued"
     assert (spaceman.WorkerAction.MoveApp {
         bundle_id: "com.example.App"
         workspace: ws3

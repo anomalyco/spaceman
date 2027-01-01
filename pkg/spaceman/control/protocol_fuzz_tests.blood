@@ -106,8 +106,18 @@ priv fn ProtocolFuzz.draw_deep_link(mut tape: std.Tape) -> spaceman.DeepLink {
     }
 }
 
+priv fn ProtocolFuzz.draw_display_id(mut tape: std.Tape) -> str {
+    match tape.pick(5) {
+        0 => "main"
+        1 => "secondary"
+        2 => "00000000-0000-0000-0000-000000000002"
+        3 => "-single-dash"
+        _ => "disp\u{001B}\u{0007}id"
+    }
+}
+
 priv fn ProtocolFuzz.draw_command(mut tape: std.Tape) -> (str, spaceman.ControlCommand) {
-    match tape.pick(41) {
+    match tape.pick(42) {
         0 => ("status", .Status)
         1 => ("debug", .Debug)
         2 => ("settings", .Settings)
@@ -148,7 +158,7 @@ priv fn ProtocolFuzz.draw_command(mut tape: std.Tape) -> (str, spaceman.ControlC
         27 => {
             let (ws_wire, workspace) = ProtocolFuzz.draw_workspace(mut tape)
             let prefix = if tape.bool() { "+" } else { "" }
-            match tape.pick(3) {
+            match tape.pick(4) {
                 0 => (
                     join_command_arguments(["switch-target", ws_wire]),
                     .Queue(.SwitchTarget { workspace, target: .None, origin: .Control }),
@@ -164,7 +174,7 @@ priv fn ProtocolFuzz.draw_command(mut tape: std.Tape) -> (str, spaceman.ControlC
                         }),
                     )
                 }
-                _ => {
+                2 => {
                     let window = ProtocolFuzz.draw_u32(mut tape)
                     (
                         join_command_arguments(["switch-target", ws_wire, "--window", "$prefix$window"]),
@@ -172,6 +182,18 @@ priv fn ProtocolFuzz.draw_command(mut tape: std.Tape) -> (str, spaceman.ControlC
                             workspace
                             target: .Some(.Window(window))
                             origin: .Control
+                        }),
+                    )
+                }
+                _ => {
+                    let display = ProtocolFuzz.draw_display_id(mut tape)
+                    (
+                        join_command_arguments(["switch-target", ws_wire, "--display", display.clone()]),
+                        .Queue(.SwitchTarget {
+                            workspace
+                            target: .None
+                            origin: .Control
+                            display: .Some(display)
                         }),
                     )
                 }
@@ -271,6 +293,31 @@ priv fn ProtocolFuzz.draw_command(mut tape: std.Tape) -> (str, spaceman.ControlC
         }
         38 => ("state", .State)
         39 => ("subscribe", .Subscribe)
+        40 => {
+            let (ws_wire, workspace) = ProtocolFuzz.draw_workspace(mut tape)
+            let window_id = ProtocolFuzz.draw_u32(mut tape)
+            let prefix = if tape.bool() { "+" } else { "" }
+            let win_wire = "$prefix$window_id"
+            if tape.bool() {
+                let wire = if tape.bool() {
+                    join_command_arguments(["move-window", "--window", win_wire, ws_wire])
+                } else {
+                    join_command_arguments(["move-window", ws_wire, "--window", win_wire])
+                }
+                (wire, .Queue(.MoveWindow { window_id, workspace, display: .None }))
+            } else {
+                let display = ProtocolFuzz.draw_display_id(mut tape)
+                let wire = match tape.pick(6) {
+                    0 => join_command_arguments(["move-window", "--window", win_wire, ws_wire, "--display", display.clone()])
+                    1 => join_command_arguments(["move-window", "--window", win_wire, "--display", display.clone(), ws_wire])
+                    2 => join_command_arguments(["move-window", ws_wire, "--window", win_wire, "--display", display.clone()])
+                    3 => join_command_arguments(["move-window", ws_wire, "--display", display.clone(), "--window", win_wire])
+                    4 => join_command_arguments(["move-window", "--display", display.clone(), "--window", win_wire, ws_wire])
+                    _ => join_command_arguments(["move-window", "--display", display.clone(), ws_wire, "--window", win_wire])
+                }
+                (wire, .Queue(.MoveWindow { window_id, workspace, display: .Some(display) }))
+            }
+        }
         _ => {
             let command: spaceman.Scratchpad.Command = if tape.bool() { .Toggle } else { .Mark }
             (join_command_arguments(["scratchpad", command.to_str()]), .Queue(.Scratchpad(command)))
@@ -439,11 +486,14 @@ priv fn ProtocolFuzz.draw_malformed_bytes(mut tape: std.Tape) -> Vec<u8> {
                 5 => "18446744073709551616"
                 _ => "99999999999999999999999999999999"
             }
-            let text = match tape.pick(5) {
+            let text = match tape.pick(8) {
                 0 => "switch $number\n"
                 1 => "switch-target 1 --slot $number\n"
                 2 => "switch-target 1 --window $number\n"
                 3 => "resize width $number\n"
+                4 => "move-window --window $number 1\n"
+                5 => "move-window --window 1 2 --follow\n"
+                6 => "switch-target 1 --display sec --window $number\n"
                 _ => "move-tab $number --follow extra\n"
             }
             std.bytes.Bytes.into_vec(bytes_from_str(text))

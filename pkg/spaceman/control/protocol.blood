@@ -31,7 +31,12 @@ pub const CLIENT_TIMEOUT_MS: u64 = 6_000
 pub const SOCKET_FILE: str = "control.sock"
 
 /// Exact command-grammar summary returned on unrecognized control commands.
-pub const COMMAND_USAGE: str = "status|state|subscribe|debug|settings|open TARGET|open-settings|open-accessibility|check-for-updates|toggle-launch-at-login|switch WORKSPACE|switch next|prev|switch-target WORKSPACE [--slot ID|--window ID]|back-and-forth|move-workspace [next|prev|DISPLAY]|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|move-app ID WORKSPACE|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|scratchpad toggle|scratchpad mark|pause|resume|retile|wrong|restore-command-tab|restart|quit"
+pub const COMMAND_USAGE: str = "status|state|subscribe|debug|settings|open TARGET|open-settings|open-accessibility|check-for-updates|toggle-launch-at-login|switch WORKSPACE|switch next|prev|switch-target WORKSPACE [--slot ID|--window ID|--display ID]|back-and-forth|move-workspace [next|prev|DISPLAY]|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|move-window --window ID WORKSPACE [--display ID]|move-app ID WORKSPACE|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|scratchpad toggle|scratchpad mark|pause|resume|retile|wrong|restore-command-tab|restart|quit"
+
+priv const SWITCH_TARGET_USAGE: str =
+    "expected switch-target WORKSPACE [--slot ID | --window ID | --display ID]"
+priv const MOVE_WINDOW_USAGE: str =
+    "expected move-window --window ID WORKSPACE [--display ID]"
 
 priv const NANOS_PER_MILLI: u64 = 1_000_000
 priv const OWNER_ONLY_FILE_MODE: u32 = 0o600u32
@@ -103,8 +108,12 @@ pub fn parse_command(line: str) -> spaceman.ControlCommand fails { Error } {
     if parts[0] == "switch-target" && count >= 2 {
         let workspace = parse_workspace(parts[1])?
         let rest = parts.view_of()[2..count]
-        let target = parse_switch_target(rest)?
-        return .Queue(.SwitchTarget { workspace, target, origin: .Control })
+        let (target, display) = parse_switch_target(rest)?
+        return .Queue(.SwitchTarget { workspace, target, origin: .Control, display })
+    }
+    if parts[0] == "move-window" && count >= 2 {
+        let rest = parts.view_of()[1..count]
+        return .Queue(parse_move_window(rest)?)
     }
     if count == 1 {
         return parse_single_command(parts[0])?
@@ -261,25 +270,75 @@ priv fn parse_direction(value: str) -> spaceman.Direction fails { Error } {
     }
 }
 
-/// Parses `switch-target`'s optional window: `--slot ID` for a tile, `--window ID` for any window.
+/// Parses `switch-target`'s optional qualifier: `--slot ID` for a tile, `--window ID` for any
+/// window, or `--display ID` for a display's workspace (mutually exclusive).
 priv fn parse_switch_target(
     arguments: [str],
-) -> Option<spaceman.SwitchWindowTarget> fails { Error } {
+) -> (Option<spaceman.SwitchWindowTarget>, Option<str>) fails { Error } {
     if arguments.is_empty() {
-        return .None
+        return (.None, .None)
     }
     if arguments.len() == 2 && arguments[0] == "--slot" {
         let raw = parse_number(arguments[1])?
-        return .Some(.Slot(spaceman.SlotId.new(raw)))
+        return (.Some(.Slot(spaceman.SlotId.new(raw))), .None)
     }
     if arguments.len() == 2 && arguments[0] == "--window" {
-        let raw = parse_number(arguments[1])?
-        if raw > std.u32.MAX_U64 {
-            fail Error { kind: .Parse, message: "window number out of range: ${arguments[1]}" }
-        }
-        return .Some(.Window(raw.to_u32()))
+        return (.Some(.Window(parse_window_id(arguments[1])?)), .None)
     }
-    fail Error { kind: .Parse, message: "expected switch-target WORKSPACE [--slot ID | --window ID]" }
+    if arguments.len() == 2 && arguments[0] == "--display" && !arguments[1].starts_with("--") {
+        return (.None, .Some(arguments[1].clone()))
+    }
+    fail Error { kind: .Parse, message: SWITCH_TARGET_USAGE }
+}
+
+/// Parses `move-window --window ID WORKSPACE [--display ID]` with options in any order.
+priv fn parse_move_window(arguments: [str]) -> spaceman.WorkerAction fails { Error } {
+    let window_id: Option<u32> = .None
+    let workspace: Option<spaceman.WorkspaceId> = .None
+    let display: Option<str> = .None
+    let index: u64 = 0
+    while index < arguments.len() {
+        let token = arguments[index]
+        if token == "--window" {
+            if window_id.is_some()
+                || index + 1 >= arguments.len()
+                || arguments[index + 1].starts_with("--")
+            {
+                fail Error { kind: .Parse, message: MOVE_WINDOW_USAGE }
+            }
+            window_id = .Some(parse_window_id(arguments[index + 1])?)
+            index = index + 2
+        } else if token == "--display" {
+            if display.is_some()
+                || index + 1 >= arguments.len()
+                || arguments[index + 1].starts_with("--")
+            {
+                fail Error { kind: .Parse, message: MOVE_WINDOW_USAGE }
+            }
+            display = .Some(arguments[index + 1].clone())
+            index = index + 2
+        } else if token.starts_with("-") || workspace.is_some() {
+            fail Error { kind: .Parse, message: MOVE_WINDOW_USAGE }
+        } else {
+            workspace = .Some(parse_workspace(token)?)
+            index = index + 1
+        }
+    }
+    let .Some(resolved_window) = window_id else {
+        fail Error { kind: .Parse, message: MOVE_WINDOW_USAGE }
+    }
+    let .Some(resolved_workspace) = workspace else {
+        fail Error { kind: .Parse, message: MOVE_WINDOW_USAGE }
+    }
+    .MoveWindow { window_id: resolved_window, workspace: resolved_workspace, display }
+}
+
+priv fn parse_window_id(value: str) -> u32 fails { Error } {
+    let raw = parse_number(value)?
+    if raw > std.u32.MAX_U64 {
+        fail Error { kind: .Parse, message: "window number out of range: $value" }
+    }
+    raw.to_u32()
 }
 
 priv fn parse_number(value: str) -> u64 fails { Error } {
