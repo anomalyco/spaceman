@@ -262,8 +262,7 @@ priv fn move_app(
             persist_workspace_state_if_changed(mut runtime)?
             match status.take() {
                 .Some(updated) => {
-                    let visible = visible_workspaces(runtime, outputs)
-                    updated.menu = workspace_menu(runtime, visible.view_of(), outputs)
+                    refresh_status_focus(mut updated, runtime, outputs)
                     status = .Some(move updated)
                 }
                 .None => {}

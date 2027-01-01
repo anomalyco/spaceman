@@ -193,8 +193,7 @@ priv fn switch_workspace(
         }
     }
     if refresh_menu {
-        let visible = visible_workspaces(runtime, outputs)
-        status.menu = workspace_menu(runtime, visible.view_of(), outputs)
+        refresh_status_focus(mut status, runtime, outputs)
     }
     status
 }

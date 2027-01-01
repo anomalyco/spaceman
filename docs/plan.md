@@ -549,3 +549,21 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   Streamed focus and layout updates run live while `mode` is `"automatic"`; while paused,
   subscribers keep the last snapshot with `mode: "paused"` (one-shot `ctl state` still reads fresh
   focus).
+- **Distributed workspace-change notification v1 (`#1076`):** posts
+  `anomaly.spaceman.workspace-changed` on `NSDistributedNotificationCenter` (current user login
+  session only, `deliverImmediately:YES`, `object:nil`) for the release bundle, and
+  `anomaly.spaceman.blood-dev.workspace-changed` for `SpacemanDev.app` and unbundled binaries
+  (Blood-only, zero `config.toml` or CLI changes, zero user-command execution, zero extra
+  Accessibility IPC). Fires on completed automatic cycles when the first non-empty snapshot settles
+  (`reason: "initial"`), a surviving managed display switches workspace (`"switch"`), the managed
+  display ID set changes (`"displays"`), or the focused `(display, workspace)` pair moves across
+  visible workspaces/displays (`"focus"`, sharing `current_focused_visible_workspace` with
+  `workspace_menu`). `userInfo` carries only `version` (`1`), `reason`, optional `workspace` /
+  `display` and `previous_workspace` / `previous_display` (omitted when absent, never `NSNull`), and
+  `displays` (`[{ "id", "workspace" }]`, managed displays only, unlike `ctl state` which lists every
+  display with a visible workspace), matching `ctl state` v1 IDs with zero window titles, document
+  paths, window IDs, PIDs, display names, or bundle IDs. When multiple things change in one cycle,
+  `reason` precedence is `"switch"`, then `"displays"`, then `"focus"`. Unlike `ctl state`'s
+  window-based `focused` field, `workspace` / `display` can name a chosen empty workspace or the
+  managed display under a focused pinned or unmanaged window. Listeners starting after Spaceman
+  still call `spaceman ctl state` once for initial state.

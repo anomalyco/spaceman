@@ -51,7 +51,22 @@ priv fn runtime_status_for_visible(
         window_overlay: .None
         drag_outline
         ghost_displays: ghost_displays(runtime, visible)
+        workspace_snapshot: .Some(runtime_workspace_change_snapshot(runtime, visible, outputs))
     }
+}
+
+/// Refreshes the focus-derived fields of an already-built `CycleStatus` (`menu` and
+/// `workspace_snapshot`) together when a command updates focus after calling `runtime_status`,
+/// keeping both in sync with zero extra Accessibility IPC.
+priv fn refresh_status_focus(
+    mut status: CycleStatus,
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) {
+    let visible = visible_workspaces(runtime, outputs)
+    let visible_view = visible.view_of()
+    status.menu = workspace_menu(runtime, visible_view, outputs)
+    status.workspace_snapshot = .Some(runtime_workspace_change_snapshot(runtime, visible_view, outputs))
 }
 
 /// A display's managed, enabled workspaces in configured order.

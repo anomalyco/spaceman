@@ -87,6 +87,8 @@ pub struct AppLoop {
     priv pending_quit: Option<PendingQuit>
     priv next_restore_retry: Option<std.time.Instant>
     priv active_workspaces: Vec<spaceman.WorkspaceId>
+    /// Last non-empty workspace snapshot emitted or compared for distributed notifications (#1076).
+    priv last_workspace_snapshot: Option<WorkspaceChange.Snapshot>
     priv last_error: Option<str>
     priv debug_requests: DebugRequests
     priv state_stream: StateStream
@@ -286,6 +288,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         pending_quit: .None
         next_restore_retry: .None
         active_workspaces: scope.initial_workspaces()
+        last_workspace_snapshot: .None
         last_error: move hotkey_error
         debug_requests: debug_requests_default()
         state_stream: state_stream_default()
@@ -810,6 +813,7 @@ priv fn agent_handle_automatic_status(
             let window_overlay = move status.window_overlay
             let drag_outline = move status.drag_outline
             let ghost_displays = move status.ghost_displays
+            let workspace_snapshot = move status.workspace_snapshot
             agent.active_workspaces = move active
             if agent.hud {
                 if move hud is .Some(event) {
@@ -822,6 +826,7 @@ priv fn agent_handle_automatic_status(
             agent_set_ghost_displays(mut agent, move ghost_displays)
             LoopHost.set_status_layouts(layouts.view_of())
             LoopHost.set_status_menu(menu.view_of())
+            agent_publish_workspace_change(mut agent, move workspace_snapshot)
             .Ok(move window_overlay)
         }
         .Err(_) => {
@@ -840,6 +845,30 @@ priv fn agent_handle_automatic_status(
     match status_text {
         .Some(text) => LoopHost.set_status_text(text)
         .None => LoopHost.clear_status_text()
+    }
+}
+
+/// Emits a distributed workspace-change notification when a completed automatic cycle changes the
+/// visible workspace map, managed display set, or focused `(display, workspace)` pair (#1076).
+/// The first non-empty snapshot emits `.Initial` so listeners launched before Spaceman (or kept
+/// alive across a restart) sync without polling.
+priv fn agent_publish_workspace_change(
+    mut agent: AppLoop,
+    move snapshot: Option<WorkspaceChange.Snapshot>,
+) needs { LoopHost } {
+    if agent.exit_intent.is_some() {
+        return
+    }
+    let .Some(current) = move snapshot else {
+        return
+    }
+    if current.displays.is_empty() {
+        return
+    }
+    let change = WorkspaceChange.from_transition(agent.last_workspace_snapshot, current)
+    agent.last_workspace_snapshot = .Some(move current)
+    if move change is .Some(event) {
+        LoopHost.publish_workspace_change(move event)
     }
 }
 

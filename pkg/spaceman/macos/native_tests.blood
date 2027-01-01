@@ -107,6 +107,10 @@ priv shareable extern service TestNative {
     priv fn test_event_schedule(
         mut out_info: [u64],
     ) -> i32 = "spaceman_mac_test_event_schedule"
+    priv fn test_workspace_notification(
+        full_json: [u8],
+        minimal_json: [u8],
+    ) -> i32 = "spaceman_mac_test_workspace_notification"
     priv fn test_input_pure(
         mode: u8,
         a: u64,
@@ -4419,6 +4423,40 @@ test "native displays screen_rect, menu_bar_strip, and displays_asleep match ora
         assert NativePureParity.all_displays_asleep(1i32, 0i32, 0u32)
         assert NativePureParity.all_displays_asleep(1i32, 2i32, 3u32)
         assert !NativePureParity.all_displays_asleep(1i32, 2i32, 1u32)
+    }
+}
+
+test "native events workspace notification isolates dev name and validates plist-safe userInfo" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    let full = spaceman.runtime.WorkspaceChange {
+        reason: .Switch
+        focused: .Some(spaceman.runtime.WorkspaceChange.Focus {
+            display: "main"
+            workspace: "2"
+        })
+        previous: .Some(spaceman.runtime.WorkspaceChange.Focus {
+            display: "secondary"
+            workspace: "M"
+        })
+        displays: [
+            spaceman.runtime.WorkspaceChange.Display { id: "main", workspace: "2" },
+            spaceman.runtime.WorkspaceChange.Display { id: "secondary", workspace: "6" },
+        ]
+    }
+    let minimal = spaceman.runtime.WorkspaceChange {
+        reason: .Initial
+        focused: .None
+        previous: .None
+        displays: [
+            spaceman.runtime.WorkspaceChange.Display { id: "main", workspace: "1" },
+        ]
+    }
+    let full_json = full.to_json_str()
+    let minimal_json = minimal.to_json_str()
+    provide { TestNative } {
+        assert TestNative.test_workspace_notification(full_json, minimal_json) == 0i32
     }
 }
 

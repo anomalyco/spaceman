@@ -104,6 +104,7 @@ pub struct FakeLoopHostState {
     priv hud_events: Vec<UiHudEvent>
     priv hud_scrubs: Vec<UiHudScrub>
     priv toasts: Vec<UiHudEvent.Toast>
+    priv workspace_changes: Vec<WorkspaceChange>
     priv overlay_news: Vec<UiWindowOverlay.News>
     priv switcher_states: Vec<UiSwitcherState>
     priv switcher_present_error: Option<str>
@@ -210,6 +211,7 @@ priv fn fake_loop_host_state_new() -> FakeLoopHostState {
         hud_events: []
         hud_scrubs: []
         toasts: []
+        workspace_changes: []
         overlay_news: []
         switcher_states: []
         switcher_present_error: .None
@@ -254,6 +256,7 @@ pub service LoopHost.TestControl {
     fn recorded_logs() -> Vec<str>
     fn recorded_hud_scrubs() -> Vec<UiHudScrub>
     fn recorded_toasts() -> Vec<UiHudEvent.Toast>
+    fn take_workspace_changes() -> Vec<WorkspaceChange>
     fn recorded_overlay_news() -> Vec<UiWindowOverlay.News>
     fn allowed_termination_count() -> u64
     fn install_on_quit_count() -> u64
@@ -679,6 +682,15 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
         }
     }
 
+    fn publish_workspace_change(move change: WorkspaceChange) {
+        let slot: Option<WorkspaceChange> = .Some(move change)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.workspace_changes.push(move item)
+            }
+        }
+    }
+
     fn publish_window_overlay(move news: UiWindowOverlay.News) {
         let slot: Option<UiWindowOverlay.News> = .Some(move news)
         state.with_mutex { mut s =>
@@ -900,6 +912,10 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
 
     fn recorded_toasts() -> Vec<UiHudEvent.Toast> {
         state.with_mutex { s => s.toasts.clone() }
+    }
+
+    fn take_workspace_changes() -> Vec<WorkspaceChange> {
+        state.with_mutex { mut s => std.mem.replace(mut s.workspace_changes, []) }
     }
 
     fn recorded_overlay_news() -> Vec<UiWindowOverlay.News> {
@@ -1668,5 +1684,154 @@ test "AppLoop toasts failed explicit workspace switches and skips cancelled or r
         )
         assert agent.tick() == .Continue
         assert LoopHost.TestControl.recorded_toasts().len() == 9
+    }
+}
+
+priv fn app_loop_test_snapshot_status(
+    move active: Vec<spaceman.WorkspaceId>,
+    move snapshot: Option<WorkspaceChange.Snapshot>,
+) -> WorkerResult {
+    let status = test_empty_status()
+    status.active = move active
+    status.workspace_snapshot = move snapshot
+    .Status {
+        result: .Ok(move status)
+        focus_cues: UiFocusCues.default()
+        scrub_displays: .None
+        switcher: .None
+    }
+}
+
+priv fn app_loop_test_push_retile_result(
+    mut agent: AppLoop,
+    move result: WorkerResult,
+) needs { LoopHost, LoopHost.TestControl, spaceman.InputPort } {
+    LoopHost.TestControl.push_action(.Worker { action: .Retile })
+    assert agent.tick() == .Continue
+    assert LoopHost.TestControl.take_worker_commands().len() == 1
+    LoopHost.TestControl.push_worker_result(move result)
+    assert agent.tick() == .Continue
+}
+
+test "AppLoop publishes workspace_change only on initial and changed automatic cycles" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+        // Boot fixture sends `workspace_snapshot: .None`, so nothing was emitted yet.
+        assert LoopHost.TestControl.take_workspace_changes().is_empty()
+
+        let empty = WorkspaceChange.Snapshot { focused: .None, displays: [] }
+        app_loop_test_push_retile_result(
+            mut agent,
+            app_loop_test_snapshot_status([test_ws(1), test_ws(6)], .Some(empty.clone())),
+        )
+        assert LoopHost.TestControl.take_workspace_changes().is_empty()
+
+        let snap1 = WorkspaceChange.Snapshot {
+            focused: .Some(WorkspaceChange.Focus { display: "main", workspace: "1" })
+            displays: [
+                WorkspaceChange.Display { id: "main", workspace: "1" },
+                WorkspaceChange.Display { id: "sec", workspace: "6" },
+            ]
+        }
+        app_loop_test_push_retile_result(
+            mut agent,
+            app_loop_test_snapshot_status([test_ws(1), test_ws(6)], .Some(snap1.clone())),
+        )
+        let initial = LoopHost.TestControl.take_workspace_changes()
+        assert initial.len() == 1
+        assert initial[0].reason == .Initial
+        assert initial[0].previous.is_none()
+
+        // Duplicate, reordered, empty, failed, and cancelled cycles stay silent and keep `snap1`.
+        let reordered = WorkspaceChange.Snapshot {
+            focused: .Some(WorkspaceChange.Focus { display: "main", workspace: "1" })
+            displays: [
+                WorkspaceChange.Display { id: "sec", workspace: "6" },
+                WorkspaceChange.Display { id: "main", workspace: "1" },
+            ]
+        }
+        app_loop_test_push_retile_result(
+            mut agent,
+            app_loop_test_snapshot_status([test_ws(1), test_ws(6)], .Some(reordered)),
+        )
+        app_loop_test_push_retile_result(
+            mut agent,
+            app_loop_test_snapshot_status([test_ws(1), test_ws(6)], .Some(empty)),
+        )
+        app_loop_test_push_retile_result(
+            mut agent,
+            app_loop_test_error_status(.Message("Workspace 2 could not restore")),
+        )
+        app_loop_test_push_retile_result(mut agent, app_loop_test_error_status(.Cancelled))
+        assert LoopHost.TestControl.take_workspace_changes().is_empty()
+
+        // Switch on main emits `.Switch` against `snap1` (not `.Initial` after the empty snapshot).
+        let snap2 = WorkspaceChange.Snapshot {
+            focused: .Some(WorkspaceChange.Focus { display: "main", workspace: "2" })
+            displays: [
+                WorkspaceChange.Display { id: "main", workspace: "2" },
+                WorkspaceChange.Display { id: "sec", workspace: "6" },
+            ]
+        }
+        app_loop_test_push_retile_result(
+            mut agent,
+            app_loop_test_snapshot_status([test_ws(2), test_ws(6)], .Some(snap2.clone())),
+        )
+        let switched = LoopHost.TestControl.take_workspace_changes()
+        assert switched.len() == 1
+        assert switched[0].reason == .Switch
+        assert switched[0].previous == .Some(WorkspaceChange.Focus { display: "main", workspace: "1" })
+        assert switched[0].focused == .Some(WorkspaceChange.Focus { display: "main", workspace: "2" })
+
+        // Cross-display focus emits `.Focus`.
+        let snap3 = WorkspaceChange.Snapshot {
+            focused: .Some(WorkspaceChange.Focus { display: "sec", workspace: "6" })
+            displays: snap2.displays.clone()
+        }
+        app_loop_test_push_retile_result(
+            mut agent,
+            app_loop_test_snapshot_status([test_ws(2), test_ws(6)], .Some(snap3.clone())),
+        )
+        let focused = LoopHost.TestControl.take_workspace_changes()
+        assert focused.len() == 1
+        assert focused[0].reason == .Focus
+        assert focused[0].previous == .Some(WorkspaceChange.Focus { display: "main", workspace: "2" })
+        assert focused[0].focused == .Some(WorkspaceChange.Focus { display: "sec", workspace: "6" })
+
+        // Pause suppresses late worker status results; resuming unchanged stays silent, and
+        // resuming with a different display set emits `.Displays`.
+        LoopHost.TestControl.push_action(.Worker { action: .Retile })
+        assert agent.tick() == .Continue
+        let _ = LoopHost.TestControl.take_worker_commands()
+        agent_stop_automatic(mut agent)
+        let snap_paused = WorkspaceChange.Snapshot {
+            focused: .Some(WorkspaceChange.Focus { display: "main", workspace: "2" })
+            displays: [WorkspaceChange.Display { id: "main", workspace: "2" }]
+        }
+        LoopHost.TestControl.push_worker_result(
+            app_loop_test_snapshot_status([test_ws(2)], .Some(snap_paused.clone())),
+        )
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_workspace_changes().is_empty()
+
+        agent.automatic = true
+        app_loop_test_push_retile_result(
+            mut agent,
+            app_loop_test_snapshot_status([test_ws(2), test_ws(6)], .Some(snap3)),
+        )
+        assert LoopHost.TestControl.take_workspace_changes().is_empty()
+        app_loop_test_push_retile_result(
+            mut agent,
+            app_loop_test_snapshot_status([test_ws(2)], .Some(snap_paused)),
+        )
+        let resumed = LoopHost.TestControl.take_workspace_changes()
+        assert resumed.len() == 1
+        assert resumed[0].reason == .Displays
+
+        // Exiting suppresses notifications.
+        agent.exit_intent = .Some(.Quit)
+        agent_publish_workspace_change(mut agent, .Some(snap1))
+        assert LoopHost.TestControl.take_workspace_changes().is_empty()
     }
 }

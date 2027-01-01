@@ -199,6 +199,8 @@ bool sm_input_tap_held_modifiers(uint32_t *out_modifiers, uint64_t *out_seq);
 /* ------------------------------------------------------------------------- */
 
 #ifdef __OBJC__
+/* Cached bundle identifier of the enclosing `.app` (resolving symlinks), or `nil` when unbundled. */
+NSString *sm_enclosing_bundle_id(void);
 NSString *sm_nsstring_from_utf8(const uint8_t *bytes, size_t len);
 NSString *sm_icon_app_name(NSString *bundle_id);
 NSImage *sm_icon_for_bundle(NSString *bundle_id, CGFloat pixel_size);

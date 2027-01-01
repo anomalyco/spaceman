@@ -636,8 +636,7 @@ priv fn settle_tab_detach(
             guard_departure(mut runtime, .Some(detached), .Some(detached.app))
         }
         if refocused {
-            let visible = visible_workspaces(runtime, outputs)
-            current.menu = workspace_menu(runtime, visible.view_of(), outputs)
+            refresh_status_focus(mut current, runtime, outputs)
         }
     }
     persist_workspace_state_if_changed(mut runtime)?

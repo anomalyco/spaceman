@@ -682,6 +682,11 @@ int32_t spaceman_mac_events_start(void);
 void spaceman_mac_events_stop(void);
 void spaceman_mac_events_refresh_apps(void);
 void spaceman_mac_events_invalidate(void);
+/* Posts a title-free, plist-safe JSON v1 object on `NSDistributedNotificationCenter`
+ * (`anomaly.spaceman.workspace-changed` for the release bundle, or
+ * `anomaly.spaceman.blood-dev.workspace-changed` for dev and unbundled binaries) in the current
+ * user session with `deliverImmediately:YES` (#1076). Main thread only; rejects `null` values. */
+int32_t spaceman_mac_post_workspace_changed(const uint8_t *json, uint64_t json_len);
 
 /* ------------------------------------------------------------------------- */
 /* 3. Hotkeys, keyboard layout & input taps (`MainNative`, main thread only) */

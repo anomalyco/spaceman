@@ -47,6 +47,7 @@ pub struct MainHostState {
     priv drag_outline_failure_logged: bool
     priv ghost_overlay_failure_logged: bool
     priv focus_cues_failure_logged: bool
+    priv workspace_notification_failure_logged: bool
     priv command_tab_guard: spaceman.macos.SymbolicGuard
     priv sticky_command_tab_guard_lost: bool
     priv switcher_open: bool
@@ -116,6 +117,7 @@ priv fn main_host_state_new(
         drag_outline_failure_logged: false
         ghost_overlay_failure_logged: false
         focus_cues_failure_logged: false
+        workspace_notification_failure_logged: false
         command_tab_guard: spaceman.macos.SymbolicGuard.new()
         sticky_command_tab_guard_lost: false
         switcher_open: false
@@ -2312,6 +2314,32 @@ pub layer LoopHost.Live(
 
     fn publish_toast(move toast: spaceman.runtime.UiHudEvent.Toast) {
         trigger_hud_toast(state, move toast)
+    }
+
+    fn publish_workspace_change(move change: spaceman.runtime.WorkspaceChange) {
+        match try spaceman.macos.Host.post_workspace_changed(change) {
+            .Ok(()) => {
+                state.with_mutex { mut s =>
+                    s.workspace_notification_failure_logged = false
+                }
+            }
+            .Err(failure) => {
+                let should_log = state.with_mutex { mut s =>
+                    if s.workspace_notification_failure_logged {
+                        false
+                    } else {
+                        s.workspace_notification_failure_logged = true
+                        true
+                    }
+                }
+                if should_log {
+                    append_agent_log_line(
+                        paths.agent_log,
+                        "workspace notification unavailable: ${failure.to_str()}",
+                    )
+                }
+            }
+        }
     }
 
     fn publish_window_overlay(move news: spaceman.runtime.UiWindowOverlay.News) {

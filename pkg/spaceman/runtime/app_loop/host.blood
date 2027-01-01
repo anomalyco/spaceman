@@ -261,6 +261,7 @@ pub service LoopHost {
     fn publish_hud(move event: UiHudEvent)
     fn publish_hud_scrub(move scrub: UiHudScrub)
     fn publish_toast(move toast: UiHudEvent.Toast)
+    fn publish_workspace_change(move change: WorkspaceChange)
     fn publish_window_overlay(move news: UiWindowOverlay.News)
     fn publish_switcher(move state: UiSwitcherState) fails { LoopHost.Error }
     fn publish_drag_outline(outline: Option<UiDragOutline>)

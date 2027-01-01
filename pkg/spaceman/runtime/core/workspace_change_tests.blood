@@ -1,0 +1,349 @@
+/// Tests for `WorkspaceChange` transition diffing, plist-safe JSON v1 encoding, and runtime
+/// capture across workspace switches, cross-display focus, and privacy sentinels (#1076).
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct WorkspaceChangeSuite {}
+
+priv fn WorkspaceChangeSuite.display(id: str, workspace: str) -> WorkspaceChange.Display {
+    WorkspaceChange.Display { id: id.clone(), workspace: workspace.clone() }
+}
+
+priv fn WorkspaceChangeSuite.focus(display: str, workspace: str) -> WorkspaceChange.Focus {
+    WorkspaceChange.Focus { display: display.clone(), workspace: workspace.clone() }
+}
+
+priv fn WorkspaceChangeSuite.snapshot(
+    focused: Option<WorkspaceChange.Focus>,
+    move displays: Vec<WorkspaceChange.Display>,
+) -> WorkspaceChange.Snapshot {
+    WorkspaceChange.Snapshot { focused: focused.clone(), displays: move displays }
+}
+
+test "workspace_change: json v1 encodes full payload and omits absent optional fields" {
+    let full = WorkspaceChange {
+        reason: .Switch
+        focused: .Some(WorkspaceChangeSuite.focus("main", "2"))
+        previous: .Some(WorkspaceChangeSuite.focus("secondary", "M"))
+        displays: [
+            WorkspaceChangeSuite.display("main", "2"),
+            WorkspaceChangeSuite.display("secondary", "6"),
+        ]
+    }
+    let full_json = full.to_json_str()
+    assert full_json
+        == "{\"version\":1,\"reason\":\"switch\",\"workspace\":\"2\",\"display\":\"main\",\"previous_workspace\":\"M\",\"previous_display\":\"secondary\",\"displays\":[{\"id\":\"main\",\"workspace\":\"2\"},{\"id\":\"secondary\",\"workspace\":\"6\"}]}"
+    assert !full_json.contains("null")
+
+    let minimal = WorkspaceChange {
+        reason: .Initial
+        focused: .None
+        previous: .None
+        displays: [WorkspaceChangeSuite.display("main", "1")]
+    }
+    let minimal_json = minimal.to_json_str()
+    assert minimal_json
+        == "{\"version\":1,\"reason\":\"initial\",\"displays\":[{\"id\":\"main\",\"workspace\":\"1\"}]}"
+    assert !minimal_json.contains("null")
+
+    assert WorkspaceChange.Reason.Focus.to_str() == "focus"
+    assert WorkspaceChange.Reason.Displays.to_str() == "displays"
+}
+
+test "workspace_change: from_transition classifies initial, switch, focus, displays, and no-ops" {
+    let empty = WorkspaceChangeSuite.snapshot(.None, [])
+    assert WorkspaceChange.from_transition(.None, empty).is_none()
+
+    let s1 = WorkspaceChangeSuite.snapshot(
+        .Some(WorkspaceChangeSuite.focus("main", "1")),
+        [
+            WorkspaceChangeSuite.display("main", "1"),
+            WorkspaceChangeSuite.display("sec", "6"),
+        ],
+    )
+    assert WorkspaceChange.from_transition(.None, s1) == .Some(WorkspaceChange {
+        reason: .Initial
+        focused: .Some(WorkspaceChangeSuite.focus("main", "1"))
+        previous: .None
+        displays: s1.displays.clone()
+    })
+    assert WorkspaceChange.from_transition(.Some(s1.clone()), empty).is_none()
+    assert WorkspaceChange.from_transition(.Some(s1.clone()), s1).is_none()
+
+    // Display-list reordering alone is not a workspace change.
+    let reordered = WorkspaceChangeSuite.snapshot(
+        .Some(WorkspaceChangeSuite.focus("main", "1")),
+        [
+            WorkspaceChangeSuite.display("sec", "6"),
+            WorkspaceChangeSuite.display("main", "1"),
+        ],
+    )
+    assert WorkspaceChange.from_transition(.Some(s1.clone()), reordered).is_none()
+
+    // Switching one display reports `.Switch`.
+    let s2 = WorkspaceChangeSuite.snapshot(
+        .Some(WorkspaceChangeSuite.focus("main", "2")),
+        [
+            WorkspaceChangeSuite.display("main", "2"),
+            WorkspaceChangeSuite.display("sec", "6"),
+        ],
+    )
+    assert WorkspaceChange.from_transition(.Some(s1.clone()), s2) == .Some(WorkspaceChange {
+        reason: .Switch
+        focused: .Some(WorkspaceChangeSuite.focus("main", "2"))
+        previous: .Some(WorkspaceChangeSuite.focus("main", "1"))
+        displays: s2.displays.clone()
+    })
+
+    // Moving focus to a workspace already visible on another display reports `.Focus`.
+    let s3 = WorkspaceChangeSuite.snapshot(
+        .Some(WorkspaceChangeSuite.focus("sec", "6")),
+        [
+            WorkspaceChangeSuite.display("main", "2"),
+            WorkspaceChangeSuite.display("sec", "6"),
+        ],
+    )
+    assert WorkspaceChange.from_transition(.Some(s2.clone()), s3) == .Some(WorkspaceChange {
+        reason: .Focus
+        focused: .Some(WorkspaceChangeSuite.focus("sec", "6"))
+        previous: .Some(WorkspaceChangeSuite.focus("main", "2"))
+        displays: s3.displays.clone()
+    })
+
+    // `per_display_workspaces`: same workspace label "1" on two displays still fires `.Focus`.
+    let pd_main = WorkspaceChangeSuite.snapshot(
+        .Some(WorkspaceChangeSuite.focus("main", "1")),
+        [
+            WorkspaceChangeSuite.display("main", "1"),
+            WorkspaceChangeSuite.display("sec", "1"),
+        ],
+    )
+    let pd_sec = WorkspaceChangeSuite.snapshot(
+        .Some(WorkspaceChangeSuite.focus("sec", "1")),
+        [
+            WorkspaceChangeSuite.display("main", "1"),
+            WorkspaceChangeSuite.display("sec", "1"),
+        ],
+    )
+    assert WorkspaceChange.from_transition(.Some(pd_main), pd_sec) == .Some(WorkspaceChange {
+        reason: .Focus
+        focused: .Some(WorkspaceChangeSuite.focus("sec", "1"))
+        previous: .Some(WorkspaceChangeSuite.focus("main", "1"))
+        displays: [
+            WorkspaceChangeSuite.display("main", "1"),
+            WorkspaceChangeSuite.display("sec", "1"),
+        ]
+    })
+
+    // Unplugging a display while the surviving display keeps its workspace reports `.Displays`.
+    let single = WorkspaceChangeSuite.snapshot(
+        .Some(WorkspaceChangeSuite.focus("main", "2")),
+        [WorkspaceChangeSuite.display("main", "2")],
+    )
+    assert WorkspaceChange.from_transition(.Some(s3.clone()), single) == .Some(WorkspaceChange {
+        reason: .Displays
+        focused: .Some(WorkspaceChangeSuite.focus("main", "2"))
+        previous: .Some(WorkspaceChangeSuite.focus("sec", "6"))
+        displays: [WorkspaceChangeSuite.display("main", "2")]
+    })
+
+    // Surviving display switching at the same time as an unplug prioritizes `.Switch`.
+    let single_switched = WorkspaceChangeSuite.snapshot(
+        .Some(WorkspaceChangeSuite.focus("main", "3")),
+        [WorkspaceChangeSuite.display("main", "3")],
+    )
+    let .Some(both) = WorkspaceChange.from_transition(.Some(s3), single_switched) else {
+        assert false
+        return
+    }
+    assert both.reason == .Switch
+
+    // Focus settling from `.None` to `.Some` and clearing from `.Some` to `.None` report `.Focus`.
+    let unfocused = WorkspaceChangeSuite.snapshot(
+        .None,
+        [WorkspaceChangeSuite.display("main", "2")],
+    )
+    let .Some(gained) = WorkspaceChange.from_transition(.Some(unfocused.clone()), single) else {
+        assert false
+        return
+    }
+    assert gained.reason == .Focus
+    assert gained.previous.is_none()
+    let .Some(lost) = WorkspaceChange.from_transition(.Some(single), unfocused) else {
+        assert false
+        return
+    }
+    assert lost.reason == .Focus
+    assert lost.focused.is_none()
+}
+
+test "workspace_change: runtime captures switch, empty workspace, cross-display focus, and privacy" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main_id = outputs.displays()[0].id.clone()
+        let secondary_id = outputs.displays()[1].id.clone()
+        let main_frame = outputs.displays()[0].frame
+        let secondary_frame = outputs.displays()[1].frame
+
+        let app_a = test_app(11)
+        let app_b = test_app(22)
+        let win_a1 = test_window_for(app_a, 101u32)
+        let win_a2 = test_window_for(app_a, 102u32)
+        let win_b = test_window_for(app_b, 201u32)
+        let secret_title = "TOP_SECRET_WORKSPACE_TITLE_1076"
+        let secret_document = "file:///private/TOP_SECRET_WORKSPACE_DOC_1076.md"
+
+        let frame_a1 = test_rect(main_frame.x + 20, main_frame.y + 20, 400, 300)
+        let frame_a2 = test_rect(main_frame.x + 440, main_frame.y + 20, 400, 300)
+        let frame_b = test_rect(secondary_frame.x + 20, secondary_frame.y + 20, 400, 300)
+
+        let obs = spaceman.NativeObservation {
+            cycle: 1
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: app_a
+                        bundle_id: "com.example.alpha"
+                    }
+                    focused: .Some(win_a1)
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: win_a1
+                            frame: frame_a1
+                            resizable: true
+                            title: .Some(secret_title.clone())
+                            document: .Some(secret_document.clone())
+                        },
+                        spaceman.ObservedWindow {
+                            id: win_a2
+                            frame: frame_a2
+                            resizable: true
+                            title: .Some(secret_title.clone())
+                            document: .Some(secret_document.clone())
+                        },
+                    ]
+                },
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: app_b
+                        bundle_id: "com.example.beta"
+                    }
+                    focused: .Some(win_b)
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: win_b
+                            frame: frame_b
+                            resizable: true
+                            title: .Some(secret_title.clone())
+                            document: .Some(secret_document.clone())
+                        },
+                    ]
+                },
+            ]
+        }
+        Backend.TestControl.set_frame(win_a1, frame_a1)
+        Backend.TestControl.set_frame(win_a2, frame_a2)
+        Backend.TestControl.set_frame(win_b, frame_b)
+        Backend.TestControl.set_focused(.Some(win_a1))
+        Backend.TestControl.set_frontmost(.Some(app_a))
+        Backend.TestControl.set_observation(.Some(move obs))
+
+        let runtime = test_runtime()
+        let .Ok(first_status) = test_run_action(mut runtime, .Retile, outputs.clone()) else {
+            assert false
+            return
+        }
+        let .Some(snap1) = first_status.workspace_snapshot else {
+            assert false
+            return
+        }
+        assert snap1.displays == [
+            WorkspaceChangeSuite.display(main_id, "1"),
+            WorkspaceChangeSuite.display(secondary_id, "6"),
+        ]
+        assert snap1.focused == .Some(WorkspaceChangeSuite.focus(main_id, "1"))
+
+        // Focusing a sibling window on the same workspace produces no workspace-change event.
+        Backend.TestControl.set_focused(.Some(win_a2))
+        let .Ok(same_ws_status) = test_run_action(mut runtime, .Retile, outputs.clone()) else {
+            assert false
+            return
+        }
+        let .Some(snap_same) = same_ws_status.workspace_snapshot else {
+            assert false
+            return
+        }
+        assert WorkspaceChange.from_transition(.Some(snap1.clone()), snap_same).is_none()
+
+        // Focusing a window on the already-visible secondary display reports `.Focus`.
+        Backend.TestControl.set_focused(.Some(win_b))
+        Backend.TestControl.set_frontmost(.Some(app_b))
+        let .Ok(cross_status) = test_run_action(mut runtime, .Retile, outputs.clone()) else {
+            assert false
+            return
+        }
+        let .Some(snap2) = cross_status.workspace_snapshot else {
+            assert false
+            return
+        }
+        let .Some(cross_change) = WorkspaceChange.from_transition(.Some(snap1), snap2) else {
+            assert false
+            return
+        }
+        assert cross_change.reason == .Focus
+        assert cross_change.focused == .Some(WorkspaceChangeSuite.focus(secondary_id, "6"))
+        assert cross_change.previous == .Some(WorkspaceChangeSuite.focus(main_id, "1"))
+
+        // Switching main to empty workspace 2 reports `.Switch` with focus on `(main, 2)`.
+        let .Ok(switch_status) = test_run_action(
+            mut runtime,
+            .SwitchWorkspace { workspace: test_ws(2) },
+            outputs.clone(),
+        ) else {
+            assert false
+            return
+        }
+        let .Some(snap3) = switch_status.workspace_snapshot else {
+            assert false
+            return
+        }
+        let .Some(switch_change) = WorkspaceChange.from_transition(.Some(snap2), snap3) else {
+            assert false
+            return
+        }
+        assert switch_change.reason == .Switch
+        assert switch_change.focused == .Some(WorkspaceChangeSuite.focus(main_id, "2"))
+        assert switch_change.previous == .Some(WorkspaceChangeSuite.focus(secondary_id, "6"))
+        assert switch_change.displays == [
+            WorkspaceChangeSuite.display(main_id, "2"),
+            WorkspaceChangeSuite.display(secondary_id, "6"),
+        ]
+
+        // Privacy sentinel: no window titles, document paths, bundle IDs, or JSON nulls.
+        let json = switch_change.to_json_str()
+        let shown = "$switch_change"
+        for forbidden in [
+            secret_title,
+            secret_document,
+            "com.example.alpha",
+            "com.example.beta",
+            "null",
+        ] {
+            assert !json.contains(forbidden)
+            assert !shown.contains(forbidden)
+        }
+
+        // `refresh_status_focus` updates `workspace_snapshot` alongside `menu` when a command
+        // updates focus after constructing `CycleStatus` (such as `move-tab` or `switch-target`).
+        let stale = runtime_status(runtime, 0, outputs)
+        focus_tracker_note_shown_focus(mut runtime.focus, win_b, test_ws(6))
+        record_focused_workspace(mut runtime, test_ws(6))
+        refresh_status_focus(mut stale, runtime, outputs)
+        let .Some(refreshed) = stale.workspace_snapshot else {
+            assert false
+            return
+        }
+        assert refreshed.focused == .Some(WorkspaceChangeSuite.focus(secondary_id, "6"))
+    }
+}

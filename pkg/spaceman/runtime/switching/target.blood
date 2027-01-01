@@ -22,8 +22,7 @@ priv fn switch_target(
         let had_choice = focus_tracker_empty_choice(runtime.focus).is_some()
         note_workspace_choice(mut runtime, workspace, outputs, move prior)
         if focus_tracker_empty_choice(runtime.focus).is_some() != had_choice {
-            let visible = visible_workspaces(runtime, outputs)
-            status.menu = workspace_menu(runtime, visible.view_of(), outputs)
+            refresh_status_focus(mut status, runtime, outputs)
         }
         return status
     }
@@ -45,8 +44,7 @@ priv fn switch_target(
                 origin,
             )?
             if switching_settle_target_focus(mut runtime, workspace, window, outputs)? {
-                let visible = visible_workspaces(runtime, outputs)
-                switched.menu = workspace_menu(runtime, visible.view_of(), outputs)
+                refresh_status_focus(mut switched, runtime, outputs)
             }
             switched
         }
