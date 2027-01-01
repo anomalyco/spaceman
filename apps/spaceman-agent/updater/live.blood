@@ -1,0 +1,337 @@
+/// Startup bundle probe, detached relaunch launcher, and `Updater.Live` layer.
+namespace spaceman_agent
+
+/// Resolves the running agent's display version from `Contents/Info.plist` when stamped with
+/// `SpacemanReleaseChannel`, falling back to `VERSION` (`"0.3.11"`). Works before `Host.app_init()`.
+priv fn resolve_build_version() -> str needs { spaceman.macos.Host } {
+    let .Some(bundle_version) = spaceman.macos.stamped_bundle_version() else {
+        return VERSION
+    }
+    if release.is_version(bundle_version) {
+        bundle_version
+    } else {
+        VERSION
+    }
+}
+
+/// Probes the running bundle once on startup and classifies updater eligibility.
+priv fn probe_updater(
+    paths: AgentPaths,
+    now: std.time.Instant,
+) -> Updater.Init needs { spaceman.macos.Host, std.sys.Fs, std.sys.Process } {
+    let release_channel: Option<str> =
+        match try spaceman.macos.Host.bundle_info_string(UPDATER_RELEASE_CHANNEL_KEY) {
+            .Ok(found) => found
+            .Err(_) => .None
+        }
+    let bundle_version =
+        match try spaceman.macos.Host.bundle_info_string(UPDATER_SHORT_VERSION_KEY) {
+            .Ok(.Some(value)) => value
+            .Ok(.None) | .Err(_) => ""
+        }
+    let raw_bundle_path = match try spaceman.macos.Host.bundle_path() {
+        .Ok(path) => path
+        .Err(_) => ""
+    }
+    let bundle_path = if raw_bundle_path.is_empty() {
+        ""
+    } else {
+        match try std.sys.Fs.resolve(raw_bundle_path) {
+            .Ok(resolved) => resolved
+            .Err(_) => ""
+        }
+    }
+    let executable_path = match try std.sys.Process.self_path() {
+        .Ok(raw_exe) => match try std.sys.Fs.resolve(raw_exe) {
+            .Ok(resolved) => resolved
+            .Err(_) => ""
+        }
+        .Err(_) => ""
+    }
+    let has_info_plist = if bundle_path.is_empty() {
+        false
+    } else {
+        let plist = std.path.join(bundle_path, "Contents/Info.plist")
+        match try std.sys.Fs.stat(plist) {
+            .Ok(plist_stat) => plist_stat.kind is .File
+            .Err(_) => false
+        }
+    }
+    let parent_access: Updater.Access = if bundle_path.is_empty() {
+        .ReadOnly
+    } else {
+        match try std.path.parent(bundle_path) {
+            .Ok(parent) => if spaceman.macos.Host.path_writable(parent) {
+                .Writable
+            } else {
+                .ReadOnly
+            }
+            .Err(_) => .ReadOnly
+        }
+    }
+    let bundle_access: Updater.Access = if !bundle_path.is_empty()
+        && spaceman.macos.Host.path_writable(bundle_path)
+    {
+        .Writable
+    } else {
+        .ReadOnly
+    }
+    let probe = Updater.BundleProbe {
+        updates_disabled: paths.updates_disabled
+        bundle_id: paths.bundle_id.clone()
+        release_channel
+        raw_bundle_path
+        bundle_path: bundle_path.clone()
+        executable_path: executable_path.clone()
+        has_info_plist
+        bundle_version: bundle_version.clone()
+        parent_access
+        bundle_access
+    }
+    let eligibility = Updater.classify(probe)
+    let version = if release.is_version(bundle_version) { bundle_version } else { VERSION }
+    let initial_channel: Option<Updater.Channel> = match eligibility {
+        .Enabled { channel: stamped, .. } => match try load_config_or_default_at(paths.config) {
+            .Ok(config) => .Some(resolve_target_channel_at(
+                stamped,
+                config,
+                paths.updates_dir,
+                version,
+            ))
+            .Err(_) => .None
+        }
+        .Disabled => .None
+    }
+    let support_override: Option<str> = if paths.support_overridden {
+        .Some(paths.support_dir.clone())
+    } else {
+        .None
+    }
+    let config_override: Option<str> = if paths.config_overridden {
+        .Some(paths.config.clone())
+    } else {
+        .None
+    }
+    Updater.Init {
+        eligibility
+        version
+        bundle_path
+        exe_path: executable_path
+        updates_dir: paths.updates_dir.clone()
+        agent_log: paths.agent_log.clone()
+        host_os: spaceman.macos.Host.os_version()
+        started_at: now
+        config_path: .Some(paths.config.clone())
+        initial_channel
+        home_dir: paths.home_dir.clone()
+        support_override
+        config_override
+        has_path_override: paths.support_overridden || paths.config_overridden
+    }
+}
+
+/// Spawns a detached `/bin/sh` helper that waits for `pid` to exit (releasing `control.lock`)
+/// and then runs `exec /usr/bin/open "$2"`.
+priv fn spawn_relaunch(pid: u32, bundle_path: str) -> std.Result<(), str> needs { std.sys.Process } {
+    let command = updater_relaunch_command(pid, bundle_path)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: true
+        detached: true
+    }
+    let spawned_result = try std.sys.spawn_io(command, options)
+    let child = match move spawned_result {
+        .Ok(spawned) => spawned
+        .Err(error) => return .Err(
+            "couldn't schedule the relaunch: ${spaceman.store.format_os_error(error)}",
+        )
+    }
+    let detached = std.sys.IoChild.detach(move child)
+    match move detached {
+        .Ok(_) => .Ok(())
+        .Err(detach_error) => {
+            let std.sys.IoDetachError { child: stuck, error: _ } = move detach_error
+            std.sys.IoChild.abort(move stuck)
+            .Err("couldn't detach the relaunch process")
+        }
+    }
+}
+
+/// Live main-thread `Updater` layer backed by two `Channel<IoChild>(1)` slots.
+pub layer Updater.Live(
+    move init: Updater.Init,
+): Updater needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let active_slot: std.sync.Channel<std.sys.IoChild> = new_updater_child_slot()
+    defer release_updater_slot(move active_slot)
+    let staged_slot: std.sync.Channel<std.sys.IoChild> = new_updater_child_slot()
+    defer release_updater_slot(move staged_slot)
+    let core: std.sync.Shared<std.sync.Mutex<Updater.Core>> = new_updater_core(init)
+    defer release_updater_core(move core)
+
+    fn status() -> spaceman.runtime.UiUpdateStatus {
+        core.with_mutex { c => c.status() }
+    }
+
+    fn detail() -> Option<str> {
+        core.with_mutex { c => c.detail() }
+    }
+
+    fn switch_sha256() -> Option<str> {
+        core.with_mutex { c => c.switch_sha256() }
+    }
+
+    fn revision() -> u64 {
+        core.with_mutex { c => c.revision }
+    }
+
+    fn is_ready() -> bool {
+        core.with_mutex { c => c.is_ready() }
+    }
+
+    fn check_now() {
+        updater_sync_channel(init, core, active_slot, staged_slot)
+        let should_spawn = core.with_mutex { mut c =>
+            if !c.is_live() {
+                false
+            } else {
+                let _ = c.request_check()
+                c.active_kind is .Idle
+            }
+        }
+        if should_spawn {
+            updater_start_check_if_due(init, core, active_slot, staged_slot, monotonic_now())
+        }
+    }
+
+    fn confirm_switch() {
+        updater_sync_channel(init, core, active_slot, staged_slot)
+        let should_spawn = core.with_mutex { mut c =>
+            if c.confirm_switch() {
+                c.active_kind is .Idle
+            } else {
+                false
+            }
+        }
+        if should_spawn {
+            updater_start_check_if_due(init, core, active_slot, staged_slot, monotonic_now())
+        }
+    }
+
+    fn confirm_switch_for(sha256: str) {
+        updater_sync_channel(init, core, active_slot, staged_slot)
+        let should_spawn = core.with_mutex { mut c =>
+            if c.confirm_switch_for(sha256) {
+                c.active_kind is .Idle
+            } else {
+                false
+            }
+        }
+        if should_spawn {
+            updater_start_check_if_due(init, core, active_slot, staged_slot, monotonic_now())
+        }
+    }
+
+    fn open_download() {
+        let target_url: Option<str> = core.with_mutex { c =>
+            match c.phase {
+                .Download { url, .. } => .Some(url.clone())
+                _ => .None
+            }
+        }
+        let .Some(url) = move target_url else { return }
+        if !is_allowed_download_url(url) {
+            append_agent_log_line(init.agent_log, "updater: refused to open disallowed download URL")
+            return
+        }
+        match try spaceman.macos.Host.open_url(url) {
+            .Ok(()) => {}
+            .Err(error) => append_agent_log_line(
+                init.agent_log,
+                "updater: could not open download URL: ${error.to_str()}",
+            )
+        }
+    }
+
+    fn install() -> spaceman.runtime.InstallOutcome fails { spaceman.runtime.LoopHost.Error } {
+        let version = match updater_apply_staged(
+            init,
+            core,
+            active_slot,
+            staged_slot,
+            UPDATER_APPLY_TIMEOUT_MS,
+            "install",
+        ) {
+            .Ok(applied) => applied
+            .Err(message) => fail spaceman.runtime.LoopHost.Error { kind: .Update, message }
+        }
+        let relaunch: std.Result<(), str> = if init.has_path_override {
+            .Err("automatic relaunch is skipped when SPACEMAN_APPLICATION_SUPPORT or SPACEMAN_CONFIG is set")
+        } else {
+            spawn_relaunch(std.sys.Process.pid(), init.bundle_path)
+        }
+        match move relaunch {
+            .Ok(()) => {
+                core.with_mutex { mut c => c.note_installed() }
+                append_agent_log_line(
+                    init.agent_log,
+                    "updater: installed Spaceman $version; relaunch scheduled",
+                )
+                .Installed { version }
+            }
+            .Err(error) => {
+                core.with_mutex { mut c => c.note_needs_reopen(version) }
+                append_agent_log_line(
+                    init.agent_log,
+                    "updater: installed Spaceman $version, reopen required: $error",
+                )
+                .NeedsReopen { version, error }
+            }
+        }
+    }
+
+    fn install_on_quit() {
+        if updater_apply_staged(
+            init,
+            core,
+            active_slot,
+            staged_slot,
+            UPDATER_QUIT_APPLY_TIMEOUT_MS,
+            "install on quit",
+        ) is .Ok(version) {
+            core.with_mutex { mut c => c.note_installed() }
+            append_agent_log_line(init.agent_log, "updater: installed Spaceman $version on quit")
+        }
+    }
+
+    fn step(now: std.time.Instant) -> bool {
+        let before_rev = core.with_mutex { c => c.revision }
+        let has_active = core.with_mutex { c => !(c.active_kind is .Idle) }
+        if has_active {
+            updater_poll_active(init, core, active_slot, staged_slot, now)
+        } else {
+            updater_poll_staged(init, core, staged_slot, now)
+        }
+        updater_start_check_if_due(init, core, active_slot, staged_slot, now)
+        let after_rev = core.with_mutex { c => c.revision }
+        after_rev != before_rev
+    }
+
+    fn shutdown() {
+        core.with_mutex { mut c =>
+            c.stop = true
+            updater_core_clear_active(mut c)
+            c.staged = .None
+        }
+        abort_slot_child(active_slot)
+        let _ = discard_slot_child(staged_slot)
+    }
+}

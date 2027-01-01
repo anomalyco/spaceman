@@ -1,0 +1,904 @@
+/// Two-slot `IoChild` subprocess coordinator, polling drivers, and staged apply driver.
+namespace spaceman_agent
+
+priv fn release_updater_slot(
+    move slot: std.sync.Channel<std.sys.IoChild>,
+) needs { std.sys.Process } {
+    let items = std.sync.Channel.into_vec(move slot)
+    for child in move items {
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+priv fn release_updater_core(move core: std.sync.Shared<std.sync.Mutex<Updater.Core>>) {
+    std.sync.Shared.release_mutex(move core)
+}
+
+priv fn new_updater_child_slot() -> std.sync.Channel<std.sys.IoChild> {
+    std.sync.Channel.new<std.sys.IoChild>(1u64)
+}
+
+priv fn new_updater_core(
+    init: Updater.Init,
+) -> std.sync.Shared<std.sync.Mutex<Updater.Core>> {
+    let core = Updater.Core.new(init.eligibility.clone(), init.started_at)
+    if init.initial_channel is .Some(target) {
+        let _ = core.select_channel(target)
+    }
+    std.sync.Shared.new_mutex<Updater.Core>(move core)
+}
+
+priv fn take_slot_child(slot: std.sync.Channel<std.sys.IoChild>) -> Option<std.sys.IoChild> {
+    let received = slot.try_recv()
+    match move received {
+        .Ok(child) => .Some(move child)
+        .Err(_) => .None
+    }
+}
+
+priv fn put_slot_child(
+    slot: std.sync.Channel<std.sys.IoChild>,
+    move child: std.sys.IoChild,
+) needs { std.sys.Process } {
+    let sent = slot.try_send(move child)
+    match move sent {
+        .Ok(()) => {}
+        .Err(send_error) => match move send_error {
+            .Full { item } => std.sys.IoChild.abort(move item)
+            .Closed { item } => std.sys.IoChild.abort(move item)
+        }
+    }
+}
+
+priv fn abort_slot_child(
+    slot: std.sync.Channel<std.sys.IoChild>,
+) needs { std.sys.Process } {
+    let taken = take_slot_child(slot)
+    if move taken is .Some(child) {
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+priv fn finish_exited_or_abort(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match try std.sys.IoChild.try_wait(mut child) {
+        .Ok(.Some(_)) => match try std.sys.IoChild.close_exit(move child) {
+            .Ok(_) | .Err(_) => {}
+        }
+        .Ok(.None) | .Err(_) => std.sys.IoChild.abort(move child)
+    }
+}
+
+/// Sends `DISCARD\n` and waits briefly for the helper to exit cleanly; returns `false` if aborted.
+priv fn discard_staged_child(move child: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    match try std.sys.IoChild.write_all(mut child, b"DISCARD\n") {
+        .Ok(()) | .Err(_) => {}
+    }
+    std.sys.IoChild.close_stdin(mut child)
+    let wait_ns = UPDATER_DISCARD_TIMEOUT_MS * AGENT_NANOS_PER_MILLI
+    match try std.sys.IoChild.wait_within(mut child, wait_ns) {
+        .Ok(.Some(_)) => {
+            match try std.sys.IoChild.close_exit(move child) {
+                .Ok(_) | .Err(_) => {}
+            }
+            true
+        }
+        .Ok(.None) | .Err(_) => {
+            std.sys.IoChild.abort(move child)
+            false
+        }
+    }
+}
+
+priv fn discard_slot_child(
+    slot: std.sync.Channel<std.sys.IoChild>,
+) -> bool needs { std.sys.Process } {
+    let taken = take_slot_child(slot)
+    if move taken is .Some(child) {
+        discard_staged_child(move child)
+    } else {
+        true
+    }
+}
+
+priv fn find_newline_byte(bytes: [u8]) -> Option<u64> {
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn extract_first_line(bytes: [u8], newline_at: u64) -> Option<str> {
+    let end = if newline_at > 0u64 && bytes[newline_at - 1u64] == '\r' {
+        newline_at - 1u64
+    } else {
+        newline_at
+    }
+    match try std.text.from_utf8_slice(bytes[0u64..end]) {
+        .Ok(line) => .Some(line)
+        .Err(_) => .None
+    }
+}
+
+priv fn drain_stderr_nonblocking(mut child: std.sys.IoChild, mut err_buffer: std.bytes.Bytes) {
+    let scratch = std.bytes.Bytes.new()
+    for _ in 0..8u64 {
+        scratch.clear()
+        match try std.sys.IoChild.read_stderr_within(mut child, mut scratch, 0u64) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    break
+                }
+                if err_buffer.len() < UPDATER_MAX_ERR_BYTES {
+                    let room = UPDATER_MAX_ERR_BYTES - err_buffer.len()
+                    let take = if scratch.len() < room { scratch.len() } else { room }
+                    err_buffer.push_bytes(scratch.view_range(0u64, take))
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn first_stderr_summary(err_buffer: [u8]) -> str {
+    if err_buffer.is_empty() {
+        return ""
+    }
+    let text = std.text.from_utf8_lossy(err_buffer)
+    let end = text.find("\n") ?? text.len()
+    std.text.trim(text[0u64..end].clone())
+}
+
+/// Minimal environment for `--internal-update-{check,stage}` so `AgentPaths.resolve` resolves the
+/// exact same `updates_dir` and `config` (including `SPACEMAN_CONFIG` when set) without
+/// inheriting unrelated variables.
+priv fn updater_helper_env(init: Updater.Init) -> Vec<str> {
+    let env = updater_stripped_env()
+    if init.home_dir is .Some(dir) && !dir.is_empty() {
+        env.push("HOME=$dir")
+    }
+    if init.support_override is .Some(dir) {
+        env.push("SPACEMAN_APPLICATION_SUPPORT=$dir")
+    }
+    if init.config_override is .Some(path) {
+        env.push("SPACEMAN_CONFIG=$path")
+    }
+    env
+}
+
+priv fn spawn_updater_helper(
+    init: Updater.Init,
+    move args: Vec<str>,
+    target_channel: Option<Updater.Channel>,
+    confirmed_sha256: Option<str>,
+) -> std.Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let full_args = move args
+    if target_channel is .Some(channel) {
+        full_args.push("--channel")
+        full_args.push(channel.to_str())
+        if confirmed_sha256 is .Some(sha) && release.is_sha256(sha) {
+            full_args.push("--confirm-sha256")
+            full_args.push(sha.clone())
+        }
+    }
+    let command = std.sys.command(init.exe_path)
+    command.args = move full_args
+    command.env = .Some(updater_helper_env(init))
+    let spawned = try std.sys.spawn_io(command, std.sys.SpawnOptions.piped())
+    match move spawned {
+        .Ok(child) => .Ok(move child)
+        .Err(error) => .Err(spaceman.store.format_os_error(error))
+    }
+}
+
+priv fn spawn_check_helper(
+    init: Updater.Init,
+    options: Updater.CheckOptions,
+) -> std.Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["--internal-update-check"]
+    if options.cleanup is .Run {
+        args.push("--cleanup")
+    }
+    if options.keep_name is .Some(name) && is_staging_dir_name(name) {
+        args.push("--keep")
+        args.push(name.clone())
+    }
+    spawn_updater_helper(init, move args, options.target_channel, options.confirmed_sha256)
+}
+
+priv fn spawn_stage_helper(
+    init: Updater.Init,
+    options: Updater.StageOptions,
+) -> std.Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["--internal-update-stage"]
+    spawn_updater_helper(init, move args, options.target_channel, options.confirmed_sha256)
+}
+
+priv enum Updater.ApplyOutcome {
+    Applied { version: str }
+    Rollback { stage_dir: str }
+    TimedOut
+    Failed { message: str }
+}
+
+priv fn apply_staged_child(
+    move child: std.sys.IoChild,
+    bundle_path: str,
+    timeout_ms: u64,
+) -> Updater.ApplyOutcome needs { std.sys.Process, std.sys.Clock } {
+    match try std.sys.IoChild.write_all(mut child, b"APPLY\n") {
+        .Ok(()) => {}
+        .Err(error) => {
+            std.sys.IoChild.abort(move child)
+            return .Failed {
+                message: "could not talk to update helper: ${spaceman.store.format_os_error(error)}"
+            }
+        }
+    }
+    std.sys.IoChild.close_stdin(mut child)
+
+    let started = monotonic_now()
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let parsed_line: Option<str> = .None
+    let timed_out = false
+    let failed_message: Option<str> = .None
+
+    loop {
+        if find_newline_byte(out.view_of()) is .Some(nl) {
+            match extract_first_line(out.view_of(), nl) {
+                .Some(line) => parsed_line = .Some(move line)
+                .None => failed_message = .Some("update helper emitted invalid UTF-8")
+            }
+            break
+        }
+        if out.len() > UPDATER_MAX_OUT_BYTES {
+            failed_message = .Some("update helper output exceeded limit")
+            break
+        }
+        let elapsed_ms = spaceman.duration_to_ms(spaceman.elapsed_since(started, monotonic_now()))
+        if elapsed_ms >= timeout_ms {
+            timed_out = true
+            break
+        }
+        let remaining_ms = timeout_ms - elapsed_ms
+        let slice_ms = if remaining_ms < 250u64 { remaining_ms } else { 250u64 }
+        let slice_ns = slice_ms * AGENT_NANOS_PER_MILLI
+        match try std.sys.IoChild.read_stdout_within(mut child, mut out, slice_ns) {
+            .Ok(got) => {
+                drain_stderr_nonblocking(mut child, mut err)
+                if got == 0u64 {
+                    if find_newline_byte(out.view_of()) is .Some(nl) {
+                        parsed_line = extract_first_line(out.view_of(), nl)
+                    } else {
+                        let detail = first_stderr_summary(err.view_of())
+                        failed_message = if detail.is_empty() {
+                            .Some("update helper exited before reporting a result")
+                        } else {
+                            .Some("update helper exited: $detail")
+                        }
+                    }
+                    break
+                }
+            }
+            .Err(error) => {
+                drain_stderr_nonblocking(mut child, mut err)
+                if !(error.kind is .TimedOut) && !(error.kind is .WouldBlock) {
+                    failed_message = .Some(
+                        "update helper read failed: ${spaceman.store.format_os_error(error)}",
+                    )
+                    break
+                }
+            }
+        }
+    }
+
+    if timed_out {
+        std.sys.IoChild.abort(move child)
+        return .TimedOut
+    }
+    let exit_wait_ns = UPDATER_DISCARD_TIMEOUT_MS * AGENT_NANOS_PER_MILLI
+    match try std.sys.IoChild.wait_within(mut child, exit_wait_ns) {
+        .Ok(.Some(_)) => match try std.sys.IoChild.close_exit(move child) {
+            .Ok(_) | .Err(_) => {}
+        }
+        .Ok(.None) | .Err(_) => std.sys.IoChild.abort(move child)
+    }
+    if move failed_message is .Some(message) {
+        return .Failed { message }
+    }
+    let .Some(line) = move parsed_line else {
+        return .Failed { message: "update helper returned no result" }
+    }
+    match Updater.Event.parse(line, bundle_path) {
+        .Some(.Applied { version }) => .Applied { version }
+        .Some(.Rollback { stage_dir }) => .Rollback { stage_dir }
+        .Some(.Error { message }) => .Failed { message }
+        _ => .Failed { message: "update helper returned an invalid response" }
+    }
+}
+
+priv fn updater_log_retained(
+    init: Updater.Init,
+    stage_dir: str,
+) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    match record_retained_recovery(init.updates_dir, stage_dir) {
+        .Ok(()) => append_agent_log_line(
+            init.agent_log,
+            "updater: retained stage directory for recovery: $stage_dir",
+        )
+        .Err(message) => append_agent_log_line(
+            init.agent_log,
+            "updater: could not record retained recovery directory ($message): $stage_dir",
+        )
+    }
+}
+
+priv fn updater_write_receipt_logged(
+    init: Updater.Init,
+    meta: Updater.StagedMeta,
+    version: str,
+) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let receipt = Updater.Receipt {
+        sha256: meta.sha256.clone()
+        version: version.clone()
+        executable: meta.exe_sha256.clone()
+    }
+    if write_installed_receipt(init.updates_dir, receipt) is .Err(message) {
+        append_agent_log_line(init.agent_log, "updater: $message")
+    }
+}
+
+priv fn is_stage_retained(updates_dir: str, stage_dir: str) -> bool needs { std.sys.Fs } {
+    let .Ok(retained) = read_retained_recovery(updates_dir) else { return true }
+    if retained.contains(stage_dir) {
+        return true
+    }
+    if (try std.path.file_name(stage_dir)) is .Ok(name) {
+        return retained.contains(name)
+    }
+    false
+}
+
+/// Reads the effective target channel from `init.config_path`, returning `.None` when disabled,
+/// unconfigured (tests), or when `config.toml` cannot be parsed (preserving the last channel).
+priv fn updater_read_configured_channel(
+    init: Updater.Init,
+) -> Option<Updater.Channel> needs { std.sys.Fs } {
+    let .Enabled { channel: stamped, .. } = init.eligibility else {
+        return .None
+    }
+    let .Some(path) = init.config_path else {
+        return .None
+    }
+    match try load_config_or_default_at(path) {
+        .Ok(config) => .Some(resolve_target_channel_at(
+            stamped,
+            config,
+            init.updates_dir,
+            init.version,
+        ))
+        .Err(_) => .None
+    }
+}
+
+/// Syncs `Updater.Core`'s selected channel from `config.toml`, aborting any stale active helper
+/// and discarding any staged bundle from another channel.
+priv fn updater_sync_channel(
+    init: Updater.Init,
+    core: std.sync.Shared<std.sync.Mutex<Updater.Core>>,
+    active_slot: std.sync.Channel<std.sys.IoChild>,
+    staged_slot: std.sync.Channel<std.sys.IoChild>,
+) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(target) = updater_read_configured_channel(init) else { return }
+    let change = core.with_mutex { mut c => c.select_channel(target) }
+    if change.abort_active {
+        abort_slot_child(active_slot)
+    }
+    if change.discard_staged && !discard_slot_child(staged_slot) {
+        core.with_mutex { mut c => c.cleanup_done = false }
+    }
+}
+
+priv fn updater_start_check_if_due(
+    init: Updater.Init,
+    core: std.sync.Shared<std.sync.Mutex<Updater.Core>>,
+    active_slot: std.sync.Channel<std.sys.IoChild>,
+    staged_slot: std.sync.Channel<std.sys.IoChild>,
+    now: std.time.Instant,
+) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let is_due = core.with_mutex { c =>
+        c.is_live()
+            && (c.active_kind is .Idle)
+            && (c.check_requested || spaceman.instant_ge(now, c.next_check))
+    }
+    if !is_due {
+        return
+    }
+    updater_sync_channel(init, core, active_slot, staged_slot)
+    let spawn_options: Option<Updater.CheckOptions> = core.with_mutex { mut c =>
+        let due = c.is_live()
+            && (c.active_kind is .Idle)
+            && (c.check_requested || spaceman.instant_ge(now, c.next_check))
+        if !due {
+            .None
+        } else {
+            let before = c.status()
+            c.check_requested = false
+            let cleanup: Updater.CleanupMode = if !c.cleanup_done { .Run } else { .Skip }
+            let keep_name: Option<str> = match c.staged {
+                .Some(meta) => match try std.path.file_name(meta.stage_dir) {
+                    .Ok(name) => .Some(name)
+                    .Err(_) => .None
+                }
+                .None => .None
+            }
+            let stamped_channel: Option<Updater.Channel> = match c.eligibility {
+                .Enabled { channel, .. } => .Some(channel)
+                .Disabled => .None
+            }
+            let target_channel = c.selected_channel
+            let confirmed_sha256: Option<str> = match (stamped_channel, target_channel) {
+                (.Some(stamped), .Some(channel)) if channel != stamped =>
+                    c.confirmed_sha_for(channel)
+                _ => .None
+            }
+            match c.phase {
+                .Idle | .UpToDate | .Failed | .Download | .Switch => {
+                    c.phase = .Checking
+                }
+                _ => {}
+            }
+            let _ = updater_core_bump_if_changed(mut c, before)
+            .Some(Updater.CheckOptions { cleanup, keep_name, target_channel, confirmed_sha256 })
+        }
+    }
+    let .Some(options) = move spawn_options else { return }
+    let ran_cleanup = options.cleanup is .Run
+    let spawned = spawn_check_helper(init, options)
+    match move spawned {
+        .Ok(child) => {
+            core.with_mutex { mut c =>
+                c.note_active_started(.Check, now)
+                c.active_cleanup = ran_cleanup
+            }
+            put_slot_child(active_slot, move child)
+        }
+        .Err(message) => {
+            append_agent_log_line(init.agent_log, "updater: could not start check helper: $message")
+            core.with_mutex { mut c =>
+                c.note_active_failure(now)
+            }
+        }
+    }
+}
+
+priv fn updater_start_stage(
+    init: Updater.Init,
+    core: std.sync.Shared<std.sync.Mutex<Updater.Core>>,
+    active_slot: std.sync.Channel<std.sys.IoChild>,
+    staged_slot: std.sync.Channel<std.sys.IoChild>,
+    now: std.time.Instant,
+) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    // Re-read `config.toml` before spawning `--internal-update-stage` so `selected_channel`
+    // matches the persisted config the helper independently enforces (same-UID defense in depth).
+    if init.config_path.is_some() {
+        let .Some(configured) = updater_read_configured_channel(init) else {
+            append_agent_log_line(
+                init.agent_log,
+                "updater: skipping stage because configured update channel could not be read",
+            )
+            core.with_mutex { mut c => c.note_active_failure(now) }
+            return
+        }
+        let change = core.with_mutex { mut c => c.select_channel(configured) }
+        if change.abort_active {
+            abort_slot_child(active_slot)
+        }
+        if change.discard_staged && !discard_slot_child(staged_slot) {
+            core.with_mutex { mut c => c.cleanup_done = false }
+        }
+        if change.changed {
+            return
+        }
+    }
+    let stage_options: Option<Updater.StageOptions> = core.with_mutex { mut c =>
+        if !c.is_live() {
+            .None
+        } else {
+            let stamped_channel: Option<Updater.Channel> = match c.eligibility {
+                .Enabled { channel, .. } => .Some(channel)
+                .Disabled => .None
+            }
+            let target_channel = c.selected_channel
+            let confirmed_sha256: Option<str> = match (stamped_channel, target_channel) {
+                (.Some(stamped), .Some(channel)) if channel != stamped =>
+                    c.take_confirmed_sha_for(channel)
+                _ => .None
+            }
+            .Some(Updater.StageOptions { target_channel, confirmed_sha256 })
+        }
+    }
+    let .Some(options) = move stage_options else { return }
+    let spawned = spawn_stage_helper(init, options)
+    match move spawned {
+        .Ok(child) => {
+            core.with_mutex { mut c =>
+                c.note_active_started(.Stage, now)
+            }
+            put_slot_child(active_slot, move child)
+        }
+        .Err(message) => {
+            append_agent_log_line(init.agent_log, "updater: could not start stage helper: $message")
+            core.with_mutex { mut c =>
+                c.note_active_failure(now)
+            }
+        }
+    }
+}
+
+priv fn drain_stdout_nonblocking(
+    mut child: std.sys.IoChild,
+    mut out: std.bytes.Bytes,
+) -> (bool, Option<str>) {
+    for _ in 0..64u64 {
+        if find_newline_byte(out.view_of()).is_some() || out.len() > UPDATER_MAX_OUT_BYTES {
+            return (false, .None)
+        }
+        match try std.sys.IoChild.read_stdout_within(mut child, mut out, 0u64) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    return (true, .None)
+                }
+            }
+            .Err(error) => {
+                if !(error.kind is .TimedOut) && !(error.kind is .WouldBlock) {
+                    return (false, .Some(spaceman.store.format_os_error(error)))
+                }
+                return (false, .None)
+            }
+        }
+    }
+    (false, .None)
+}
+
+priv struct Updater.PollDecision {
+    priv should_poll: bool
+    priv timed_out: bool
+    priv out_buffer: std.bytes.Bytes
+    priv err_buffer: std.bytes.Bytes
+}
+
+priv fn updater_poll_active(
+    init: Updater.Init,
+    core: std.sync.Shared<std.sync.Mutex<Updater.Core>>,
+    active_slot: std.sync.Channel<std.sys.IoChild>,
+    staged_slot: std.sync.Channel<std.sys.IoChild>,
+    now: std.time.Instant,
+) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let poll = core.with_mutex { mut c =>
+        let kind = c.active_kind
+        if kind is .Idle {
+            Updater.PollDecision {
+                should_poll: false
+                timed_out: false
+                out_buffer: std.bytes.Bytes.new()
+                err_buffer: std.bytes.Bytes.new()
+            }
+        } else {
+            let timeout_ms = match kind {
+                .Check => UPDATER_CHECK_TIMEOUT_MS
+                .Stage => UPDATER_STAGE_TIMEOUT_MS
+                .Idle => 0u64
+            }
+            let timed_out = spaceman.duration_ge(
+                spaceman.elapsed_since(c.active_started_at, now),
+                spaceman.duration_from_ms(timeout_ms),
+            )
+            let due = timed_out || spaceman.duration_ge(
+                spaceman.elapsed_since(c.last_poll_at, now),
+                spaceman.duration_from_ms(UPDATER_ACTIVE_POLL_MS),
+            )
+            if !due {
+                Updater.PollDecision {
+                    should_poll: false
+                    timed_out: false
+                    out_buffer: std.bytes.Bytes.new()
+                    err_buffer: std.bytes.Bytes.new()
+                }
+            } else {
+                c.last_poll_at = now
+                let out_copy = std.bytes.Bytes.with_capacity(c.out_buffer.len())
+                out_copy.push_bytes(c.out_buffer.view_of())
+                let err_copy = std.bytes.Bytes.with_capacity(c.err_buffer.len())
+                err_copy.push_bytes(c.err_buffer.view_of())
+                Updater.PollDecision {
+                    should_poll: true
+                    timed_out
+                    out_buffer: move out_copy
+                    err_buffer: move err_copy
+                }
+            }
+        }
+    }
+    let Updater.PollDecision {
+        should_poll,
+        timed_out,
+        out_buffer: out,
+        err_buffer: err,
+    } = move poll
+    if !should_poll {
+        return
+    }
+    let taken_active = take_slot_child(active_slot)
+    let .Some(child) = move taken_active else {
+        core.with_mutex { mut c => c.note_active_failure(now) }
+        return
+    }
+    if timed_out {
+        std.sys.IoChild.abort(move child)
+        append_agent_log_line(init.agent_log, "updater: helper timed out and was aborted")
+        core.with_mutex { mut c => c.note_active_failure(now) }
+        return
+    }
+    let (stdout_eof, read_failed) = drain_stdout_nonblocking(mut child, mut out)
+    let exited = if find_newline_byte(out.view_of()).is_none()
+        && out.len() <= UPDATER_MAX_OUT_BYTES
+        && read_failed.is_none()
+    {
+        match try std.sys.IoChild.try_wait(mut child) {
+            .Ok(.Some(_)) => true
+            .Ok(.None) => false
+            .Err(_) => true
+        }
+    } else {
+        false
+    }
+    // Re-drain after observing exit so a line written just before exit is never lost.
+    if exited && !stdout_eof {
+        let (eof_after, err_after) = drain_stdout_nonblocking(mut child, mut out)
+        stdout_eof = eof_after
+        read_failed = err_after
+    }
+    drain_stderr_nonblocking(mut child, mut err)
+
+    if out.len() > UPDATER_MAX_OUT_BYTES {
+        std.sys.IoChild.abort(move child)
+        append_agent_log_line(init.agent_log, "updater: helper stdout exceeded 16 KiB limit")
+        core.with_mutex { mut c => c.note_active_failure(now) }
+        return
+    }
+    if move read_failed is .Some(message) {
+        std.sys.IoChild.abort(move child)
+        append_agent_log_line(init.agent_log, "updater: helper read failed: $message")
+        core.with_mutex { mut c => c.note_active_failure(now) }
+        return
+    }
+
+    if find_newline_byte(out.view_of()) is .Some(nl) {
+        let parsed: Option<Updater.Event> = match extract_first_line(out.view_of(), nl) {
+            .Some(line) => Updater.Event.parse(line, init.bundle_path)
+            .None => .None
+        }
+        let .Some(event) = move parsed else {
+            std.sys.IoChild.abort(move child)
+            append_agent_log_line(init.agent_log, "updater: helper emitted an invalid event line")
+            core.with_mutex { mut c => c.note_active_failure(now) }
+            return
+        }
+        if updater_read_configured_channel(init) is .Some(target) {
+            let change = core.with_mutex { mut c => c.select_channel(target) }
+            if change.discard_staged && !discard_slot_child(staged_slot) {
+                core.with_mutex { mut c => c.cleanup_done = false }
+            }
+            if change.abort_active {
+                if event is .Staged {
+                    if !discard_staged_child(move child) {
+                        core.with_mutex { mut c => c.cleanup_done = false }
+                    }
+                } else {
+                    finish_exited_or_abort(move child)
+                }
+                return
+            }
+        }
+        let event_slot: Option<Updater.Event> = .Some(move event)
+        let transition: Updater.Transition = core.with_mutex { mut c =>
+            let step: Updater.Transition = match event_slot.take() {
+                .Some(next_event) => c.apply_event(move next_event, now)
+                .None => .Unchanged
+            }
+            step
+        }
+        match move transition {
+            .Unchanged => finish_exited_or_abort(move child)
+            .DiscardActive => {
+                if !discard_staged_child(move child) {
+                    core.with_mutex { mut c => c.cleanup_done = false }
+                }
+            }
+            .DiscardStaged => {
+                finish_exited_or_abort(move child)
+                if !discard_slot_child(staged_slot) {
+                    core.with_mutex { mut c => c.cleanup_done = false }
+                }
+            }
+            .StartStage => {
+                finish_exited_or_abort(move child)
+                updater_start_stage(init, core, active_slot, staged_slot, now)
+            }
+            .PromoteActiveToStaged => {
+                let previous = take_slot_child(staged_slot)
+                put_slot_child(staged_slot, move child)
+                if move previous is .Some(old_child) {
+                    if !discard_staged_child(move old_child) {
+                        core.with_mutex { mut c => c.cleanup_done = false }
+                    }
+                }
+            }
+            .LogError { message } => {
+                finish_exited_or_abort(move child)
+                append_agent_log_line(init.agent_log, "updater: $message")
+            }
+        }
+        return
+    }
+
+    if exited || stdout_eof {
+        finish_exited_or_abort(move child)
+        let detail = first_stderr_summary(err.view_of())
+        if detail.is_empty() {
+            append_agent_log_line(init.agent_log, "updater: helper exited without output")
+        } else {
+            append_agent_log_line(init.agent_log, "updater: helper exited: $detail")
+        }
+        core.with_mutex { mut c => c.note_active_failure(now) }
+        return
+    }
+
+    let out_slot: Option<std.bytes.Bytes> = .Some(move out)
+    let err_slot: Option<std.bytes.Bytes> = .Some(move err)
+    core.with_mutex { mut c =>
+        if out_slot.take() is .Some(saved_out) {
+            c.out_buffer = move saved_out
+        }
+        if err_slot.take() is .Some(saved_err) {
+            c.err_buffer = move saved_err
+        }
+    }
+    put_slot_child(active_slot, move child)
+}
+
+priv fn updater_poll_staged(
+    init: Updater.Init,
+    core: std.sync.Shared<std.sync.Mutex<Updater.Core>>,
+    staged_slot: std.sync.Channel<std.sys.IoChild>,
+    now: std.time.Instant,
+) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let due = core.with_mutex { mut c =>
+        if c.staged.is_none() || !(c.active_kind is .Idle) {
+            false
+        } else if !spaceman.duration_ge(
+            spaceman.elapsed_since(c.last_staged_poll_at, now),
+            spaceman.duration_from_ms(UPDATER_STAGED_POLL_MS),
+        ) {
+            false
+        } else {
+            c.last_staged_poll_at = now
+            true
+        }
+    }
+    if !due {
+        return
+    }
+    let taken_staged = take_slot_child(staged_slot)
+    let .Some(child) = move taken_staged else {
+        core.with_mutex { mut c => c.note_staged_died() }
+        return
+    }
+    let exited = match try std.sys.IoChild.try_wait(mut child) {
+        .Ok(.Some(_)) => true
+        .Ok(.None) => false
+        .Err(_) => true
+    }
+    if exited {
+        finish_exited_or_abort(move child)
+        append_agent_log_line(init.agent_log, "updater: staged helper exited unexpectedly")
+        core.with_mutex { mut c => c.note_staged_died() }
+    } else {
+        put_slot_child(staged_slot, move child)
+    }
+}
+
+/// Shared promotion driver for `Updater.Live.install` and `Updater.Live.install_on_quit`.
+/// Sets `.Failed` before returning `.Err` so `AppLoop` preserves `UPDATE_FAILED_PREFIX`.
+priv fn updater_apply_staged(
+    init: Updater.Init,
+    core: std.sync.Shared<std.sync.Mutex<Updater.Core>>,
+    active_slot: std.sync.Channel<std.sys.IoChild>,
+    staged_slot: std.sync.Channel<std.sys.IoChild>,
+    timeout_ms: u64,
+    context: str,
+) -> std.Result<str, str> needs {
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    updater_sync_channel(init, core, active_slot, staged_slot)
+    let maybe_meta: Option<Updater.StagedMeta> = core.with_mutex { c =>
+        if !c.is_live() {
+            .None
+        } else {
+            match c.staged {
+                .Some(meta) if c.selected_channel == .Some(meta.channel) => .Some(meta.clone())
+                _ => .None
+            }
+        }
+    }
+    let .Some(meta) = move maybe_meta else {
+        return .Err("no update is ready")
+    }
+    let taken_staged = take_slot_child(staged_slot)
+    let .Some(staged_child) = move taken_staged else {
+        core.with_mutex { mut c => c.note_staged_died() }
+        return .Err("no update is ready")
+    }
+    abort_slot_child(active_slot)
+    core.with_mutex { mut c =>
+        if c.active_kind is .Stage {
+            c.cleanup_done = false
+        }
+        updater_core_clear_active(mut c)
+    }
+
+    let outcome = apply_staged_child(move staged_child, init.bundle_path, timeout_ms)
+    let now = monotonic_now()
+    match move outcome {
+        .Applied { version } => {
+            updater_write_receipt_logged(init, meta, version)
+            .Ok(move version)
+        }
+        .Rollback { stage_dir } => {
+            updater_log_retained(init, stage_dir)
+            core.with_mutex { mut c => c.note_install_failed(now) }
+            .Err("atomic rollback could not be confirmed; retained $stage_dir")
+        }
+        .TimedOut => {
+            // The helper durably writes `retained-recovery` before `release.apply`; do not record
+            // from the parent so a timeout before swap does not retain the stage directory forever.
+            let retained = is_stage_retained(init.updates_dir, meta.stage_dir)
+            core.with_mutex { mut c =>
+                if !retained {
+                    c.cleanup_done = false
+                }
+                c.note_install_failed(now)
+            }
+            if retained {
+                append_agent_log_line(
+                    init.agent_log,
+                    "updater: $context timed out; stage directory is retained: ${meta.stage_dir}",
+                )
+                .Err("installing the update timed out; retained ${meta.stage_dir}")
+            } else {
+                append_agent_log_line(
+                    init.agent_log,
+                    "updater: $context timed out before swap; stage directory queued for cleanup: ${meta.stage_dir}",
+                )
+                .Err("installing the update timed out")
+            }
+        }
+        .Failed { message } => {
+            let retained = is_stage_retained(init.updates_dir, meta.stage_dir)
+            append_agent_log_line(init.agent_log, "updater: $context failed: $message")
+            core.with_mutex { mut c =>
+                if !retained {
+                    c.cleanup_done = false
+                }
+                c.note_install_failed(now)
+            }
+            .Err(move message)
+        }
+    }
+}

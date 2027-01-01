@@ -279,10 +279,13 @@ priv fn has_ascii_control_or_space(text: str) -> bool {
     false
 }
 
+priv fn is_ascii_control_byte(byte: u8) -> bool {
+    byte < 32u8 || byte == 127u8
+}
+
 priv fn has_ascii_control(text: str) -> bool {
     for i in 0..text.len() {
-        let byte = text.byte(i)
-        if byte < 32u8 || byte == 127u8 {
+        if is_ascii_control_byte(text.byte(i)) {
             return true
         }
     }
@@ -468,11 +471,21 @@ priv fn is_allowed_download_url_for(url: str, sha256: str) -> bool {
     release.target_url_at(path, UPDATER_BASE_PATH, UPDATER_APP, sha256)
 }
 
+priv fn is_lower_hex_byte(byte: u8) -> bool {
+    std.text.is_ascii_digit(byte) || (byte >= 'a' && byte <= 'f')
+}
+
 /// Checks that `url` is a valid content-addressed HTTPS download URL for `spaceman`.
 priv fn is_allowed_download_url(url: str) -> bool {
     let prefix_len = UPDATER_DOWNLOAD_URL_PREFIX.len()
     if !url.starts_with(UPDATER_DOWNLOAD_URL_PREFIX) || url.len() <= prefix_len + 65u64 {
         return false
+    }
+    let bytes: [u8] = url
+    for i in prefix_len..prefix_len + 64u64 {
+        if !is_lower_hex_byte(bytes[i]) {
+            return false
+        }
     }
     let sha256 = url[prefix_len..prefix_len + 64u64].clone()
     is_allowed_download_url_for(url, sha256)
@@ -483,8 +496,7 @@ priv fn is_lower_hex_len(text: str, expected: u64) -> bool {
         return false
     }
     for i in 0..text.len() {
-        let byte = text.byte(i)
-        if !std.text.is_ascii_digit(byte) && (byte < 'a' || byte > 'f') {
+        if !is_lower_hex_byte(text.byte(i)) {
             return false
         }
     }
@@ -582,12 +594,13 @@ priv fn is_valid_stage_dir(stage_dir: str, bundle_path: str) -> bool {
     std.path.join(expected_parent, name) == stage_dir
 }
 
-/// Replaces line/field delimiters (`\t`, `\r`, `\n`, `\0`) with spaces before emitting on stdout.
+/// Replaces every ASCII control byte (`< 0x20` and `0x7f`) with a space before emitting on stdout,
+/// matching `has_ascii_control` in `Updater.Event.parse`.
 priv fn sanitize_event_field(text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len())
     for i in 0..text.len() {
         let byte = text.byte(i)
-        if byte == '\t' || byte == '\r' || byte == '\n' || byte == 0u8 {
+        if is_ascii_control_byte(byte) {
             out.push_byte(' ')
         } else {
             out.push_byte(byte)
@@ -706,59 +719,87 @@ pub fn Updater.Event.parse(line: str, bundle_path: str) -> Option<Updater.Event>
     }
 }
 
+/// Parses one shared `--channel` or `--confirm-sha256` flag starting at `decoded[index]`,
+/// returning the next unread index or an error prefixed with `subcommand`.
+priv fn parse_internal_channel_flag(
+    mut target: Updater.StageOptions,
+    subcommand: str,
+    decoded: [str],
+    index: u64,
+) -> std.Result<u64, str> {
+    let arg = decoded[index]
+    if arg == "--channel" {
+        if target.target_channel.is_some() || index + 1u64 >= decoded.len() {
+            return .Err("$subcommand --channel requires one channel name")
+        }
+        let .Some(parsed) = Updater.Channel.parse(decoded[index + 1u64]) else {
+            return .Err("$subcommand channel is invalid")
+        }
+        target.target_channel = .Some(parsed)
+        .Ok(index + 2u64)
+    } else if arg == "--confirm-sha256" {
+        if target.confirmed_sha256.is_some() || index + 1u64 >= decoded.len() {
+            return .Err("$subcommand --confirm-sha256 requires one SHA-256 digest")
+        }
+        let raw_sha = decoded[index + 1u64]
+        if !release.is_sha256(raw_sha) {
+            return .Err("$subcommand confirm SHA-256 is invalid")
+        }
+        target.confirmed_sha256 = .Some(raw_sha.clone())
+        .Ok(index + 2u64)
+    } else {
+        .Err("$subcommand does not accept argument: $arg")
+    }
+}
+
+priv fn validate_internal_channel_flags(
+    subcommand: str,
+    target: Updater.StageOptions,
+) -> std.Result<(), str> {
+    if target.confirmed_sha256.is_some() && target.target_channel.is_none() {
+        return .Err("$subcommand --confirm-sha256 requires --channel")
+    }
+    .Ok(())
+}
+
 /// Parses `--internal-update-check` arguments (including `decoded[0]`).
 /// Accepts only optional `--cleanup`, `--keep <staging-basename>`, `--channel <beta|stable|dev>`,
 /// and `--confirm-sha256 <64-lower-hex>` (requires `--channel`).
 priv fn parse_internal_check_args(decoded: [str]) -> std.Result<Updater.CheckOptions, str> {
+    let subcommand = "--internal-update-check"
     let cleanup: Updater.CleanupMode = .Skip
     let keep_name: Option<str> = .None
-    let target_channel: Option<Updater.Channel> = .None
-    let confirmed_sha256: Option<str> = .None
+    let target = Updater.StageOptions {}
     let i: u64 = 1u64
     while i < decoded.len() {
         let arg = decoded[i]
         if arg == "--cleanup" {
             if cleanup is .Run {
-                return .Err("--internal-update-check received duplicate --cleanup")
+                return .Err("$subcommand received duplicate --cleanup")
             }
             cleanup = .Run
             i += 1u64
         } else if arg == "--keep" {
             if keep_name.is_some() || i + 1u64 >= decoded.len() {
-                return .Err("--internal-update-check --keep requires one staging directory name")
+                return .Err("$subcommand --keep requires one staging directory name")
             }
             let raw_keep = decoded[i + 1u64]
             if !is_staging_dir_name(raw_keep) {
-                return .Err("--internal-update-check keep name is invalid")
+                return .Err("$subcommand keep name is invalid")
             }
             keep_name = .Some(raw_keep.clone())
             i += 2u64
-        } else if arg == "--channel" {
-            if target_channel.is_some() || i + 1u64 >= decoded.len() {
-                return .Err("--internal-update-check --channel requires one channel name")
-            }
-            let .Some(parsed) = Updater.Channel.parse(decoded[i + 1u64]) else {
-                return .Err("--internal-update-check channel is invalid")
-            }
-            target_channel = .Some(parsed)
-            i += 2u64
-        } else if arg == "--confirm-sha256" {
-            if confirmed_sha256.is_some() || i + 1u64 >= decoded.len() {
-                return .Err("--internal-update-check --confirm-sha256 requires one SHA-256 digest")
-            }
-            let raw_sha = decoded[i + 1u64]
-            if !release.is_sha256(raw_sha) {
-                return .Err("--internal-update-check confirm SHA-256 is invalid")
-            }
-            confirmed_sha256 = .Some(raw_sha.clone())
-            i += 2u64
         } else {
-            return .Err("--internal-update-check does not accept argument: $arg")
+            match parse_internal_channel_flag(mut target, subcommand, decoded, i) {
+                .Ok(next) => i = next
+                .Err(message) => return .Err(message)
+            }
         }
     }
-    if confirmed_sha256.is_some() && target_channel.is_none() {
-        return .Err("--internal-update-check --confirm-sha256 requires --channel")
+    if validate_internal_channel_flags(subcommand, target) is .Err(message) {
+        return .Err(message)
     }
+    let Updater.StageOptions { target_channel, confirmed_sha256 } = move target
     .Ok(Updater.CheckOptions { cleanup, keep_name, target_channel, confirmed_sha256 })
 }
 
@@ -766,36 +807,17 @@ priv fn parse_internal_check_args(decoded: [str]) -> std.Result<Updater.CheckOpt
 /// Accepts only optional `--channel <beta|stable|dev>` and `--confirm-sha256 <64-lower-hex>`
 /// (requires `--channel`).
 priv fn parse_internal_stage_args(decoded: [str]) -> std.Result<Updater.StageOptions, str> {
-    let target_channel: Option<Updater.Channel> = .None
-    let confirmed_sha256: Option<str> = .None
+    let subcommand = "--internal-update-stage"
+    let target = Updater.StageOptions {}
     let i: u64 = 1u64
     while i < decoded.len() {
-        let arg = decoded[i]
-        if arg == "--channel" {
-            if target_channel.is_some() || i + 1u64 >= decoded.len() {
-                return .Err("--internal-update-stage --channel requires one channel name")
-            }
-            let .Some(parsed) = Updater.Channel.parse(decoded[i + 1u64]) else {
-                return .Err("--internal-update-stage channel is invalid")
-            }
-            target_channel = .Some(parsed)
-            i += 2u64
-        } else if arg == "--confirm-sha256" {
-            if confirmed_sha256.is_some() || i + 1u64 >= decoded.len() {
-                return .Err("--internal-update-stage --confirm-sha256 requires one SHA-256 digest")
-            }
-            let raw_sha = decoded[i + 1u64]
-            if !release.is_sha256(raw_sha) {
-                return .Err("--internal-update-stage confirm SHA-256 is invalid")
-            }
-            confirmed_sha256 = .Some(raw_sha.clone())
-            i += 2u64
-        } else {
-            return .Err("--internal-update-stage does not accept argument: $arg")
+        match parse_internal_channel_flag(mut target, subcommand, decoded, i) {
+            .Ok(next) => i = next
+            .Err(message) => return .Err(message)
         }
     }
-    if confirmed_sha256.is_some() && target_channel.is_none() {
-        return .Err("--internal-update-stage --confirm-sha256 requires --channel")
+    if validate_internal_channel_flags(subcommand, target) is .Err(message) {
+        return .Err(message)
     }
-    .Ok(Updater.StageOptions { target_channel, confirmed_sha256 })
+    .Ok(move target)
 }

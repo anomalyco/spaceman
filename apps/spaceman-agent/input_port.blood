@@ -117,16 +117,13 @@ pub layer InputPort.Live(
 
     fn menu_line(line: Option<str>) {
         let next_line = line.clone()
-        let updated: Option<spaceman.macos.StatusItem.Snapshot> = state.with_mutex { mut s =>
-            if s.status.secure_input_line == next_line {
-                .None
+        let _ = update_status_item(state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+            if snapshot.secure_input_line == next_line {
+                false
             } else {
-                s.status.secure_input_line = next_line.clone()
-                .Some(s.status.clone())
+                snapshot.secure_input_line = next_line.clone()
+                true
             }
-        }
-        if updated is .Some(snapshot) {
-            apply_status_item_quiet(snapshot)
-        }
+        })
     }
 }

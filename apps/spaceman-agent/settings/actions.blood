@@ -602,7 +602,12 @@ priv fn handle_settings_action(
             let live_action: Option<spaceman.runtime.UiAction> = match feature {
                 .FocusBorder | .DimInactiveDisplays =>
                     .Some(.SetFocusLab { feature, state: toggle })
-                _ => .None
+                .Scratchpad
+                | .Activity
+                | .FocusFollowsMouse
+                | .WindowOverlay
+                | .CommandTab
+                | .SwipeScrub => .None
             }
             apply_settings_config_edit(
                 state,

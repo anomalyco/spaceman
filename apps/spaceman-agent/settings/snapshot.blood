@@ -42,7 +42,7 @@ priv fn settings_update_detail(
     match update_status {
         .Failed => {
             if agent_error is .Some(text)
-                && std.text.starts_with(text, spaceman.runtime.UPDATE_FAILED_PREFIX)
+                && text.starts_with(spaceman.runtime.UPDATE_FAILED_PREFIX)
             {
                 return .Some(text.clone())
             }
@@ -50,7 +50,7 @@ priv fn settings_update_detail(
         }
         .Ready => {
             if agent_error is .Some(text)
-                && std.text.starts_with(text, spaceman.runtime.UPDATE_FAILED_PREFIX)
+                && text.starts_with(spaceman.runtime.UPDATE_FAILED_PREFIX)
             {
                 return .Some(text.clone())
             }
@@ -58,13 +58,21 @@ priv fn settings_update_detail(
         }
         .NeedsReopen => {
             if agent_error is .Some(text)
-                && std.text.starts_with(text, spaceman.runtime.UPDATE_REOPEN_PREFIX)
+                && text.starts_with(spaceman.runtime.UPDATE_REOPEN_PREFIX)
             {
                 return .Some(text.clone())
             }
             .None
         }
-        _ => .None
+        .Unavailable
+        | .SourceBuild
+        | .Idle
+        | .Checking
+        | .UpToDate
+        | .Downloading
+        | .Switch
+        | .Download
+        | .Installing => .None
     }
 }
 

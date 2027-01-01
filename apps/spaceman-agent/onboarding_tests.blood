@@ -792,3 +792,272 @@ test "onboarding_try_it_option_chord_respects_sided_option_key" {
         assert accepted_ca.sound == .Tick
     }
 }
+
+test "onboarding_apply_outcome_applies_logs_rules_edits_actions_and_clears_automatic" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-onb-outcome")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        spaceman.store.write_atomic_owner_only(paths.config, "version = 1\n")?
+
+        let now = std.time.Instant { ns: 5_000_000_000u64 }
+        let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(now))
+        defer std.sync.Shared.release_mutex(move shared)
+        let default_hud = hud_config_from(spaceman.config.Config.default())
+        let chords = spaceman.OnboardingDemo.chords(spaceman.Shortcuts.default(), [])
+        let seeded_presses = onboarding_resolve_presses(chords, .None)
+        assert seeded_presses != onboarding_empty_presses()
+        shared.with_mutex { mut s =>
+            s.hud_config = default_hud
+            s.settings.last_snapshot = .Some(spaceman.runtime.UiAgentSnapshot { automatic: true })
+            s.onboarding.presses = seeded_presses
+        }
+
+        let outcome = OnboardingOutcome {
+            ui_actions: [.FinishSetup]
+            arrange_rules: [
+                spaceman.OnboardingRule { bundle_id: "com.apple.Calculator", kind: .Float },
+            ]
+            config_edits: [.SetLayout { mode: .Columns }]
+            listen_shortcuts: .Some(.Off)
+            sound: .Chime
+            clear_cached_automatic: true
+            log_messages: ["onboarding test note"]
+        }
+        let dispatch = onboarding_apply_outcome(shared, paths, move outcome, now)
+        assert dispatch.has_fast_action
+        assert dispatch.sound == .Chime
+
+        let (cached_auto, presses, actions, probe_count) = shared.with_mutex { mut s =>
+            let auto_flag = match s.settings.last_snapshot {
+                .Some(agent) => agent.automatic
+                .None => true
+            }
+            (
+                auto_flag,
+                s.onboarding.presses,
+                std.mem.replace(mut s.actions, []),
+                s.probes.len(),
+            )
+        }
+        assert !cached_auto
+        assert presses == onboarding_empty_presses()
+        assert actions.len() == 1u64
+        assert actions[0] is .Ui { action } && action is .FinishSetup
+        assert probe_count == 2u64
+
+        let loaded = spaceman.store.load_config_at(paths.config)?
+        assert loaded.layout() == .Columns
+        let source = spaceman.store.read_config_source_at(paths.config)?.get()?
+        let rules = spaceman.config.inspect_rules(source)?
+        assert rules.len() == 1u64
+        assert rules[0].bundle_id == .Some("com.apple.Calculator")
+        assert rules[0].action == .Float
+
+        let log_text = test_read_text(paths.agent_log) ?? ""
+        assert log_text.contains("onboarding test note")
+    }
+}
+
+test "onboarding_apply_outcome_logs_errors_and_handles_shortcuts_conflicts_and_close" {
+    if std.os.target() is .MacOs {
+        return
+    }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-onb-branches")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        let now = std.time.Instant { ns: 5_000_000_000u64 }
+        let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(now))
+        defer std.sync.Shared.release_mutex(move shared)
+
+        // Broken config.toml logs both arrange_rules and config_edits save failures.
+        spaceman.store.write_atomic_owner_only(paths.config, "version = [\n")?
+        let failed_dispatch = onboarding_apply_outcome(
+            shared,
+            paths,
+            OnboardingOutcome {
+                arrange_rules: [
+                    spaceman.OnboardingRule { bundle_id: "com.apple.Safari", kind: .Tile },
+                ]
+                config_edits: [.SetLayout { mode: .Columns }]
+            },
+            now,
+        )
+        assert !failed_dispatch.has_fast_action
+        assert failed_dispatch.sound == .None
+        assert (test_read_text(paths.agent_log) ?? "").contains("onboarding could not save config:")
+
+        // Valid config with an active Setup tour holding a conflict.
+        spaceman.store.write_atomic_owner_only(paths.config, "version = 1\n")?
+        let context = onboarding_test_context()
+        shared.with_mutex { mut s =>
+            let _ = onboarding_controller_open_launch(mut s.onboarding, .Setup, .Untrusted, context)
+            let _ = onboarding_controller_set_conflicts(mut s.onboarding, [.StageManager])
+        }
+
+        // listen_shortcuts: .Some(.On) logs unavailable key tap on Linux and refreshes presses.
+        let _ = onboarding_apply_outcome(
+            shared,
+            paths,
+            OnboardingOutcome { listen_shortcuts: .Some(.On) },
+            now,
+        )
+        assert shared.with_mutex { s => s.onboarding.presses != onboarding_empty_presses() }
+        assert (test_read_text(paths.agent_log) ?? "").contains("onboarding key tap unavailable:")
+
+        // resync_shortcuts refreshes presses after clearing.
+        shared.with_mutex { mut s => s.onboarding.presses = onboarding_empty_presses() }
+        let _ = onboarding_apply_outcome(
+            shared,
+            paths,
+            OnboardingOutcome { resync_shortcuts: true },
+            now,
+        )
+        assert shared.with_mutex { s => s.onboarding.presses != onboarding_empty_presses() }
+
+        // refresh_conflicts reads [] from Host.Live on Linux and clears the tour's conflicts.
+        let _ = onboarding_apply_outcome(
+            shared,
+            paths,
+            OnboardingOutcome { refresh_conflicts: true },
+            now,
+        )
+        assert shared.with_mutex { s =>
+            match s.onboarding.tour {
+                .Some(tour) => tour.conflicts.is_empty()
+                .None => false
+            }
+        }
+
+        // resolve_conflict logs the unsupported error and refreshes conflicts back to [].
+        shared.with_mutex { mut s =>
+            let _ = onboarding_controller_set_conflicts(mut s.onboarding, [.StageManager])
+        }
+        let _ = onboarding_apply_outcome(
+            shared,
+            paths,
+            OnboardingOutcome { resolve_conflict: .Some(.StageManager) },
+            now,
+        )
+        assert (test_read_text(paths.agent_log) ?? "")
+            .contains("onboarding could not resolve conflict:")
+        assert shared.with_mutex { s =>
+            match s.onboarding.tour {
+                .Some(tour) => tour.conflicts.is_empty()
+                .None => false
+            }
+        }
+
+        // close_window swallows Host.apply_onboarding(.Close) failure on Linux without pushing.
+        shared.with_mutex { mut s => s.onboarding.failure_logged = false }
+        let _ = onboarding_apply_outcome(
+            shared,
+            paths,
+            OnboardingOutcome { close_window: true, needs_push: true },
+            now,
+        )
+        assert shared.with_mutex { s => !s.onboarding.failure_logged }
+    }
+}
+
+test "onboarding_host_wrappers_filter_snapshot_tick_dismiss_and_close_quiet" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-onb-host")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        spaceman.store.write_atomic_owner_only(paths.config, "version = 1\n")?
+        let now = std.time.Instant { ns: 10_000_000_000u64 }
+        let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(now))
+        defer std.sync.Shared.release_mutex(move shared)
+
+        // Closed wrappers are no-ops.
+        assert tick_onboarding_if_open(shared, paths, now).is_none()
+        dismiss_onboarding_window(shared, paths)
+        assert !spaceman.store.is_onboarding_complete_at(paths.support_dir)
+
+        // filter_onboarding_agent_snapshot clamps stale pre-undo automatic = true in place.
+        let context = onboarding_test_context()
+        shared.with_mutex { mut s =>
+            let _ = onboarding_controller_open_launch(mut s.onboarding, .Arrange, .Trusted, context)
+            if s.onboarding.tour.take() is .Some(tour) {
+                tour.note_undo(.Some(1u64))
+                s.onboarding.tour = .Some(move tour)
+            }
+        }
+        let stale = filter_onboarding_agent_snapshot(
+            shared,
+            spaceman.runtime.UiAgentSnapshot {
+                accessibility: true
+                automatic: true
+                launch_at_login: .On
+                undo_ack: 0u64
+            },
+        )
+        assert !stale.automatic
+        assert shared.with_mutex { s =>
+            s.onboarding.accessibility && !s.onboarding.automatic && s.onboarding.login_status is .On
+        }
+        let acked = filter_onboarding_agent_snapshot(
+            shared,
+            spaceman.runtime.UiAgentSnapshot {
+                accessibility: true
+                automatic: true
+                launch_at_login: .On
+                undo_ack: 1u64
+            },
+        )
+        assert acked.automatic
+        assert shared.with_mutex { s => s.onboarding.automatic }
+
+        if !(std.os.target() is .MacOs) {
+            // close_onboarding_window_quiet resets an open tour without persisting markers.
+            close_onboarding_window_quiet(shared)
+            assert shared.with_mutex { s => !onboarding_controller_is_open(s.onboarding) }
+            assert !spaceman.store.is_onboarding_complete_at(paths.support_dir)
+            assert !spaceman.store.is_paused_after_skip_at(paths.support_dir)
+
+            // tick_onboarding_if_open returns a bounded wait when a deadline is armed.
+            shared.with_mutex { mut s =>
+                s.onboarding.automatic = false
+                let _ = onboarding_controller_open_launch(mut s.onboarding, .Setup, .Untrusted, context)
+                if s.onboarding.tour.take() is .Some(tour) {
+                    tour.arm_advance(now)
+                    s.onboarding.tour = .Some(move tour)
+                }
+            }
+            let wait_ms = tick_onboarding_if_open(shared, paths, now)
+            assert wait_ms is .Some(ms) && ms > 0u64
+
+            // dismiss_onboarding_window closes an open first-run tour and records skip markers.
+            dismiss_onboarding_window(shared, paths)
+            assert shared.with_mutex { s => !onboarding_controller_is_open(s.onboarding) }
+            assert spaceman.store.is_onboarding_complete_at(paths.support_dir)
+            assert spaceman.store.is_paused_after_skip_at(paths.support_dir)
+        }
+    }
+}

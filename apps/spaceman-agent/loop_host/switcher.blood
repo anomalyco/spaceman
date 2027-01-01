@@ -1,0 +1,240 @@
+/// Command-Tab symbolic hotkey guard lifecycle and title-free Desk Switcher bridge.
+///
+/// Privacy invariant: never reads, logs, or forwards window titles or `AXDocument` values.
+namespace spaceman_agent
+
+priv fn command_tab_direction_to_switcher(
+    direction: spaceman.macos.CommandTab.Direction,
+) -> spaceman.Switcher.Direction {
+    match direction {
+        .Forward => .Forward
+        .Backward => .Backward
+    }
+}
+
+priv fn command_tab_key_to_switcher(
+    key: spaceman.macos.CommandTab.Key,
+) -> spaceman.Switcher.Key {
+    match key {
+        .Tab { direction } => .Tab { direction: command_tab_direction_to_switcher(direction) }
+        .Escape => .Escape
+        .Grave { direction } => .Grave { direction: command_tab_direction_to_switcher(direction) }
+        .ThisDesk => .ThisDesk
+        .Float => .Float
+        .Left => .Left
+        .Right => .Right
+        .Up => .Up
+        .Down => .Down
+        .Workspace { number } => .Workspace { number }
+        .Bring => .Bring
+        .Quit => .Quit
+        .Hide => .Hide
+    }
+}
+
+priv fn command_tab_event_to_action(
+    event: spaceman.macos.CommandTab.Event,
+) -> spaceman.runtime.Action {
+    match event {
+        .Forward => .CommandTab { direction: .Forward }
+        .Backward => .CommandTab { direction: .Backward }
+        .Key { key } => .SwitcherTap { event: .Key { key: command_tab_key_to_switcher(key) } }
+        .CommandUp => .Key { event: .CommandUp }
+        .TapDisabled => .SwitcherTap { event: .Disabled }
+    }
+}
+
+priv fn switcher_selection_to_ui(
+    selection: spaceman.macos.SwitcherWindow.Selection,
+) -> spaceman.runtime.UiSwitcherSelection {
+    spaceman.runtime.UiSwitcherSelection {
+        workspace: selection.workspace
+        target: selection.target
+    }
+}
+
+priv fn switcher_selection_from_ui(
+    selection: spaceman.runtime.UiSwitcherSelection,
+) -> spaceman.macos.SwitcherWindow.Selection {
+    spaceman.macos.SwitcherWindow.Selection {
+        workspace: selection.workspace
+        target: selection.target
+    }
+}
+
+priv fn switcher_action_to_ui(
+    action: spaceman.macos.SwitcherWindow.Action,
+) -> spaceman.runtime.UiAction {
+    match action {
+        .Hover { selection } => .SwitcherHover { selection: switcher_selection_to_ui(selection) }
+        .Commit { selection } => .SwitcherCommit { selection: switcher_selection_to_ui(selection) }
+        .Dismiss => .SwitcherCancel
+        .Drop { drop } => .SwitcherDrop {
+            drop: spaceman.runtime.UiSwitcherDrop {
+                workspace: drop.workspace
+                target: drop.target
+                to: drop.to
+                float: .Some(drop.placement is .Floating)
+            }
+        }
+    }
+}
+
+priv fn switcher_snapshot_from_ui(
+    ui: spaceman.runtime.UiSwitcherState,
+    motion: spaceman.macos.MotionPolicy,
+) -> spaceman.macos.SwitcherWindow.Snapshot {
+    let apps = Vec.with_capacity<spaceman.macos.SwitcherWindow.App>(ui.apps.len())
+    for app in ui.apps {
+        let windows = Vec.with_capacity<spaceman.macos.SwitcherWindow.Selection>(app.windows.len())
+        for selection in app.windows {
+            windows.push(switcher_selection_from_ui(selection))
+        }
+        apps.push(spaceman.macos.SwitcherWindow.App {
+            bundle_id: app.bundle.clone()
+            windows: move windows
+        })
+    }
+    let displays = Vec.with_capacity<spaceman.macos.SwitcherWindow.Display>(
+        ui.snapshot.displays.len(),
+    )
+    for display in ui.snapshot.displays {
+        let cards = Vec.with_capacity<spaceman.macos.SwitcherWindow.Workspace>(
+            display.workspaces.len(),
+        )
+        for card in display.workspaces {
+            let tiles = Vec.with_capacity<spaceman.macos.SwitcherWindow.Tile>(card.tiles.len())
+            for entry in card.tiles {
+                tiles.push(spaceman.macos.SwitcherWindow.Tile {
+                    slot: spaceman.SlotId.new(entry.tile.key)
+                    rect: entry.tile.rect
+                    window_id: entry.window
+                    bundle_id: entry.tile.bundle.clone()
+                    active: entry.active
+                })
+            }
+            let floating = Vec.with_capacity<spaceman.macos.SwitcherWindow.Float>(
+                card.floating.len(),
+            )
+            for chip in card.floating {
+                floating.push(spaceman.macos.SwitcherWindow.Float {
+                    window_id: chip.window_id
+                    bundle_id: chip.bundle.clone()
+                    active: chip.active
+                })
+            }
+            let front_slot: Option<spaceman.SlotId> = match card.front_tile {
+                .Some(key) => .Some(spaceman.SlotId.new(key))
+                .None => .None
+            }
+            cards.push(spaceman.macos.SwitcherWindow.Workspace {
+                workspace: card.workspace
+                fullscreen: card.fullscreen
+                front_slot
+                tiles: move tiles
+                floating: move floating
+            })
+        }
+        displays.push(spaceman.macos.SwitcherWindow.Display {
+            id: display.id.clone()
+            visible: display.visible
+            portrait: display.portrait
+            workspaces: move cards
+        })
+    }
+    let active_workspace: Option<spaceman.WorkspaceId> = match ui.snapshot.active {
+        .Some(window) => .Some(window.workspace)
+        .None => .None
+    }
+    let selected: Option<spaceman.macos.SwitcherWindow.Selection> = match ui.selected {
+        .Some(selection) => .Some(switcher_selection_from_ui(selection))
+        .None => .None
+    }
+    spaceman.macos.SwitcherWindow.Snapshot {
+        appearance: .System
+        reduce_motion: motion.is_reduced()
+        current_only: ui.current_only
+        in_desks: ui.in_desks
+        active_workspace
+        focused_visible_workspace: ui.snapshot.focused_visible_workspace
+        selected
+        apps: move apps
+        displays: move displays
+        preview_drag: .None
+    }
+}
+
+priv fn hide_switcher_quiet(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+) needs { spaceman.macos.Host } {
+    let was_open = state.with_mutex { mut s =>
+        let open = s.switcher_open
+        s.switcher_open = false
+        s.last_switcher = .None
+        open
+    }
+    if was_open {
+        match try spaceman.macos.Host.apply_switcher(.Hide) {
+            .Ok(()) | .Err(_) => {}
+        }
+    }
+}
+
+/// Hides any open Desk Switcher and disarms the live Command-Tab guard on shutdown or forced
+/// restore, logging only when an armed guard fails to restore native Command-Tab.
+priv fn shutdown_command_tab_quiet(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    hide_switcher_quiet(state)
+    let was_armed = state.with_mutex { mut s =>
+        let armed = s.command_tab_guard.is_armed()
+        s.command_tab_guard.note_disarmed()
+        armed
+    }
+    match try spaceman.macos.Host.disarm_command_tab() {
+        .Ok(()) => {}
+        .Err(failure) => {
+            if was_armed {
+                append_agent_log_line(
+                    paths.agent_log,
+                    "command tab: could not disarm guard cleanly: ${failure.to_str()}",
+                )
+            }
+        }
+    }
+}
+
+/// Polls the `--symbolic-hotkey-watchdog` child while armed. If it exited unexpectedly,
+/// immediately disarms (restoring native Command-Tab and removing the marker when confirmed), hides
+/// the switcher, and records the sticky guard-loss edge so `AppLoop` clears its guard state and
+/// closes any active session before draining queued actions.
+priv fn poll_command_tab_watchdog(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+) -> bool needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let guard = state.with_mutex { s => s.command_tab_guard }
+    if !guard.is_armed() {
+        return false
+    }
+    let status = spaceman.macos.Host.command_tab_watchdog_status()
+    if !(guard.check_watchdog(status) is .NeedsDisarm) {
+        return false
+    }
+    state.with_mutex { mut s =>
+        s.command_tab_guard.note_disarmed()
+        s.sticky_command_tab_guard_lost = true
+    }
+    match try spaceman.macos.Host.disarm_command_tab() {
+        .Ok(()) => append_agent_log_line(
+            paths.agent_log,
+            "command tab: watchdog exited; restored native \u{2318}Tab",
+        )
+        .Err(failure) => append_agent_log_line(
+            paths.agent_log,
+            "command tab: watchdog exited and restore failed: ${failure.to_str()}",
+        )
+    }
+    hide_switcher_quiet(state)
+    true
+}

@@ -1,0 +1,223 @@
+/// Native `EventBatch` ingestion into `MainHostState`, `SwipeGate`, and `Hud.Flow`.
+///
+/// Privacy invariant: never reads, logs, or forwards window titles or `AXDocument` values.
+namespace spaceman_agent
+
+/// Drains one `EventBatch` from `Host.poll_events()` into `MainHostState`, `SwipeGate`, and
+/// `Hud.Flow`.
+priv fn ingest_host_events(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    move batch: spaceman.macos.EventBatch,
+) -> IngestSummary needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let spaceman.macos.EventBatch { sticky, dropped, malformed, events } = move batch
+    // Non-urgent sticky bits and fast-path input coalesce onto the 25 ms tick (matching oracle's
+    // NSTimer + fast-wake split); only quit/termination and session-lock signals force an
+    // immediate full tick.
+    let needs_tick = false
+    let has_fast_action = false
+    let has_events = !sticky.is_empty() || !events.is_empty() || dropped > 0u32 || malformed > 0u32
+
+    if dropped > 0u32 || malformed > 0u32 {
+        append_agent_log_line(
+            paths.agent_log,
+            "native event ring loss (dropped=$dropped, malformed=$malformed); reset swipe state",
+        )
+        let cancelled = state.with_mutex { mut s =>
+            s.swipe_gate.reset()
+        }
+        if cancelled is .Some(event) {
+            push_host_action(state, .SwipeScrub { event, point: (0, 0) })
+            has_fast_action = true
+        }
+    }
+
+    if !sticky.is_empty() {
+        let queued_signal_quit = state.with_mutex { mut s =>
+            if sticky.ax_dirty || sticky.displays_changed {
+                s.sticky_dirty = true
+            }
+            if sticky.ax_title_changed {
+                s.sticky_title_changed = true
+            }
+            if sticky.ax_window_created {
+                s.sticky_window_created = true
+            }
+            if sticky.frontmost_changed {
+                s.sticky_frontmost_changed = true
+            }
+            if sticky.session_locked {
+                s.sticky_session_locked = true
+            }
+            if sticky.power_off {
+                s.sticky_power_off = true
+            }
+            if sticky.active_space_changed {
+                s.sticky_active_space_changed = true
+            }
+            if sticky.terminate {
+                s.actions.push(.Terminate)
+            }
+            if sticky.signal_quit && !s.stop_signal_queued {
+                s.stop_signal_queued = true
+                s.actions.push(.Ui { action: .Quit })
+                true
+            } else {
+                false
+            }
+        }
+        if sticky.displays_changed {
+            note_settings_displays_changed(state)
+        }
+        if sticky.session_locked {
+            needs_tick = true
+        }
+        if sticky.terminate || sticky.power_off || queued_signal_quit {
+            has_fast_action = true
+            needs_tick = true
+        }
+    }
+
+    for event in move events {
+        match move event {
+            .Hotkey { id } => {
+                push_host_action(state, .Hotkey { id })
+                has_fast_action = true
+            }
+            .Key { event: key_event } => {
+                if key_event is .OptionChord { key_code, modifiers, option_side } {
+                    let dispatch = handle_onboarding_option_chord(
+                        state,
+                        paths,
+                        key_code,
+                        modifiers,
+                        option_side,
+                    )
+                    if !(dispatch.sound is .None) {
+                        spaceman.macos.Host.play_onboarding_sound(dispatch.sound)
+                    }
+                }
+                push_host_action(state, .Key { event: key_event })
+                has_fast_action = true
+            }
+            .Touch { sample } => {
+                let point = sample.pointer
+                if sample.tap_reset {
+                    let cancelled = state.with_mutex { mut s =>
+                        s.swipe_gate.reset()
+                    }
+                    if cancelled is .Some(event) {
+                        push_host_action(state, .SwipeScrub { event, point })
+                        has_fast_action = true
+                    }
+                    continue
+                }
+                let at_sec = sample.at_sec
+                // `mac/swipes.m` calls `spaceman_mac_note_space_gesture()` synchronously in the tap
+                // callback (recording the live timestamp and setting SM_STICKY_ACTIVE_SPACE_CHANGED);
+                // re-stamping here after a delayed ring drain (e.g. an open menu) would extend the
+                // Space-gesture hold with a stale timestamp.
+                let outcome = state.with_mutex { mut s =>
+                    s.swipe_gate.sample(sample)
+                }
+                if outcome.native_note is .Some(note) {
+                    spaceman.macos.Host.swipes_note(note, at_sec)
+                }
+                if outcome.step is .Some(step) {
+                    push_host_action(
+                        state,
+                        .Worker {
+                            action: .Swipe {
+                                swipe: step.swipe
+                                fingers: step.fingers
+                                point: step.point
+                            }
+                        },
+                    )
+                    has_fast_action = true
+                }
+                if outcome.scrub is .Some(event) {
+                    push_host_action(state, .SwipeScrub { event, point })
+                    has_fast_action = true
+                }
+            }
+            .StatusAction { action } => {
+                let mapped = action.to_actions()
+                for item in move mapped {
+                    push_host_action(state, move item)
+                }
+                has_fast_action = true
+            }
+            .OpenUrl { url } => {
+                match try parse_agent_deep_link(url) {
+                    .Ok(link) => {
+                        push_host_action(state, .OpenTarget { target: link.resolve() })
+                        has_fast_action = true
+                    }
+                    .Err(failure) => append_agent_log_line(
+                        paths.agent_log,
+                        "ignored deep link (${failure.to_str()})",
+                    )
+                }
+            }
+            .OverlayAction { command } => {
+                push_host_action(state, .Ui { action: .WindowOverlay { command } })
+                has_fast_action = true
+            }
+            .Hud { event: hud_event } => {
+                if handle_hud_event(state, paths, move hud_event) {
+                    has_fast_action = true
+                }
+            }
+            .SettingsAction { action } => {
+                if handle_settings_action(state, paths, move action) {
+                    has_fast_action = true
+                }
+            }
+            .OnboardingAction { action } => {
+                let dispatch = handle_onboarding_action(state, paths, move action)
+                if !(dispatch.sound is .None) {
+                    spaceman.macos.Host.play_onboarding_sound(dispatch.sound)
+                }
+                if dispatch.has_fast_action {
+                    has_fast_action = true
+                }
+            }
+            .SwitcherAction { action } => {
+                push_host_action(state, .Ui { action: switcher_action_to_ui(action) })
+                has_fast_action = true
+            }
+            .CommandTab { event: command_tab_event } => {
+                match command_tab_event {
+                    .TapDisabled | .CommandUp | .Key { key: .Escape } | .Key { key: .Bring } => {
+                        state.with_mutex { mut s =>
+                            s.command_tab_guard.note_tap(.Off)
+                        }
+                    }
+                    _ => {}
+                }
+                push_host_action(state, command_tab_event_to_action(command_tab_event))
+                has_fast_action = true
+            }
+        }
+    }
+
+    // Overflow fallback when the in-band `tap_reset` record could not be queued: reset after
+    // draining the batch so pre-disable touches cannot re-arm `SwipeGate`.
+    if sticky.swipe_tap_disabled {
+        let cancelled = state.with_mutex { mut s =>
+            s.swipe_gate.reset()
+        }
+        if cancelled is .Some(event) {
+            push_host_action(state, .SwipeScrub { event, point: (0, 0) })
+            has_fast_action = true
+        }
+    }
+
+    IngestSummary { needs_tick, has_fast_action, has_events }
+}

@@ -288,7 +288,7 @@ priv fn backend_test_journal_line(pid: u32) -> spaceman.JournalLine {
 priv fn count_lines_containing(text: str, needle: str) -> u64 {
     let count = 0u64
     for line in std.text.lines(text) {
-        if std.text.contains(line, needle) {
+        if line.contains(needle) {
             count += 1u64
         }
     }
@@ -467,18 +467,7 @@ test "backend_live_logs_slow_parked_write_and_flush_timeout" {
 
 test "loop_host_title_spinners_coalesce_into_one_refresh_per_interval" {
     let start = std.time.Instant { ns: 10_000_000_000u64 }
-    let state = main_host_state_new(
-        spaceman.macos.StatusItem.Snapshot.default(),
-        spaceman.macos.Hud.Config {},
-        .On,
-        spaceman.Fingers.default(),
-        spaceman.Swipe.Threshold.default(),
-        .None,
-        .Ok(.Disabled),
-        .SourceBuild,
-        VERSION,
-        start,
-    )
+    let state = backend_test_host_state(start)
     assert !take_coalesced_dirty(mut state, start)
 
     state.sticky_dirty = true
@@ -512,18 +501,18 @@ test "loop_host_title_spinners_coalesce_into_one_refresh_per_interval" {
 }
 
 priv fn backend_test_host_state(now: std.time.Instant) -> MainHostState {
-    main_host_state_new(
-        spaceman.macos.StatusItem.Snapshot.default(),
-        spaceman.macos.Hud.Config {},
-        .On,
-        spaceman.Fingers.default(),
-        spaceman.Swipe.Threshold.default(),
-        .None,
-        .Ok(.Disabled),
-        .SourceBuild,
-        VERSION,
-        now,
-    )
+    main_host_state_new(MainHostInit {
+        status: spaceman.macos.StatusItem.Snapshot.default()
+        hud_config: spaceman.macos.Hud.Config {}
+        hud_state: .On
+        swipe_fingers: spaceman.Fingers.default()
+        swipe_threshold: spaceman.Swipe.Threshold.default()
+        config_stamp: .None
+        launch_status: .Ok(.Disabled)
+        update_status: .SourceBuild
+        build_version: VERSION
+        now
+    })
 }
 
 priv fn backend_test_hud_display(
