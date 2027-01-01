@@ -1722,3 +1722,126 @@ test "parking: genuine drift still reparks and uses unscaled AX size" {
         assert Backend.TestControl.frame_of(drifted_far) == .Some(test_rect(-2559, 1439, 2560, 1410))
     }
 }
+
+test "parking: plan_park keeps ordered-out sibling tab and space-slide windows and rejects unreadable OptionAll" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main = outputs.main().frame
+        let one = spaceman.WorkspaceId.one()
+        let app = test_app(70)
+        let win = test_window_for(app, 701)
+        let sibling = test_window_for(app, 702)
+        let origin = test_rect(100, 80, 600, 400)
+        let sibling_rect = test_rect(100, 80, 500, 350)
+
+        // (i) Unparked ordered-out window with same-app unowned sibling tab surface at same origin.
+        fake_update_state { mut s =>
+            s.frames.insert(win, origin)
+            s.server_frames.insert(win, origin)
+            s.frames.insert(sibling, sibling_rect)
+            s.server_frames.insert(sibling, sibling_rect)
+            let _ = s.ordered_out.insert(win.window_id)
+            s.frame_outcome = .Some(.Gone)
+        }
+        let runtime = test_runtime()
+        runtime.note_outputs(outputs)
+        test_bind(mut runtime, one, win)
+
+        let with_sibling = plan_park(mut runtime, win, main, .Keep, outputs, .None)
+        assert with_sibling is .Ok(.None)
+        assert runtime.workspaces.workspace_of(win) == .Some(one)
+        assert !runtime.inaccessible_since.contains(win)
+        assert !runtime.inaccessible_checked.contains(win)
+
+        // Also when a batch snapshot is supplied directly.
+        let snapshot = ParkingSuite.require_server_frames()
+        let with_snapshot = plan_park(mut runtime, win, main, .Keep, outputs, .Some(snapshot))
+        assert with_snapshot is .Ok(.None)
+
+        // (ii) Unparked ordered-out window with no sibling tab surface still retires as `.Gone`.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(sibling)
+            let _ = s.server_frames.remove(sibling)
+        }
+        let without_sibling = plan_park(mut runtime, win, main, .Keep, outputs, .None)
+        assert without_sibling is .Err(.Gone)
+        assert !runtime.inaccessible_since.contains(win)
+
+        // (iii) Unparked ordered-out window while a macOS Space slide just settled stays owned.
+        let now = Backend.now()
+        fake_update_state { mut s =>
+            s.space_changed_at = .Some(now)
+        }
+        let after_slide = plan_park(mut runtime, win, main, .Keep, outputs, .None)
+        assert after_slide is .Ok(.None)
+        assert runtime.workspaces.workspace_of(win) == .Some(one)
+        assert !runtime.inaccessible_since.contains(win)
+
+        // (iv) Unreadable OptionAll (`GoneCheck.Unreadable`) returns `.Err(.Unavailable)`, never
+        // `.Err(.Gone)`, even when `onscreen_window_frames()` succeeds and omits `missing`.
+        let missing = test_window_for(app, 703)
+        test_bind(mut runtime, one, missing)
+        fake_update_state { mut s =>
+            s.space_changed_at = .None
+            let next_call = s.window_server_frames_calls + 1
+            s.fail_window_server_frames_on_call = .Some(next_call)
+        }
+        let unreadable = plan_park(mut runtime, missing, main, .Keep, outputs, .None)
+        assert unreadable is .Err(.Unavailable)
+        assert runtime.workspaces.workspace_of(missing) == .Some(one)
+
+        // Same when `window_server_frame(win)` reports `.Listed` but the fallback
+        // `window_server_frames()` read needed for the sibling-tab check returns `.None`.
+        fake_update_state { mut s =>
+            let next_call = s.window_server_frames_calls + 1
+            s.fail_window_server_frames_on_call = .Some(next_call)
+        }
+        let unreadable_fallback = plan_park(mut runtime, win, main, .Keep, outputs, .None)
+        assert unreadable_fallback is .Err(.Unavailable)
+    }
+}
+
+test "parking: recover_unowned_parked skips and throttles AX-blocked orphan while failing on unblocked" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let blocked = test_window_for(test_app(71), 711)
+        let original = test_frame(160)
+        let parked = test_main_parked_frame(original)
+        fake_update_state { mut s =>
+            s.frames.insert(blocked, parked)
+            s.server_frames.insert(blocked, parked)
+            let _ = s.unanswering.insert(blocked.app)
+            let _ = s.accessibility_blocked.insert(blocked.app)
+        }
+        let runtime = test_runtime_with_parked([(blocked, original)])
+        runtime.note_outputs(outputs)
+        let rescued = std.BTreeSet.new<u32>()
+
+        // First pass attempts restore, keeps durable recovery record, and returns Ok(1).
+        assert (try recover_unowned_parked(mut runtime, mut rescued)) == .Ok(1)
+        assert park_table_get(runtime.parked, blocked) == .Some(original)
+        assert Backend.TestControl.persisted_parked().get_cloned(blocked) == .Some(original)
+        assert !runtime.recently_restored_apps.contains(blocked.app)
+        let writes_after_first = fake_inspect_state { s => s.restore_writes.len() }
+        assert writes_after_first == 1
+
+        // Immediate retry is throttled for RESTORE_RETRY_INTERVAL_SECS (no extra AX write).
+        assert (try recover_unowned_parked(mut runtime, mut rescued)) == .Ok(1)
+        assert (fake_inspect_state { s => s.restore_writes.len() }) == 1
+
+        // Once the retry interval elapses, it retries and still keeps recovery without wedging.
+        Backend.TestControl.advance(spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS + 1))
+        assert (try recover_unowned_parked(mut runtime, mut rescued)) == .Ok(1)
+        assert (fake_inspect_state { s => s.restore_writes.len() }) == 2
+        assert park_table_get(runtime.parked, blocked) == .Some(original)
+
+        // Negative control: a merely unanswering (non-AX-blocked) orphan still fails with
+        // `Recovery pending`.
+        fake_update_state { mut s =>
+            let _ = s.accessibility_blocked.remove(blocked.app)
+        }
+        let result = try recover_unowned_parked(mut runtime, mut rescued)
+        assert result == .Err(.Message("Recovery pending for 1 unowned parked window(s)"))
+        assert park_table_get(runtime.parked, blocked) == .Some(original)
+    }
+}

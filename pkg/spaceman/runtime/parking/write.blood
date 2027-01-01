@@ -164,28 +164,63 @@ priv fn plan_park(
                     Backend.log("park skip: $window already parked and unreachable")
                     return .Ok(.None)
                 }
-            } else if !confirm_gone_with(mut runtime, window, server_frames) {
+            } else {
+                match confirm_gone_outcome(mut runtime, window, server_frames) {
+                    .Confirmed => return .Err(.Gone)
+                    .Unreadable => return .Err(.Unavailable)
+                    .Listed => {}
+                }
                 // An unparked window that Accessibility reports gone while
                 // `OptionAll` still lists it may be ordered out (closed and
-                // retained in memory by a resident app), minimized/hidden, or
-                // on another macOS desktop. When awake and unlocked and a
-                // readable on-screen snapshot omits it, nothing is on screen to
-                // hide, so never trap a switch waiting for
-                // `INACCESSIBLE_GRACE_SECS`. Keep minimized/hidden or
-                // off-desktop windows owned; retire ordered-out windows as
-                // `.Gone` (matching the oracle, with no recovery record lost).
+                // retained in memory by a resident app), a background native
+                // tab, minimized/hidden, or on another macOS desktop. When
+                // awake and unlocked and a readable on-screen snapshot omits
+                // it, nothing is on screen to hide, so never trap a switch
+                // waiting for `INACCESSIBLE_GRACE_SECS`. Keep minimized/hidden,
+                // off-desktop, just-settled Space-slide, and sibling-tab
+                // windows owned; retire ordered-out windows as `.Gone`
+                // (matching the oracle, with no recovery record lost).
                 if !Backend.displays_asleep()
                     && !Backend.screen_locked()
                     && Backend.onscreen_window_frames() is .Some(onscreen)
                     && !onscreen.contains(window.window_id)
                 {
-                    clear_inaccessible(mut runtime, window)
-                    let _ = runtime.inaccessible_checked.remove(window)
                     let off_desktop = match runtime.omitted_windows.get_cloned(window) {
                         .Some(omission) => omission_is_off_desktop(omission)
                         .None => false
                     }
-                    if off_desktop || Backend.confirms_set_aside(window) {
+                    let keep_owned = if off_desktop
+                        || Backend.confirms_set_aside(window)
+                        || space_slide_just_settled(mut runtime)
+                    {
+                        true
+                    } else {
+                        let window_owners =
+                            std.BTreeMap.new<u32, Option<spaceman.AppInstanceId>>()
+                        match server_frames {
+                            .Some(frames) if !frames.is_empty() => has_sibling_tab_surface(
+                                runtime,
+                                window,
+                                frames,
+                                mut window_owners,
+                            )
+                            _ => match Backend.window_server_frames() {
+                                .Some(frames) => has_sibling_tab_surface(
+                                    runtime,
+                                    window,
+                                    frames,
+                                    mut window_owners,
+                                )
+                                .None => return .Err(.Unavailable)
+                            }
+                        }
+                    }
+                    if Backend.displays_asleep() || Backend.screen_locked() {
+                        return .Err(.Unavailable)
+                    }
+                    clear_inaccessible(mut runtime, window)
+                    let _ = runtime.inaccessible_checked.remove(window)
+                    if keep_owned {
                         Backend.log("park skip: $window already off-screen and unreachable")
                         return .Ok(.None)
                     }

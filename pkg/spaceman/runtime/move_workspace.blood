@@ -167,8 +167,9 @@ priv fn move_workspace_to_display(
 
     // Phase 1: reveal and lay out the source display's replacement workspace
     // beneath moved_workspace before moving anything off the source display.
+    let failed: u64 = 0
     let restored_source: Vec<spaceman.PhysicalWindowId> = []
-    let gone_source: Vec<spaceman.PhysicalWindowId> = []
+    let excluded_source: Vec<spaceman.PhysicalWindowId> = []
     for window in source_incoming {
         if runtime_is_cancelled(runtime) {
             MoveRollback.apply(
@@ -193,9 +194,21 @@ priv fn move_workspace_to_display(
                 {
                     forget_window(mut runtime, replacement, window)
                 }
-                gone_source.push(window)
+                excluded_source.push(window)
             }
             outcome => {
+                if outcome is .Unavailable
+                    && park_table_contains(runtime.parked, window)
+                    && Backend.is_app_accessibility_blocked(window.app)
+                {
+                    Backend.log(
+                        "move-workspace: skipping $window; Accessibility is blocked for its app, recovery kept",
+                    )
+                    park_table_restore_written(mut runtime.parked, window, Backend.now())
+                    excluded_source.push(window)
+                    failed = failed + 1
+                    continue
+                }
                 restored_source.push(window)
                 Backend.log("move-workspace rollback: could not restore $window ($outcome)")
                 MoveRollback.apply(
@@ -225,8 +238,8 @@ priv fn move_workspace_to_display(
             }
         }
     }
-    if !gone_source.is_empty() {
-        source_incoming.retain { window => !gone_source.contains(window) }
+    if !excluded_source.is_empty() {
+        source_incoming.retain { window => !excluded_source.contains(window) }
     }
     if !wait_for_reveal(mut runtime, source_incoming.view_of(), outputs) {
         let pending: Vec<spaceman.PhysicalWindowId> = []
@@ -270,10 +283,16 @@ priv fn move_workspace_to_display(
         }
     }
 
-    let failed: u64 = 0
     if source_replacement is .Some(replacement) {
         let source_layout = layout_workspace(mut runtime, replacement, source_output)
-        if runtime_is_cancelled(runtime) || source_layout.blocked {
+        let source_only_ax_blocked = !runtime_is_cancelled(runtime)
+            && source_layout.blocked
+            && MoveRollback.layout_only_ax_blocked(source_layout)
+        if source_only_ax_blocked {
+            Backend.log(
+                "move-workspace: replacement workspace ${replacement.to_str()} goes ahead without Accessibility-blocked tiles",
+            )
+        } else if runtime_is_cancelled(runtime) || source_layout.blocked {
             if !runtime_is_cancelled(runtime) {
                 Backend.log(
                     "move-workspace rollback: replacement workspace ${replacement.to_str()} layout blocked (cut_short=${source_layout.cut_short}, gone=${source_layout.gone}, unavailable=${source_layout.unavailable})",
@@ -291,9 +310,15 @@ priv fn move_workspace_to_display(
             if runtime_is_cancelled(runtime) {
                 fail .Cancelled
             }
+            let rescue_blockers: Vec<spaceman.PhysicalWindowId> = []
+            for window in source_layout.unavailable {
+                if !Backend.is_app_accessibility_blocked(window.app) {
+                    rescue_blockers.push(window)
+                }
+            }
             rescue_blocking_modals(
                 mut runtime,
-                source_layout.unavailable.view_of(),
+                rescue_blockers.view_of(),
                 .Some(restored_source.view_of()),
                 empty_windows.view_of(),
                 .None,
@@ -318,7 +343,14 @@ priv fn move_workspace_to_display(
         let _ = runtime.exact_spacing_workspaces.insert(moved_workspace)
     }
     let moved_layout = layout_workspace(mut runtime, moved_workspace, target_output)
-    if runtime_is_cancelled(runtime) || moved_layout.blocked {
+    let moved_only_ax_blocked = !runtime_is_cancelled(runtime)
+        && moved_layout.blocked
+        && MoveRollback.layout_only_ax_blocked(moved_layout)
+    if moved_only_ax_blocked {
+        Backend.log(
+            "move-workspace: workspace ${moved_workspace.to_str()} goes ahead without Accessibility-blocked tiles",
+        )
+    } else if runtime_is_cancelled(runtime) || moved_layout.blocked {
         if !runtime_is_cancelled(runtime) {
             Backend.log(
                 "move-workspace rollback: workspace ${moved_workspace.to_str()} layout blocked (cut_short=${moved_layout.cut_short}, gone=${moved_layout.gone}, unavailable=${moved_layout.unavailable})",
@@ -370,6 +402,13 @@ priv fn move_workspace_to_display(
                 continue
             }
             .Err(.Unavailable) => {
+                if Backend.is_app_accessibility_blocked(window.app) {
+                    Backend.log(
+                        "move-workspace: skipping floating $window; Accessibility is blocked for its app",
+                    )
+                    failed = failed + 1
+                    continue
+                }
                 MoveRollback.apply(
                     mut runtime,
                     relocated_state,
@@ -397,7 +436,15 @@ priv fn move_workspace_to_display(
                 let _ = moved_floating_originals.try_pop()
                 forget_window(mut runtime, moved_workspace, window)
             }
-            _ => {
+            outcome => {
+                if outcome is .Unavailable && Backend.is_app_accessibility_blocked(window.app) {
+                    let _ = moved_floating_originals.try_pop()
+                    Backend.log(
+                        "move-workspace: skipping floating $window; Accessibility is blocked for its app",
+                    )
+                    failed = failed + 1
+                    continue
+                }
                 MoveRollback.apply(
                     mut runtime,
                     relocated_state,
@@ -437,6 +484,20 @@ priv fn move_workspace_to_display(
                 }
             }
             outcome => {
+                if outcome is .Unavailable && Backend.is_app_accessibility_blocked(window.app) {
+                    if park_table_contains(runtime.parked, window) {
+                        Backend.log(
+                            "move-workspace: leaving $window parked; Accessibility is blocked for its app",
+                        )
+                        park_table_park_issued(mut runtime.parked, window, Backend.now())
+                    } else {
+                        Backend.log(
+                            "move-workspace: leaving $window unparked; Accessibility is blocked for its app",
+                        )
+                    }
+                    failed = failed + 1
+                    continue
+                }
                 Backend.log("move-workspace rollback: could not park $window ($outcome)")
                 MoveRollback.apply(
                     mut runtime,
@@ -522,6 +583,7 @@ priv fn move_workspace_to_display(
         let restored_or_reachable = match outcome {
             .Applied => true
             .Unavailable => !runtime.inaccessible_since.contains(window)
+                && !Backend.is_app_accessibility_blocked(window.app)
             _ => false
         }
         if !Backend.confirms_set_aside(window) && restored_or_reachable {
@@ -956,7 +1018,30 @@ priv fn MoveRollback.apply(
         }
         park_table_park_issued(mut runtime.parked, window, Backend.now())
     }
+    // Clear `.Restoring` on any replacement parked window skipped as per-app
+    // Accessibility-blocked (excluded from `revealed_source`) so rollback leaves it
+    // settled with its durable recovery frame intact.
+    for window in source_incoming_originals.keys_cloned() {
+        if !switching_contains_window(revealed_source, window)
+            && park_table_is_restoring(runtime.parked, window)
+            && Backend.is_app_accessibility_blocked(window.app)
+        {
+            park_table_park_issued(mut runtime.parked, window, Backend.now())
+        }
+    }
     let _ = set_cancel_policy(mut runtime, previous_cancel)
+}
+
+priv fn MoveRollback.layout_only_ax_blocked(layout: LayoutStatus) -> bool needs { Backend } {
+    if layout.cut_short || !layout.gone.is_empty() || layout.unavailable.is_empty() {
+        return false
+    }
+    for window in layout.unavailable {
+        if !Backend.is_app_accessibility_blocked(window.app) {
+            return false
+        }
+    }
+    true
 }
 
 priv fn MoveRollback.find_visible_workspace(

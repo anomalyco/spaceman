@@ -398,3 +398,88 @@ test "ctl subscribe streams ndjson cleanly on EOF and EPIPE with no trailing bla
         assert piped == .Ok(())
     }
 }
+
+test "ctl subscribe watch_sink exits promptly when a real FIFO pipe reader closes while idle" {
+    // On Linux, closing the last reader of a named FIFO emits `EPOLLERR` on the write end,
+    // matching an anonymous `pipe(2)`. On macOS, XNU `kqueue` emits `EV_EOF` for anonymous
+    // `pipe(2)` and `socketpair(2)` (covered by `control_tests.blood`) but not for named FIFOs,
+    // which can be reopened; Blood v0.0.27 has no public `pipe(2)` API without `extern service`.
+    if !std.os.linux() {
+        return
+    }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = open_cli_socket_temp_dir("sm-fp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fifo = std.path.join(tmp.path(), "out.fifo")
+        let mkfifo_cmd = std.sys.Command {
+            program: "mkfifo",
+            args: [fifo.clone()],
+            cwd: "",
+            env: .None,
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        }
+        let mkfifo_out = std.sys.run_bytes(mkfifo_cmd, 0)?
+        assert mkfifo_out.status is .Code { code } && code == 0
+
+        let sock = std.path.join(tmp.path(), spaceman.control.SOCKET_FILE)
+        let server = spaceman.control.Server.listen_at(sock)?
+        defer spaceman.control.Server.shutdown(move server)
+
+        let opened: std.Result<spaceman.control.Subscription, spaceman.control.Error> = scope {
+            let client = fork { try spaceman.control.subscribe_at(sock, 2_000u64) }
+            let deadline = std.sys.Clock.now() + 2_000_000_000u64
+            while server.active_subscribers() == 0u64 && std.sys.Clock.now() < deadline {
+                let _ = try server.poll_once(.Some(50u64))
+            }
+            std.tasks.Task.join_ok(move client)
+        }
+        let sub = match move opened {
+            .Ok(active) => move active
+            .Err(error) => fail error
+        }
+        {
+            let active = move sub
+            defer spaceman.control.Subscription.close(move active)
+            let read_fd = std.sys.Fs.open(fifo, .ReadNonBlock)?
+            let write_fd = match try std.sys.Fs.open(fifo, .WriteOnly) {
+                .Ok(fd) => move fd
+                .Err(error) => {
+                    std.sys.Fs.close_quiet(move read_fd)
+                    fail error
+                }
+            }
+            defer std.sys.Fs.close_quiet(move write_fd)
+            spaceman.control.Subscription.watch_sink(mut active, write_fd.borrow().raw_fd())
+
+            server.publish_state("{\"version\":1,\"n\":1}")
+            server.flush_writes(250u64)
+            let first = try spaceman.control.Subscription.next_line(mut active, .Some(2_000u64))
+            // Drain the initial edge-triggered writable wake while the FIFO stays open.
+            let idle = try spaceman.control.Subscription.next_line(mut active, .Some(30u64))
+            // Close the FIFO read end with zero further server events sent.
+            std.sys.Fs.close_quiet(move read_fd)
+            let second = try spaceman.control.Subscription.next_line(mut active, .Some(2_000u64))
+
+            assert first == .Ok(.Some("{\"version\":1,\"n\":1}"))
+            assert idle.err() is .Some(spaceman.control.Error { kind: .Timeout, .. })
+            assert second == .Ok(.None)
+        }
+
+        let drop_deadline = std.sys.Clock.now() + 2_000_000_000u64
+        while server.active_subscribers() > 0u64 && std.sys.Clock.now() < drop_deadline {
+            let _ = try server.poll_once(.Some(50u64))
+        }
+        assert server.active_subscribers() == 0u64
+    }
+}

@@ -241,27 +241,43 @@ pub fn application_support_path(file: str) -> Option<str> needs { std.sys.Env } 
     .Some(std.path.join(directory, file))
 }
 
+@derive(Copy, Eq)
+priv enum GuardCheck {
+    Outside
+    Inside
+    Unresolvable
+}
+
 /// Resolves `path` against the working directory and expands symlinks via `std.path.ResolveWalk`
 /// before folding `..`, keeping missing components (including before `..`) and dangling links.
-priv fn resolve_guard_path(path: str) -> str needs { std.sys.Fs } {
+/// Returns `.None` (fail closed) on a symlink loop (`ELOOP` / depth limit) or when a relative path
+/// cannot be anchored because the working directory cannot be resolved.
+priv fn resolve_guard_path(path: str) -> Option<str> needs { std.sys.Fs } {
     let raw = if path.is_empty() { "." } else { path.clone() }
     let base = if std.path.is_abs(raw) {
         ""
     } else {
         match try std.sys.Fs.resolve(".") {
             .Ok(cwd) => cwd
-            .Err(_) => ""
+            .Err(_) => return .None
         }
     }
     let walk = std.path.resolve_start(base, raw)
     while std.path.resolve_next(mut walk) is .Some(candidate) {
-        if (try std.sys.Fs.read_link(candidate)) is .Ok(target) {
-            if (try std.path.resolve_link(mut walk, target, raw)).is_err() {
-                break
+        match try std.sys.Fs.read_link(candidate) {
+            .Ok(target) => {
+                if (try std.path.resolve_link(mut walk, target, raw)).is_err() {
+                    return .None
+                }
+            }
+            .Err(error) => {
+                if error.kind is .Other { code } && code == std.os.ELOOP {
+                    return .None
+                }
             }
         }
     }
-    std.path.normalize(std.path.resolve_finish(walk))
+    .Some(std.path.normalize(std.path.resolve_finish(walk)))
 }
 
 priv fn guard_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
@@ -271,29 +287,34 @@ priv fn guard_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } 
     }
 }
 
-/// Returns `true` when `candidate` resolves to `directory` or a path inside `directory`, comparing
+/// Checks whether `candidate` resolves to `directory` or a path inside `directory`, comparing
 /// lowercased normalized paths (for case-insensitive APFS) and existing `FileId` ancestors (for
-/// symlinks, firmlinks, and filesystem-level folding).
-priv fn is_same_or_inside_dir(candidate: str, directory: str) -> bool needs { std.sys.Fs } {
-    let candidate_resolved = resolve_guard_path(candidate)
-    let directory_resolved = resolve_guard_path(directory)
+/// symlinks, firmlinks, and filesystem-level folding). Returns `.Unresolvable` when either path
+/// cannot be resolved (for example due to a symlink loop) so callers fail closed.
+priv fn check_same_or_inside_dir(candidate: str, directory: str) -> GuardCheck needs { std.sys.Fs } {
+    let .Some(candidate_resolved) = resolve_guard_path(candidate) else {
+        return .Unresolvable
+    }
+    let .Some(directory_resolved) = resolve_guard_path(directory) else {
+        return .Unresolvable
+    }
     let candidate_folded = std.text.lower(candidate_resolved)
     let directory_folded = std.text.lower(directory_resolved)
     if candidate_folded == directory_folded {
-        return true
+        return .Inside
     }
     let prefix = if directory_folded == "/" { "/" } else { "$directory_folded/" }
     if std.text.starts_with(candidate_folded, prefix) {
-        return true
+        return .Inside
     }
     let directory_id = guard_file_id(directory_resolved)
     if directory_id.is_none() {
-        return false
+        return .Outside
     }
     let cursor = candidate_resolved
     loop {
         if guard_file_id(cursor) == directory_id {
-            return true
+            return .Inside
         }
         let .Ok(parent) = try std.path.parent(cursor) else {
             break
@@ -303,7 +324,7 @@ priv fn is_same_or_inside_dir(candidate: str, directory: str) -> bool needs { st
         }
         cursor = parent
     }
-    false
+    .Outside
 }
 
 /// Resolved, isolation-checked Application Support and `config.toml` paths for a non-release build.
@@ -363,21 +384,31 @@ pub fn resolve_dev_paths(
         .Some(override_dir) => override_dir.clone()
         .None => std.path.join(home_dir, DEV_SUPPORT_SUFFIX)
     }
-    if is_same_or_inside_dir(support_dir, live) {
-        fail DevPaths.Error {
+    match check_same_or_inside_dir(support_dir, live) {
+        .Outside => {}
+        .Inside => fail DevPaths.Error {
             kind: .IsolationRefused
             message: "refusing to run $caller_label against live Application Support ($live)"
+        }
+        .Unresolvable => fail DevPaths.Error {
+            kind: .IsolationRefused
+            message: "refusing to run $caller_label because Application Support could not be verified against live Application Support ($live) (symlink loop or unresolvable path)"
         }
     }
     let config = match config_override {
         .Some(path) => path.clone()
         .None => std.path.join(support_dir, "config.toml")
     }
-    if is_same_or_inside_dir(config, live) {
-        let what = if config_overridden { "SPACEMAN_CONFIG" } else { "config.toml" }
-        fail DevPaths.Error {
+    let what = if config_overridden { "SPACEMAN_CONFIG" } else { "config.toml" }
+    match check_same_or_inside_dir(config, live) {
+        .Outside => {}
+        .Inside => fail DevPaths.Error {
             kind: .IsolationRefused
             message: "refusing to run $caller_label with $what inside live Application Support ($live)"
+        }
+        .Unresolvable => fail DevPaths.Error {
+            kind: .IsolationRefused
+            message: "refusing to run $caller_label because $what could not be verified against live Application Support ($live) (symlink loop or unresolvable path)"
         }
     }
     DevPaths {

@@ -1485,3 +1485,71 @@ test "format_os_error_matches_rust_display" {
     }
     assert format_os_error(std.sys.io_of(std.os.ECONNREFUSED, "/tmp/sock")) == expected_refused
 }
+
+test "resolve_dev_paths_refuses_symlink_loops_and_allows_dangling_dev_paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-paths-loop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let home = std.path.join(root, "home")
+        std.sys.Fs.make_dir_all(home)?
+
+        // Normal default dev paths succeed.
+        let normal = resolve_dev_paths("spaceman-dev", .Some(home.clone()), .None, .None)?
+        assert normal.support_dir == std.path.join(home, DEV_SUPPORT_SUFFIX)
+        assert !normal.support_overridden
+        assert !normal.config_overridden
+
+        // Symlink loop `a -> b -> a`.
+        let loop_a = std.path.join(root, "loop-a")
+        let loop_b = std.path.join(root, "loop-b")
+        std.sys.Fs.symlink(loop_b, loop_a)?
+        std.sys.Fs.symlink(loop_a, loop_b)?
+
+        // Loop in SPACEMAN_APPLICATION_SUPPORT fails closed with `.IsolationRefused`.
+        let bad_support = try resolve_dev_paths(
+            "spaceman-dev",
+            .Some(home.clone()),
+            .Some(loop_a.clone()),
+            .None,
+        )
+        assert bad_support.err() is .Some(DevPaths.Error { kind: .IsolationRefused, .. })
+
+        // Loop in SPACEMAN_CONFIG fails closed with `.IsolationRefused`.
+        let bad_config = try resolve_dev_paths(
+            "spaceman-dev",
+            .Some(home.clone()),
+            .None,
+            .Some(std.path.join(loop_a, "config.toml")),
+        )
+        assert bad_config.err() is .Some(DevPaths.Error { kind: .IsolationRefused, .. })
+
+        // Loop in a parent component of live Application Support fails closed even with a clean
+        // SPACEMAN_APPLICATION_SUPPORT override.
+        let loop_home = std.path.join(root, "loop-home")
+        std.sys.Fs.make_dir_all(loop_home)?
+        std.sys.Fs.symlink(loop_a, std.path.join(loop_home, "Library"))?
+        let clean_support = std.path.join(root, "clean-dev")
+        let bad_live = try resolve_dev_paths(
+            "spaceman-dev",
+            .Some(loop_home),
+            .Some(clean_support),
+            .None,
+        )
+        assert bad_live.err() is .Some(DevPaths.Error { kind: .IsolationRefused, .. })
+
+        // Dangling non-loop symlinks outside live Application Support still succeed.
+        let dangling_support = std.path.join(root, "dangling-support")
+        let dangling_config = std.path.join(root, "dangling-config.toml")
+        std.sys.Fs.symlink(std.path.join(root, "missing-support"), dangling_support)?
+        std.sys.Fs.symlink(std.path.join(root, "missing-config.toml"), dangling_config)?
+        let dangling = resolve_dev_paths(
+            "spaceman-dev",
+            .Some(home),
+            .Some(dangling_support.clone()),
+            .Some(dangling_config.clone()),
+        )?
+        assert dangling.support_dir == dangling_support
+        assert dangling.config == dangling_config
+    }
+}

@@ -434,6 +434,7 @@ test "onboarding_try_it_chords_tap_dedup_beats_and_modifier_change" {
             active_context,
             18u32,
             spaceman.OPTION_KEY,
+            .Left,
             t_tick,
         )
         assert tapped.needs_push
@@ -652,5 +653,142 @@ test "onboarding_arrange_rules_preserve_concurrent_app_wide_route_rule" {
         assert spaceman.config.read_app_wide_rule(saved, "com.example.Notes")
             == .Some(.Route { workspace: spaceman.WorkspaceId.two() })
         assert spaceman.config.read_app_wide_rule(saved, "com.apple.calculator") == .Some(.Tile)
+    }
+}
+
+test "onboarding_try_it_option_chord_respects_sided_option_key" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-onb-side")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let t0 = std.time.Instant { ns: 30_000_000_000u64 }
+
+        let left_shortcuts = spaceman.Shortcuts.default()
+        left_shortcuts.option_key = .Left
+        let left_context = OnboardingContext {
+            shortcuts: left_shortcuts
+            named_workspaces: []
+            existing_app_wide_bundles: []
+            key_tap: .Active
+        }
+        let controller = onboarding_controller_new(.Ok(.Disabled), .Trusted)
+        let _ = onboarding_controller_open_launch(mut controller, .Arrange, .Trusted, left_context)
+        let _ = onboarding_controller_handle_action(mut controller, dir, left_context, .None, .Continue, t0)
+        assert onboarding_controller_is_in_try_it(controller)
+        let chords = spaceman.OnboardingDemo.chords(left_context.shortcuts, [])
+        let presses = onboarding_resolve_presses(chords, .None)
+        let _ = onboarding_controller_sync_shortcuts(mut controller, chords, presses)
+
+        // Lesson 0 is Option+2 (key_code 19). With `option_key = .Left`, only `.Left` matches.
+        let rejected_left: [spaceman.OptionSide; 4] = [.Right, .Both, .None, .Unknown]
+        for side in rejected_left {
+            let ignored = onboarding_controller_handle_option_chord(
+                mut controller,
+                left_context,
+                19u32,
+                spaceman.OPTION_KEY,
+                side,
+                t0,
+            )
+            assert !ignored.needs_push
+            assert ignored.sound == .None
+        }
+        let accepted_left = onboarding_controller_handle_option_chord(
+            mut controller,
+            left_context,
+            19u32,
+            spaceman.OPTION_KEY,
+            .Left,
+            t0,
+        )
+        assert accepted_left.needs_push
+        assert accepted_left.sound == .Tick
+
+        // Advance past the lesson 0 tick beat to lesson 1 (Option+1, key_code 18).
+        let t1 = spaceman.instant_add(t0, spaceman.duration_from_ms(720u64))
+        let _ = onboarding_controller_poll(mut controller, dir, left_context, t1)
+
+        // With `option_key = .Right`, `.Left`, `.Both`, and `.None` are ignored; `.Right` matches.
+        let right_shortcuts = spaceman.Shortcuts.default()
+        right_shortcuts.option_key = .Right
+        let right_context = OnboardingContext {
+            shortcuts: right_shortcuts
+            named_workspaces: []
+            existing_app_wide_bundles: []
+            key_tap: .Active
+        }
+        let rejected_right: [spaceman.OptionSide; 3] = [.Left, .Both, .None]
+        for side in rejected_right {
+            let ignored = onboarding_controller_handle_option_chord(
+                mut controller,
+                right_context,
+                18u32,
+                spaceman.OPTION_KEY,
+                side,
+                t1,
+            )
+            assert !ignored.needs_push
+            assert ignored.sound == .None
+        }
+        let accepted_right = onboarding_controller_handle_option_chord(
+            mut controller,
+            right_context,
+            18u32,
+            spaceman.OPTION_KEY,
+            .Right,
+            t1,
+        )
+        assert accepted_right.needs_push
+        assert accepted_right.sound == .Tick
+
+        // With `option_key = .Both`, `uses_sided_option_tap` is false so `.Right` is accepted.
+        let both_context = OnboardingContext {
+            shortcuts: spaceman.Shortcuts.default()
+            named_workspaces: []
+            existing_app_wide_bundles: []
+            key_tap: .Active
+        }
+        let both_controller = onboarding_controller_new(.Ok(.Disabled), .Trusted)
+        let _ = onboarding_controller_open_launch(mut both_controller, .Arrange, .Trusted, both_context)
+        let _ = onboarding_controller_handle_action(mut both_controller, dir, both_context, .None, .Continue, t0)
+        let _ = onboarding_controller_sync_shortcuts(mut both_controller, chords, presses)
+        let accepted_both = onboarding_controller_handle_option_chord(
+            mut both_controller,
+            both_context,
+            19u32,
+            spaceman.OPTION_KEY,
+            .Right,
+            t0,
+        )
+        assert accepted_both.needs_push
+        assert accepted_both.sound == .Tick
+
+        // With `ctrl+alt` and `option_key = .Left`, `uses_sided_option_tap` is false so a
+        // non-left `option_side` is not filtered out.
+        let ctrl_alt_shortcuts = spaceman.Shortcuts.default()
+        ctrl_alt_shortcuts.modifier = spaceman.Modifiers.parse("ctrl+alt")?
+        ctrl_alt_shortcuts.option_key = .Left
+        let ctrl_alt_context = OnboardingContext {
+            shortcuts: ctrl_alt_shortcuts
+            named_workspaces: []
+            existing_app_wide_bundles: []
+            key_tap: .Active
+        }
+        let ctrl_alt_controller = onboarding_controller_new(.Ok(.Disabled), .Trusted)
+        let _ = onboarding_controller_open_launch(mut ctrl_alt_controller, .Arrange, .Trusted, ctrl_alt_context)
+        let _ = onboarding_controller_handle_action(mut ctrl_alt_controller, dir, ctrl_alt_context, .None, .Continue, t0)
+        let ca_chords = spaceman.OnboardingDemo.chords(ctrl_alt_context.shortcuts, [])
+        let ca_presses = onboarding_resolve_presses(ca_chords, .None)
+        let _ = onboarding_controller_sync_shortcuts(mut ctrl_alt_controller, ca_chords, ca_presses)
+        let accepted_ca = onboarding_controller_handle_option_chord(
+            mut ctrl_alt_controller,
+            ctrl_alt_context,
+            19u32,
+            spaceman.CONTROL_KEY | spaceman.OPTION_KEY,
+            .Right,
+            t0,
+        )
+        assert accepted_ca.needs_push
+        assert accepted_ca.sound == .Tick
     }
 }

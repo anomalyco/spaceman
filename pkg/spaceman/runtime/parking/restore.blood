@@ -333,7 +333,8 @@ priv fn recover_unowned_parked(
     let space_gesture_at = Backend.space_gesture_at()
     let due_unowned: Vec<spaceman.PhysicalWindowId> = []
     for window in unowned {
-        let throttled = runtime.inaccessible_since.contains(window)
+        let throttled = (runtime.inaccessible_since.contains(window)
+            || Backend.is_app_accessibility_blocked(window.app))
             && restore_retry_throttled(
                 mut runtime,
                 window,
@@ -392,7 +393,9 @@ priv fn recover_unowned_parked(
     let inaccessible_pending: u64 = 0
     for window in unowned {
         if park_table_contains(runtime.parked, window) {
-            if runtime.inaccessible_since.contains(window) {
+            if runtime.inaccessible_since.contains(window)
+                || Backend.is_app_accessibility_blocked(window.app)
+            {
                 inaccessible_pending += 1
             } else {
                 reachable_pending += 1
@@ -553,7 +556,9 @@ priv fn restore_windows_batch(
         }
         if (!skip_set_aside || !Backend.confirms_set_aside(window))
             && (outcome is .Applied
-                || (outcome is .Unavailable && !runtime.inaccessible_since.contains(window)))
+                || (outcome is .Unavailable
+                    && !runtime.inaccessible_since.contains(window)
+                    && !Backend.is_app_accessibility_blocked(window.app)))
         {
             eligible.push(window)
         }
