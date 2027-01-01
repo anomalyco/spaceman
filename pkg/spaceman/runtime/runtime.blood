@@ -554,8 +554,16 @@ priv fn WorkspaceRuntime.execute_action(
         .SelectWorkspace(workspace) => {
             switch_target(mut runtime, workspace, .None, move outputs, origin)?
         }
-        .SwitchTarget { workspace, target, origin: switch_origin } => {
-            let resolved = resolve_switch_target(mut runtime, workspace, target, switch_origin, outputs)
+        .SwitchTarget { workspace, target, origin: switch_origin, display } => {
+            let resolved = match display {
+                .Some(display_id) => {
+                    if target.is_some() {
+                        fail .Message("switch-target --display cannot be combined with --slot or --window")
+                    }
+                    resolve_workspace_on_display(runtime, workspace, display_id, outputs)?
+                }
+                .None => resolve_switch_target(mut runtime, workspace, target, switch_origin, outputs)
+            }
             switch_target(mut runtime, resolved, target, move outputs, origin)?
         }
         .WorkspaceBackAndForth => workspace_back_and_forth(mut runtime, move outputs)?
@@ -576,6 +584,9 @@ priv fn WorkspaceRuntime.execute_action(
         }
         .MoveFocusedStep { step, follow } => {
             move_focused_step(mut runtime, step, follow, move outputs)?
+        }
+        .MoveWindow { window_id, workspace, display } => {
+            move_window_by_id(mut runtime, window_id, workspace, move display, move outputs)?
         }
         .MoveApp { bundle_id, workspace } => {
             let resolved = resolve_switch_workspace(mut runtime, workspace, outputs)

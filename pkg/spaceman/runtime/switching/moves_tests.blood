@@ -1,0 +1,975 @@
+/// Tests for `ctl move-window` (`WorkerAction.MoveWindow`) and `ctl switch-target --display`
+/// (`#927`): focus preservation, zero pointer warping, per-display and shared workspace resolution,
+/// named workspaces, pinned/floating/scratchpad windows, departure-guard preservation, and
+/// single-refresh discovery of newly observed windows. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct MovesSuite {
+}
+
+priv fn MovesSuite.app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId.new(spaceman.AppInstanceId.new(pid, 1), window_id)
+}
+
+priv fn MovesSuite.secondary_ws(number: u8) -> spaceman.WorkspaceId {
+    match spaceman.WorkspaceId.for_pool(1, number) {
+        .Some(workspace) => workspace
+        .None => {
+            assert false
+            spaceman.WorkspaceId.one()
+        }
+    }
+}
+
+priv fn MovesSuite.named(letter: u8) -> spaceman.WorkspaceId {
+    match try spaceman.WorkspaceId.named(letter) {
+        .Ok(workspace) => workspace
+        .Err(_) => {
+            assert false
+            spaceman.WorkspaceId.one()
+        }
+    }
+}
+
+priv fn MovesSuite.run_action(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    match runtime.execute(.Action { action: move action, outputs: move outputs }) {
+        .Some(.Status { result, .. }) => move result
+        _ => {
+            assert false
+            .Err(.Message("expected status result"))
+        }
+    }
+}
+
+priv fn MovesSuite.action_ok(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    match MovesSuite.run_action(mut runtime, move action, move outputs) {
+        .Ok(status) => status
+        .Err(error) => {
+            Backend.log("unexpected error: $error")
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn MovesSuite.action_err(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) -> str needs { Backend } {
+    match MovesSuite.run_action(mut runtime, move action, move outputs) {
+        .Err(.Message { message }) => message
+        .Err(.Cancelled) | .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn MovesSuite.count_focus(calls: [BackendCall]) -> u64 {
+    let count: u64 = 0
+    for call in calls {
+        if call is .Focus {
+            count = count + 1
+        }
+    }
+    count
+}
+
+priv fn MovesSuite.count_warps(calls: [BackendCall]) -> u64 {
+    let count: u64 = 0
+    for call in calls {
+        if call is .WarpPointer {
+            count = count + 1
+        }
+    }
+    count
+}
+
+priv fn MovesSuite.per_display_runtime(
+    mouse_follows_focus: str,
+    extra_toml: str,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let source = "version = 1\n[settings]\nper_display_workspaces = true\nmouse_follows_focus = \"$mouse_follows_focus\"\n$extra_toml"
+    let config = test_parse_config(source)
+    let parked = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+    let runtime = WorkspaceRuntime.new(.Both, move parked, move config, .None)
+    runtime.note_outputs(test_outputs())
+    Backend.TestControl.set_pointer(.Some((100, 100)))
+    runtime
+}
+
+/// Dual-display per-display setup: Main 1 has `win10` (focused) and `win11` (unfocused);
+/// Secondary 1 has `win20`. Pointer sits on Main at (100, 100).
+priv fn MovesSuite.dual_fixture(
+    mouse_follows_focus: str,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    MovesSuite.dual_fixture_with(mouse_follows_focus, "")
+}
+
+priv fn MovesSuite.seed_main_pair(
+) -> (spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let win10 = test_window(10)
+    let win11 = MovesSuite.app_window(3, 11)
+    Backend.TestControl.set_frame(win10, test_frame(50))
+    Backend.TestControl.set_frame(win11, test_frame(500))
+    Backend.TestControl.set_focused(.Some(win10))
+    Backend.TestControl.set_frontmost(.Some(win10.app))
+    (win10, win11)
+}
+
+priv fn MovesSuite.choose_empty_secondary(
+    mut runtime: WorkspaceRuntime,
+    number: u8,
+    move outputs: DisplayOutputs,
+) -> spaceman.WorkspaceId needs { Backend, Backend.TestControl } {
+    let target = MovesSuite.secondary_ws(number)
+    let _ = MovesSuite.action_ok(
+        mut runtime,
+        .SwitchTarget {
+            workspace: test_ws(number)
+            target: .None
+            origin: .Control
+            display: .Some("secondary-id")
+        },
+        move outputs,
+    )
+    let _ = Backend.TestControl.take_calls()
+    target
+}
+
+priv fn MovesSuite.dual_fixture_with(
+    mouse_follows_focus: str,
+    extra_toml: str,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let (win10, win11) = MovesSuite.seed_main_pair()
+    let win20 = MovesSuite.app_window(2, 20)
+    Backend.TestControl.set_frame(win20, test_frame(1050))
+    let runtime = MovesSuite.per_display_runtime(mouse_follows_focus, extra_toml)
+    test_bind(mut runtime, test_ws(1), win10)
+    test_bind(mut runtime, test_ws(1), win11)
+    test_bind(mut runtime, MovesSuite.secondary_ws(1), win20)
+    record_focused_workspace(mut runtime, test_ws(1))
+    let _ = Backend.TestControl.take_calls()
+    runtime
+}
+
+test "moves: action classification keeps move-window passive and non-switching" {
+    let move_action: spaceman.WorkerAction = .MoveWindow {
+        window_id: 10
+        workspace: test_ws(2)
+        display: .Some("secondary-id")
+    }
+    assert CommandOrigin.from_action(move_action) == .Passive
+    assert !app_loop_action_changes_workspace(move_action)
+    assert !is_user_switch_input(.Action(move move_action))
+
+    let switch_action: spaceman.WorkerAction = .SwitchTarget {
+        workspace: test_ws(2)
+        target: .None
+        origin: .Control
+        display: .Some("secondary-id")
+    }
+    assert CommandOrigin.from_action(switch_action) == .Explicit
+    assert app_loop_action_changes_workspace(switch_action)
+    assert is_user_switch_input(.Action(move switch_action))
+}
+
+test "moves: unfocused window moved to other display visible workspace preserves focus and pointer" {
+    let modes: [str; 2] = ["window", "display"]
+    for mode in modes {
+        provide { Backend.Memory } {
+            let runtime = MovesSuite.dual_fixture(mode)
+            let win10 = test_window(10)
+            let win11 = MovesSuite.app_window(3, 11)
+            let sec1 = MovesSuite.secondary_ws(1)
+            let outputs = test_outputs()
+            let sec_frame = outputs.displays()[1].frame
+
+            let status = MovesSuite.action_ok(
+                mut runtime,
+                .MoveWindow { window_id: 11, workspace: test_ws(1), display: .Some("secondary-id") },
+                outputs,
+            )
+            let calls = Backend.TestControl.take_calls()
+
+            assert status.active == [test_ws(1), sec1]
+            assert runtime.workspaces.workspace_of(win11) == .Some(sec1)
+            assert sec_frame.contains_center(test_frame_of(win11))
+            assert test_focused() == .Some(win10)
+            assert focus_tracker_history(runtime.focus).current == .Some(test_ws(1))
+            assert MovesSuite.count_focus(calls.view_of()) == 0
+            assert MovesSuite.count_warps(calls.view_of()) == 0
+        }
+    }
+}
+
+test "moves: parked tile and parked float move to their own display visible workspace without focus" {
+    provide { Backend.Memory } {
+        let runtime = MovesSuite.dual_fixture("window")
+        let win10 = test_window(10)
+        let parked_tile = MovesSuite.app_window(4, 30)
+        let parked_float = MovesSuite.app_window(5, 31)
+        let sec1 = MovesSuite.secondary_ws(1)
+        let sec3 = MovesSuite.secondary_ws(3)
+        let outputs = test_outputs()
+        let sec_frame = outputs.displays()[1].frame
+
+        // Park both on Secondary's hidden workspace 3, with live frames sitting on Main's edge so
+        // a naive live-frame lookup would pick Main instead of Secondary.
+        let tile_recovery = test_frame(1100)
+        let float_recovery = test_frame(1200)
+        Backend.TestControl.set_frame(parked_tile, test_main_parked_frame(tile_recovery))
+        Backend.TestControl.set_frame(parked_float, test_main_parked_frame(float_recovery))
+        assert mark_parked(mut runtime, parked_tile, tile_recovery)
+        assert mark_parked(mut runtime, parked_float, float_recovery)
+        test_bind(mut runtime, sec3, parked_tile)
+        runtime.workspaces.own_floating(parked_float, sec3)
+        let _ = Backend.TestControl.take_calls()
+
+        let status_tile = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 30, workspace: test_ws(1) },
+            outputs.clone(),
+        )
+        assert status_tile.active == [test_ws(1), sec1]
+        assert runtime.workspaces.workspace_of(parked_tile) == .Some(sec1)
+        assert !park_table_contains(runtime.parked, parked_tile)
+        assert sec_frame.contains_center(test_frame_of(parked_tile))
+
+        let status_float = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 31, workspace: test_ws(1) },
+            outputs,
+        )
+        let calls = Backend.TestControl.take_calls()
+        assert status_float.active == [test_ws(1), sec1]
+        assert runtime.workspaces.floating_workspace_of(parked_float) == .Some(sec1)
+        assert !park_table_contains(runtime.parked, parked_float)
+        assert sec_frame.contains_center(test_frame_of(parked_float))
+        assert test_focused() == .Some(win10)
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(1))
+        assert MovesSuite.count_focus(calls.view_of()) == 0
+        assert MovesSuite.count_warps(calls.view_of()) == 0
+    }
+}
+
+test "moves: focused window moved to hidden workspace hands off or guards without warping pointer" {
+    let modes: [str; 2] = ["window", "display"]
+    for mode in modes {
+        provide { Backend.Memory } {
+            let runtime = MovesSuite.dual_fixture(mode)
+            let win10 = test_window(10)
+            let win11 = MovesSuite.app_window(3, 11)
+            let sec1 = MovesSuite.secondary_ws(1)
+            // Place pointer far from `win11` so an explicit origin would warp it.
+            Backend.TestControl.set_pointer(.Some((1500, 400)))
+            let _ = Backend.TestControl.take_calls()
+
+            let first = MovesSuite.action_ok(
+                mut runtime,
+                .MoveWindow { window_id: 10, workspace: test_ws(2) },
+                test_outputs(),
+            )
+            let first_calls = Backend.TestControl.take_calls()
+            assert first.active == [test_ws(1), sec1]
+            assert runtime.workspaces.workspace_of(win10) == .Some(test_ws(2))
+            assert park_table_contains(runtime.parked, win10)
+            assert test_focused() == .Some(win11)
+            assert MovesSuite.count_warps(first_calls.view_of()) == 0
+
+            // Now move the last remaining window on Main 1 away: source becomes empty and sets a
+            // departure guard without warping the pointer or switching displays.
+            let second = MovesSuite.action_ok(
+                mut runtime,
+                .MoveWindow { window_id: 11, workspace: test_ws(2) },
+                test_outputs(),
+            )
+            let second_calls = Backend.TestControl.take_calls()
+            assert second.active == [test_ws(1), sec1]
+            assert runtime.workspaces.workspace_of(win11) == .Some(test_ws(2))
+            assert park_table_contains(runtime.parked, win11)
+            let .Some(guard) = focus_tracker_guard(runtime.focus) else {
+                assert false
+                return
+            }
+            assert guard.window == .Some(win11)
+            assert guard.app == .Some(win11.app)
+            assert MovesSuite.count_warps(second_calls.view_of()) == 0
+        }
+    }
+}
+
+test "moves: unfocused window moved to hidden workspace keeps existing departure guard" {
+    provide { Backend.Memory } {
+        let runtime = MovesSuite.dual_fixture("window")
+        let win11 = MovesSuite.app_window(3, 11)
+        let guarded = MovesSuite.app_window(9, 90)
+        guard_departure(mut runtime, .Some(guarded), .Some(guarded.app))
+        let before = focus_tracker_guard(runtime.focus)
+        assert before.is_some()
+        let _ = Backend.TestControl.take_calls()
+
+        let status = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 11, workspace: test_ws(2) },
+            test_outputs(),
+        )
+        let calls = Backend.TestControl.take_calls()
+        assert status.active == [test_ws(1), MovesSuite.secondary_ws(1)]
+        assert park_table_contains(runtime.parked, win11)
+        assert focus_tracker_guard(runtime.focus) == before
+        assert MovesSuite.count_focus(calls.view_of()) == 0
+        assert MovesSuite.count_warps(calls.view_of()) == 0
+    }
+}
+
+test "moves: focused window moved to other display visible workspace keeps focus without warp or refocus" {
+    let modes: [str; 2] = ["window", "display"]
+    for mode in modes {
+        provide { Backend.Memory } {
+            let runtime = MovesSuite.dual_fixture(mode)
+            let win10 = test_window(10)
+            let sec1 = MovesSuite.secondary_ws(1)
+            let outputs = test_outputs()
+            let sec_frame = outputs.displays()[1].frame
+
+            let status = MovesSuite.action_ok(
+                mut runtime,
+                .MoveWindow { window_id: 10, workspace: test_ws(1), display: .Some("secondary-id") },
+                outputs,
+            )
+            let calls = Backend.TestControl.take_calls()
+
+            assert status.active == [test_ws(1), sec1]
+            assert runtime.workspaces.workspace_of(win10) == .Some(sec1)
+            assert sec_frame.contains_center(test_frame_of(win10))
+            assert test_focused() == .Some(win10)
+            assert focus_tracker_history(runtime.focus).current == .Some(sec1)
+            assert MovesSuite.count_focus(calls.view_of()) == 0
+            assert MovesSuite.count_warps(calls.view_of()) == 0
+        }
+    }
+}
+
+test "moves: move to empty workspace on other display then switch-target --display reveals it" {
+    provide { Backend.Memory } {
+        let runtime = MovesSuite.dual_fixture("window")
+        let win11 = MovesSuite.app_window(3, 11)
+        let sec1 = MovesSuite.secondary_ws(1)
+        let sec4 = MovesSuite.secondary_ws(4)
+
+        let moved = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 11, workspace: test_ws(4), display: .Some("secondary-id") },
+            test_outputs(),
+        )
+        let move_calls = Backend.TestControl.take_calls()
+        assert moved.active == [test_ws(1), sec1]
+        assert runtime.workspaces.workspace_of(win11) == .Some(sec4)
+        assert park_table_contains(runtime.parked, win11)
+        assert MovesSuite.count_warps(move_calls.view_of()) == 0
+
+        let shown = MovesSuite.action_ok(
+            mut runtime,
+            .SwitchTarget {
+                workspace: test_ws(4)
+                target: .None
+                origin: .Control
+                display: .Some("secondary-id")
+            },
+            test_outputs(),
+        )
+        assert shown.active == [test_ws(1), sec4]
+        assert !park_table_contains(runtime.parked, win11)
+    }
+}
+
+test "moves: switch-target --display shows empty hidden and empty already-visible workspaces" {
+    provide { Backend.Memory } {
+        let runtime = MovesSuite.dual_fixture("window")
+        let sec5 = MovesSuite.secondary_ws(5)
+
+        let hidden_empty = MovesSuite.action_ok(
+            mut runtime,
+            .SwitchTarget {
+                workspace: test_ws(5)
+                target: .None
+                origin: .Control
+                display: .Some("secondary-id")
+            },
+            test_outputs(),
+        )
+        assert hidden_empty.active == [test_ws(1), sec5]
+        assert runtime.workspaces.windows(sec5).is_empty()
+
+        // Calling again on the already-visible empty workspace (via selector alias `secondary`)
+        // succeeds and keeps it visible.
+        let visible_empty = MovesSuite.action_ok(
+            mut runtime,
+            .SwitchTarget {
+                workspace: test_ws(5)
+                target: .None
+                origin: .Control
+                display: .Some("secondary")
+            },
+            test_outputs(),
+        )
+        assert visible_empty.active == [test_ws(1), sec5]
+    }
+}
+
+test "moves: shared workspaces mode validates --display ownership for move-window and switch-target" {
+    provide { Backend.Memory } {
+        let (win10, win11) = MovesSuite.seed_main_pair()
+        let config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = false\nmouse_follows_focus = \"window\"\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        runtime.note_outputs(test_outputs())
+        test_bind(mut runtime, test_ws(1), win10)
+        test_bind(mut runtime, test_ws(1), win11)
+        let _ = Backend.TestControl.take_calls()
+
+        // Workspace 2 is on Main by default; naming Secondary is refused and moves nothing.
+        let move_err = MovesSuite.action_err(
+            mut runtime,
+            .MoveWindow { window_id: 11, workspace: test_ws(2), display: .Some("secondary-id") },
+            test_outputs(),
+        )
+        assert move_err == "Workspace 2 is not on display \"secondary-id\""
+        assert runtime.workspaces.workspace_of(win11) == .Some(test_ws(1))
+        assert !park_table_contains(runtime.parked, win11)
+
+        let switch_err = MovesSuite.action_err(
+            mut runtime,
+            .SwitchTarget {
+                workspace: test_ws(2)
+                target: .None
+                origin: .Control
+                display: .Some("secondary-id")
+            },
+            test_outputs(),
+        )
+        assert switch_err == "Workspace 2 is not on display \"secondary-id\""
+
+        // Workspace 6 is on Secondary by default; naming Secondary succeeds.
+        let moved = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 11, workspace: test_ws(6), display: .Some("secondary-id") },
+            test_outputs(),
+        )
+        assert moved.active == [test_ws(1), test_ws(6)]
+        assert runtime.workspaces.workspace_of(win11) == .Some(test_ws(6))
+
+        let switched = MovesSuite.action_ok(
+            mut runtime,
+            .SwitchTarget {
+                workspace: test_ws(7)
+                target: .None
+                origin: .Control
+                display: .Some("secondary-id")
+            },
+            test_outputs(),
+        )
+        assert switched.active == [test_ws(1), test_ws(7)]
+    }
+}
+
+test "moves: named workspaces check configuration and display ownership" {
+    provide { Backend.Memory } {
+        let (win10, win11) = MovesSuite.seed_main_pair()
+        let runtime = MovesSuite.per_display_runtime(
+            "window",
+            "[[workspaces]]\nworkspace = \"D\"\nmonitor = \"secondary\"\n",
+        )
+        test_bind(mut runtime, test_ws(1), win10)
+        test_bind(mut runtime, test_ws(1), win11)
+        let ws_d = MovesSuite.named('D')
+        let ws_z = MovesSuite.named('Z')
+
+        let unconfigured = MovesSuite.action_err(
+            mut runtime,
+            .MoveWindow { window_id: 11, workspace: ws_z, display: .Some("secondary-id") },
+            test_outputs(),
+        )
+        assert unconfigured == "Workspace Z is not configured"
+
+        // Without `--display`, an unconfigured named workspace fails before looking up or
+        // refreshing an unknown window ID.
+        let unconfigured_unknown = MovesSuite.action_err(
+            mut runtime,
+            .MoveWindow { window_id: 9999, workspace: ws_z },
+            test_outputs(),
+        )
+        assert unconfigured_unknown == "Workspace Z is not configured"
+
+        let wrong_display = MovesSuite.action_err(
+            mut runtime,
+            .MoveWindow { window_id: 11, workspace: ws_d, display: .Some("main-id") },
+            test_outputs(),
+        )
+        assert wrong_display == "Workspace D is not on display \"main-id\""
+        assert runtime.workspaces.workspace_of(win11) == .Some(test_ws(1))
+
+        let _ = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 11, workspace: ws_d, display: .Some("secondary-id") },
+            test_outputs(),
+        )
+        assert runtime.workspaces.workspace_of(win11) == .Some(ws_d)
+    }
+}
+
+test "moves: refuses unknown window, hidden scratchpad, disconnected or unmanaged display, and combined switch-target" {
+    provide { Backend.Memory } {
+        let runtime = MovesSuite.dual_fixture_with("window", "[labs]\nscratchpad = true\n")
+        let win10 = test_window(10)
+        let win11 = MovesSuite.app_window(3, 11)
+        let win20 = MovesSuite.app_window(2, 20)
+        let hidden_pad = MovesSuite.app_window(6, 60)
+        let pad_recovery = test_frame(200)
+        let pad_frame = test_main_parked_frame(pad_recovery)
+        Backend.TestControl.set_frame(hidden_pad, pad_frame)
+        assert mark_parked(mut runtime, hidden_pad, pad_recovery)
+        assert runtime.workspaces.stash(hidden_pad, .Some((400, 300)))
+        Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: spaceman.ObservedApplication { id: win10.app, bundle_id: "com.example.A" }
+                    focused: .Some(win10)
+                    windows: [test_observed(win10, test_frame(50))]
+                },
+                .Complete {
+                    app: spaceman.ObservedApplication { id: win11.app, bundle_id: "com.example.B" }
+                    focused: .None
+                    windows: [test_observed(win11, test_frame(500))]
+                },
+                .Complete {
+                    app: spaceman.ObservedApplication { id: win20.app, bundle_id: "com.example.C" }
+                    focused: .None
+                    windows: [test_observed(win20, test_frame(1050))]
+                },
+                .Complete {
+                    app: spaceman.ObservedApplication { id: hidden_pad.app, bundle_id: "com.example.P" }
+                    focused: .None
+                    windows: [test_observed(hidden_pad, pad_frame)]
+                },
+            ]
+        }))
+        let _ = Backend.TestControl.take_calls()
+
+        assert MovesSuite.action_err(
+            mut runtime,
+            .MoveWindow { window_id: 9999, workspace: test_ws(2) },
+            test_outputs(),
+        ) == "No workspace has window 9999"
+
+        assert MovesSuite.action_err(
+            mut runtime,
+            .MoveWindow { window_id: 60, workspace: test_ws(2) },
+            test_outputs(),
+        ) == "No workspace has window 60"
+        assert runtime.workspaces.scratchpad().contains(hidden_pad)
+
+        assert MovesSuite.action_err(
+            mut runtime,
+            .MoveWindow { window_id: 11, workspace: test_ws(2), display: .Some("ghost-display") },
+            test_outputs(),
+        ) == "Display \"ghost-display\" is not connected"
+        assert MovesSuite.action_err(
+            mut runtime,
+            .MoveWindow { window_id: 11, workspace: test_ws(2), display: .Some("\u{001B}[31m") },
+            test_outputs(),
+        ) == "Display \"\\u{1b}[31m\" is not connected"
+        assert runtime.workspaces.workspace_of(win11) == .Some(test_ws(1))
+
+        assert MovesSuite.action_err(
+            mut runtime,
+            .SwitchTarget {
+                workspace: test_ws(2)
+                target: .Some(.Window(10))
+                origin: .Control
+                display: .Some("secondary-id")
+            },
+            test_outputs(),
+        ) == "switch-target --display cannot be combined with --slot or --window"
+
+        runtime.scope = .Main
+        assert MovesSuite.action_err(
+            mut runtime,
+            .MoveWindow { window_id: 10, workspace: test_ws(2), display: .Some("secondary-id") },
+            test_outputs(),
+        ) == "Display Secondary is outside the managed display scope"
+        assert runtime.workspaces.workspace_of(win10) == .Some(test_ws(1))
+    }
+}
+
+test "moves: floating, pinned, summoned scratchpad, and same-workspace no-op" {
+    provide { Backend.Memory } {
+        let runtime = MovesSuite.dual_fixture_with("window", "[labs]\nscratchpad = true\n")
+        let floating = MovesSuite.app_window(4, 40)
+        let pinned = MovesSuite.app_window(5, 50)
+        let summoned = MovesSuite.app_window(6, 60)
+        let sec1 = MovesSuite.secondary_ws(1)
+        Backend.TestControl.set_frame(floating, test_frame(120))
+        Backend.TestControl.set_frame(pinned, test_frame(160))
+        Backend.TestControl.set_frame(summoned, test_frame(200))
+        runtime.workspaces.own_floating(floating, test_ws(1))
+        runtime.workspaces.own_floating(pinned, test_ws(1))
+        assert runtime.workspaces.pin(pinned)
+        assert runtime.workspaces.stash(summoned, .Some((400, 300)))
+        runtime.workspaces.show_scratchpad(summoned, test_ws(1))
+        let _ = Backend.TestControl.take_calls()
+
+        // Same-workspace move is a clean no-op.
+        let noop = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 11, workspace: test_ws(1) },
+            test_outputs(),
+        )
+        assert noop.active == [test_ws(1), sec1]
+        assert Backend.TestControl.take_calls().is_empty()
+
+        // Floating stays floating across displays.
+        let _ = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 40, workspace: test_ws(1), display: .Some("secondary-id") },
+            test_outputs(),
+        )
+        assert runtime.workspaces.floating_workspace_of(floating) == .Some(sec1)
+        assert runtime.workspaces.workspace_of(floating).is_none()
+
+        // Pinned stays pinned and on screen even when moved to a hidden workspace.
+        let _ = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 50, workspace: test_ws(2) },
+            test_outputs(),
+        )
+        assert runtime.workspaces.floating_workspace_of(pinned) == .Some(test_ws(2))
+        assert runtime.workspaces.is_pinned(pinned)
+        assert !park_table_contains(runtime.parked, pinned)
+
+        // Moving the pinned window to a hidden workspace on another display also keeps it pinned
+        // and unparked.
+        let sec2 = MovesSuite.secondary_ws(2)
+        let _ = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 50, workspace: test_ws(2), display: .Some("secondary-id") },
+            test_outputs(),
+        )
+        assert runtime.workspaces.floating_workspace_of(pinned) == .Some(sec2)
+        assert runtime.workspaces.is_pinned(pinned)
+        assert !park_table_contains(runtime.parked, pinned)
+
+        // Summoned scratchpad window leaves the scratchpad and floats on target.
+        assert runtime.workspaces.scratchpad().contains(summoned)
+        let _ = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 60, workspace: test_ws(2) },
+            test_outputs(),
+        )
+        assert !runtime.workspaces.scratchpad().contains(summoned)
+        assert runtime.workspaces.floating_workspace_of(summoned) == .Some(test_ws(2))
+    }
+}
+
+test "moves: discovers newly observed window via single cycle_workspace refresh" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let win10 = test_window(10)
+        let fresh = test_window(77)
+        let windows: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+            (win10, test_frame(50)),
+            (fresh, test_frame(500)),
+        ]
+        for (window, rect) in windows {
+            Backend.TestControl.set_frame(window, rect)
+        }
+        Backend.TestControl.set_focused(.Some(win10))
+        Backend.TestControl.set_frontmost(.Some(win10.app))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            win10,
+            windows.view_of(),
+        )))
+        let runtime = MovesSuite.per_display_runtime("window", "")
+        test_bind(mut runtime, test_ws(1), win10)
+        assert runtime.workspaces.workspace_of_any(fresh).is_none()
+
+        let status = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 77, workspace: test_ws(2) },
+            test_outputs(),
+        )
+        assert status.active == [test_ws(1), MovesSuite.secondary_ws(1)]
+        assert runtime.workspaces.workspace_of(fresh) == .Some(test_ws(2))
+        assert park_table_contains(runtime.parked, fresh)
+    }
+}
+
+test "moves: empty choice stands when moving stale-reported window to hidden workspace" {
+    provide { Backend.Memory } {
+        let runtime = MovesSuite.dual_fixture("window")
+        let win10 = test_window(10)
+        let win11 = MovesSuite.app_window(3, 11)
+        let sec2 = MovesSuite.choose_empty_secondary(mut runtime, 2, test_outputs())
+        assert empty_choice_stands(runtime, .Some(win10))
+
+        let status = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 10, workspace: test_ws(2) },
+            test_outputs(),
+        )
+        let calls = Backend.TestControl.take_calls()
+
+        assert status.active == [test_ws(1), sec2]
+        assert runtime.workspaces.workspace_of(win10) == .Some(test_ws(2))
+        assert runtime.workspaces.workspace_of(win11) == .Some(test_ws(1))
+        assert park_table_contains(runtime.parked, win10)
+        assert MovesSuite.count_focus(calls.view_of()) == 0
+        assert MovesSuite.count_warps(calls.view_of()) == 0
+        assert test_focused() == .Some(win10)
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(win10)
+        assert empty_choice_stands(runtime, .Some(win10))
+        assert focus_tracker_history(runtime.focus).current == .Some(sec2)
+    }
+}
+
+test "moves: empty choice stands on move to other visible workspace and clears when populated" {
+    provide { Backend.Memory } {
+        let runtime = MovesSuite.dual_fixture("window")
+        let outputs = test_three_outputs()
+        runtime.note_outputs(outputs)
+        let win10 = test_window(10)
+        let win11 = MovesSuite.app_window(3, 11)
+        let sec2 = MovesSuite.choose_empty_secondary(mut runtime, 2, outputs.clone())
+        assert empty_choice_stands(runtime, .Some(win10))
+
+        // Moving stale-reported `win10` to another visible display does not steal focus or clear
+        // the empty choice on Secondary 2.
+        let _ = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 10, workspace: test_ws(1), display: .Some("third-id") },
+            outputs.clone(),
+        )
+        let other_calls = Backend.TestControl.take_calls()
+        assert MovesSuite.count_focus(other_calls.view_of()) == 0
+        assert MovesSuite.count_warps(other_calls.view_of()) == 0
+        assert focus_tracker_history(runtime.focus).current == .Some(sec2)
+        assert empty_choice_stands(runtime, .Some(win10))
+
+        // Moving `win11` into the chosen empty workspace clears `empty_choice` immediately, and
+        // moving it back out cannot resurrect the stale choice.
+        let _ = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 11, workspace: test_ws(2), display: .Some("secondary-id") },
+            outputs.clone(),
+        )
+        let into_calls = Backend.TestControl.take_calls()
+        assert runtime.workspaces.workspace_of(win11) == .Some(sec2)
+        assert MovesSuite.count_focus(into_calls.view_of()) == 0
+        assert MovesSuite.count_warps(into_calls.view_of()) == 0
+        assert focus_tracker_empty_choice(runtime.focus).is_none()
+
+        let _ = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 11, workspace: test_ws(1), display: .Some("main-id") },
+            outputs,
+        )
+        assert runtime.workspaces.windows(sec2).is_empty()
+        assert focus_tracker_empty_choice(runtime.focus).is_none()
+        assert !empty_choice_stands(runtime, .Some(win10))
+    }
+}
+
+test "moves: parked departure-guarded window moved to visible monocle workspace does not steal focus" {
+    provide { Backend.Memory } {
+        let runtime = MovesSuite.dual_fixture("window")
+        let win10 = test_window(10)
+        let win20 = MovesSuite.app_window(2, 20)
+        let parked = MovesSuite.app_window(7, 70)
+        let sec1 = MovesSuite.secondary_ws(1)
+        let recovery = test_frame(200)
+        Backend.TestControl.set_frame(parked, test_main_parked_frame(recovery))
+        assert mark_parked(mut runtime, parked, recovery)
+        test_bind(mut runtime, test_ws(2), parked)
+
+        runtime.workspaces.set_deck(sec1, .Monocle)
+        runtime.workspaces.remember_focus(sec1, win20)
+        let intent_before = runtime.workspaces.focus_intent(sec1)
+        assert intent_before.tile == runtime.workspaces.engine(sec1).slot_for_window(win20)
+
+        focus_tracker_note_shown_focus(mut runtime.focus, win10, test_ws(1))
+        let shown_before = focus_tracker_live_shown_focus(runtime.focus)
+        focus_tracker_set_empty_choice(mut runtime.focus, .None)
+        Backend.TestControl.set_focused(.Some(parked))
+        Backend.TestControl.set_frontmost(.Some(parked.app))
+        guard_departure(mut runtime, .Some(parked), .Some(parked.app))
+        let _ = Backend.TestControl.take_calls()
+
+        let status = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 70, workspace: test_ws(1), display: .Some("secondary-id") },
+            test_outputs(),
+        )
+        let calls = Backend.TestControl.take_calls()
+
+        assert status.active == [test_ws(1), sec1]
+        assert runtime.workspaces.workspace_of(parked) == .Some(sec1)
+        assert !park_table_contains(runtime.parked, parked)
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(1))
+        assert focus_tracker_live_shown_focus(runtime.focus) == shown_before
+        assert runtime.workspaces.focus_intent(sec1) == intent_before
+        assert MovesSuite.count_focus(calls.view_of()) == 0
+        assert MovesSuite.count_warps(calls.view_of()) == 0
+    }
+}
+
+test "moves: in-flight focused window moved to visible workspace focuses it without warping" {
+    provide { Backend.Memory } {
+        let runtime = MovesSuite.dual_fixture("window")
+        let win10 = test_window(10)
+        let win11 = MovesSuite.app_window(3, 11)
+        let sec1 = MovesSuite.secondary_ws(1)
+        let left: Vec<Option<spaceman.PhysicalWindowId>> = [.Some(win10)]
+        assert request_focus(mut runtime, win11, left.view_of())
+        // Simulate Accessibility still reporting the previous window while `win11` is in flight.
+        Backend.TestControl.set_focused(.Some(win10))
+        Backend.TestControl.set_frontmost(.Some(win10.app))
+        assert effective_focus(runtime, .Some(win10)) == .Some(win11)
+        let _ = Backend.TestControl.take_calls()
+
+        let status = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 11, workspace: test_ws(1), display: .Some("secondary-id") },
+            test_outputs(),
+        )
+        let calls = Backend.TestControl.take_calls()
+
+        assert status.active == [test_ws(1), sec1]
+        assert runtime.workspaces.workspace_of(win11) == .Some(sec1)
+        assert MovesSuite.count_focus(calls.view_of()) == 1
+        assert calls.any { call => call == .Focus { window: win11 } }
+        assert focus_tracker_history(runtime.focus).current == .Some(sec1)
+        assert MovesSuite.count_warps(calls.view_of()) == 0
+    }
+}
+
+test "moves: monocle target updates focus_intent only for focused window" {
+    provide { Backend.Memory } {
+        let runtime = MovesSuite.dual_fixture("window")
+        let win10 = test_window(10)
+        let win20 = MovesSuite.app_window(2, 20)
+        let sec1 = MovesSuite.secondary_ws(1)
+        runtime.workspaces.set_deck(sec1, .Monocle)
+        runtime.workspaces.remember_focus(sec1, win20)
+        let win20_intent = runtime.workspaces.focus_intent(sec1)
+
+        // Unfocused `win11` leaves `win20` as the remembered monocle tile.
+        let _ = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 11, workspace: test_ws(1), display: .Some("secondary-id") },
+            test_outputs(),
+        )
+        assert runtime.workspaces.focus_intent(sec1) == win20_intent
+
+        // Focused `win10` updates `focus_intent` to `win10`'s slot on `sec1`.
+        let _ = MovesSuite.action_ok(
+            mut runtime,
+            .MoveWindow { window_id: 10, workspace: test_ws(1), display: .Some("secondary-id") },
+            test_outputs(),
+        )
+        let win10_slot = runtime.workspaces.engine(sec1).slot_for_window(win10)
+        assert win10_slot.is_some()
+        assert runtime.workspaces.focus_intent(sec1).tile == win10_slot
+    }
+}
+
+test "moves: missing workspace pool and duplicate main/secondary id never fall back to pool 0" {
+    provide { Backend.Memory } {
+        let runtime = MovesSuite.dual_fixture("window")
+        runtime.workspaces.disable_pool(1)
+        let missing = try resolve_workspace_on_display(
+            runtime,
+            test_ws(2),
+            "secondary-id",
+            test_outputs(),
+        )
+        assert missing == .Err(.Message("Display Secondary has no assigned workspace pool"))
+
+        let duplicate_outputs = test_outputs_from([
+            DisplayOutput {
+                id: "dup-id"
+                name: "Main"
+                frame: spaceman.Rect.new(0, 0, 1000, 800)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "dup-id"
+                name: "Secondary"
+                frame: spaceman.Rect.new(1000, 0, 1000, 800)
+                is_main: false
+            },
+        ])
+        let dup_missing = try resolve_workspace_on_display(
+            runtime,
+            test_ws(2),
+            "secondary",
+            duplicate_outputs,
+        )
+        assert dup_missing == .Err(.Message("Display Secondary has no assigned workspace pool"))
+
+        let claimed = runtime.workspaces.claim_free_pool(.Secondary)
+        assert claimed == .Some(1)
+        let dup_assigned = try resolve_workspace_on_display(
+            runtime,
+            test_ws(2),
+            "secondary",
+            duplicate_outputs,
+        )
+        assert dup_assigned == .Ok(MovesSuite.secondary_ws(2))
+
+        // Shared-workspace ownership also distinguishes main from secondary on duplicate IDs.
+        let shared_config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = false\n",
+        )
+        let shared = test_runtime_with_config(move shared_config)
+        let dup_shared = try resolve_workspace_on_display(
+            shared,
+            test_ws(2),
+            "secondary",
+            duplicate_outputs,
+        )
+        assert dup_shared == .Err(.Message("Workspace 2 is not on display \"secondary\""))
+    }
+}
+
+test "moves: unknown window during active Space transition refuses without claiming observation" {
+    provide { Backend.Memory } {
+        let runtime = MovesSuite.dual_fixture("window")
+        let state = Backend.TestControl.snapshot_state()
+        state.space_changed_at = .Some(state.clock)
+        Backend.TestControl.replace_state(move state)
+
+        let message = MovesSuite.action_err(
+            mut runtime,
+            .MoveWindow { window_id: 9999, workspace: test_ws(2) },
+            test_outputs(),
+        )
+        assert message == "Window 9999 could not be checked during a Space transition"
+        assert !status_error_observed_desk(.Message(message))
+    }
+}

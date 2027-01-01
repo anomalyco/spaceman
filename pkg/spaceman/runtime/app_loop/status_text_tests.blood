@@ -1,0 +1,128 @@
+/// Tests for `status_error_observed_desk`, idle-desk `last_refresh` retention after an
+/// unknown-window `move-window` refusal, and `app_loop_switch_failure_toast` display-ID scrubbing.
+/// Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct StatusTextSuite {
+}
+
+priv fn StatusTextSuite.update_host(
+    body: (mut FakeLoopHostState) -> (),
+) needs { LoopHost.TestControl } {
+    let state = LoopHost.TestControl.snapshot_host()
+    body(mut state)
+    LoopHost.TestControl.replace_host(move state)
+}
+
+test "status_text: unknown-window refusal bumps last_refresh on idle desk while real events still retile" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+
+        // Advance well past the fallback refresh interval so an idle desk would otherwise trigger
+        // an immediate fallback `.Retile` right after the command finishes.
+        let idle_elapsed = spaceman.duration_from_secs(IDLE_FALLBACK_REFRESH_INTERVAL_SECS + 5)
+        LoopHost.TestControl.advance_clock(idle_elapsed)
+
+        let missing_message = "No workspace has window 9999"
+        LoopHost.TestControl.push_action(.Worker {
+            action: .MoveWindow { window_id: 9999, workspace: test_ws(2) }
+        })
+        assert agent.tick() == .Continue
+        let dispatched = LoopHost.TestControl.take_worker_commands()
+        assert dispatched.len() == 1
+        assert dispatched[0] is .Action { action: .MoveWindow, .. }
+
+        let before_finish = LoopHost.now()
+        LoopHost.TestControl.push_worker_result(
+            app_loop_test_error_status(.Message(missing_message.clone())),
+        )
+        assert agent.tick() == .Continue
+        assert agent.last_refresh == before_finish
+        assert agent.last_error == .Some(missing_message.clone())
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // The next tick inside the fallback interval must not dispatch a fallback `.Retile` that
+        // would wipe `last_error`.
+        LoopHost.TestControl.advance_clock(tick_interval())
+        assert agent.tick() == .Continue
+        assert agent.last_error == .Some(missing_message.clone())
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // A real `window_created` event still dispatches `.Retile` immediately.
+        StatusTextSuite.update_host { mut s => s.window_created = true }
+        assert agent.tick() == .Continue
+        let after_created = LoopHost.TestControl.take_worker_commands()
+        assert after_created.len() == 1
+        assert after_created[0] is .Action { action: .Retile, .. }
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        assert agent.tick() == .Continue
+
+        // A real `events_dirty` event also dispatches `.Retile` immediately after a refusal.
+        LoopHost.TestControl.advance_clock(idle_elapsed)
+        LoopHost.TestControl.push_action(.Worker {
+            action: .MoveWindow { window_id: 9998, workspace: test_ws(2) }
+        })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().len() == 1
+        LoopHost.TestControl.push_worker_result(
+            app_loop_test_error_status(.Message("No workspace has window 9998")),
+        )
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+        StatusTextSuite.update_host { mut s => s.events_dirty = true }
+        assert agent.tick() == .Continue
+        let after_dirty = LoopHost.TestControl.take_worker_commands()
+        assert after_dirty.len() == 1
+        assert after_dirty[0] is .Action { action: .Retile, .. }
+    }
+}
+
+test "status_text: unrelated errors do not bump last_refresh" {
+    assert status_error_observed_desk(.Message("No workspace has window 42"))
+    assert !status_error_observed_desk(.Message("Display \"missing\" is not connected"))
+    assert !status_error_observed_desk(.Message("Workspace 2 is not on display \"sec\""))
+    assert !status_error_observed_desk(.Message("Window is not managed by Spaceman"))
+    assert !status_error_observed_desk(
+        .Message("Window 42 could not be checked during a Space transition"),
+    )
+    assert !status_error_observed_desk(
+        .Message("Window 42 could not be checked while following focus"),
+    )
+    assert !status_error_observed_desk(.Cancelled)
+
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+        let prior_refresh = agent.last_refresh
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(100))
+
+        LoopHost.TestControl.push_action(.Worker {
+            action: .MoveWindow {
+                window_id: 10
+                workspace: test_ws(2)
+                display: .Some("missing")
+            }
+        })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().len() == 1
+
+        LoopHost.TestControl.push_worker_result(
+            app_loop_test_error_status(.Message("Display \"missing\" is not connected")),
+        )
+        assert agent.tick() == .Continue
+        assert agent.last_refresh == prior_refresh
+        assert agent.last_error == .Some("Display \"missing\" is not connected")
+    }
+}
+
+test "status_text: switch failure toast hides raw display IDs" {
+    assert app_loop_switch_failure_toast("Workspace 2 is not on display \"00000000-0000-0000-0000-000000000002\"")
+        == .Some("Could not switch workspace")
+    assert app_loop_switch_failure_toast("Display \"00000000-0000-0000-0000-000000000002\" is not connected")
+        == .Some("Could not switch workspace")
+    assert app_loop_switch_failure_toast("Workspace Q is not configured")
+        == .Some("Workspace Q is not configured")
+    assert app_loop_switch_failure_toast("No previous workspace") == .None
+}

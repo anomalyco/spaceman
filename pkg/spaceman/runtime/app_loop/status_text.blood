@@ -28,6 +28,17 @@ priv fn status_is_shortcuts_not_applied(error: Option<str>) -> bool {
     }
 }
 
+/// Whether `error` is a `move-window` missing-window refusal returned immediately after
+/// `cycle_workspace` completed a fresh desk observation (not deferred by a Space transition or cut
+/// short by an early focus-follow return), so the automatic loop does not fire an immediate
+/// periodic fallback retile that wipes `last_error` on an idle desk.
+priv fn status_error_observed_desk(error: Error) -> bool {
+    match error {
+        .Message { message } => message.starts_with(NO_WORKSPACE_HAS_WINDOW_PREFIX)
+        .Cancelled => false
+    }
+}
+
 /// Updates `last_error` when automatic tiling starts and returns the status text to show in the
 /// menu bar. A failed update installation or manual-reopen notice is unrelated to tiling and
 /// survives automatic tiling start; an unapplied shortcut table also stays retained while the

@@ -306,6 +306,107 @@ priv fn resolve_switch_target(
     focused
 }
 
+/// Resolves `workspace` explicitly against the connected display identified by `display_id`
+/// (exact display ID first, then `DisplaySelector.parse` for `main`/`secondary`/display names).
+/// Never silently falls back to pool 0 when a display has no assigned pool.
+priv fn resolve_workspace_on_display(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    display_id: str,
+    outputs: DisplayOutputs,
+) -> spaceman.WorkspaceId fails { Error } {
+    let displays = outputs.displays()
+    let matched: Option<(DisplayOutput, spaceman.DisplaySelector)> = .None
+    for i in 0..displays.len() {
+        if displays[i].id == display_id {
+            matched = .Some((displays[i].clone(), outputs.selector_at(i)))
+            break
+        }
+    }
+    if matched.is_none() {
+        let parsed = spaceman.DisplaySelector.parse(display_id)
+        if outputs.resolve_exact(parsed) is .Some(found) {
+            let display = found.to_owned()
+            let selector = outputs.selector_for(display)
+            matched = .Some((move display, move selector))
+        }
+    }
+    let .Some((target_display, selector)) = move matched else {
+        let quoted = spaceman.format_debug_str(display_id)
+        fail .Message("Display $quoted is not connected")
+    }
+    if !runtime.scope.manages_selector(selector) {
+        fail .Message("Display ${target_display.name} is outside the managed display scope")
+    }
+    if runtime.config.per_display_workspaces() && workspace.pool() == .Some(0) {
+        if workspace.number() is .Some(number) {
+            let assigned_pool: Option<u64> = if target_display.is_main {
+                .Some(0)
+            } else if target_display.id == outputs.main().id {
+                let preferred: spaceman.DisplaySelector = .Preferred(target_display.id.clone())
+                match runtime.workspaces.pool_for_selector(preferred) {
+                    .Some(pool) => .Some(pool)
+                    .None => if selector is .Secondary {
+                        runtime.workspaces.pool_for_selector(.Secondary)
+                    } else {
+                        .None
+                    }
+                }
+            } else {
+                PerDisplayRollback.assigned_pool_for_display_in(
+                    runtime.workspaces,
+                    target_display.id,
+                    outputs,
+                )
+            }
+            let .Some(pool) = assigned_pool else {
+                fail .Message("Display ${target_display.name} has no assigned workspace pool")
+            }
+            let .Some(scoped) = spaceman.WorkspaceId.for_pool(pool, number) else {
+                fail .Message("Workspace ${workspace.to_str()} is not configured")
+            }
+            let _ = ensure_managed_workspace(runtime, scoped)?
+            return scoped
+        }
+    }
+    let _ = ensure_managed_workspace(runtime, workspace)?
+    let owner = outputs.resolve(runtime.workspaces.assignment(workspace))
+    if owner.id != target_display.id || owner.is_main != target_display.is_main {
+        let quoted = spaceman.format_debug_str(display_id)
+        fail .Message("Workspace ${workspace.to_str()} is not on display $quoted")
+    }
+    workspace
+}
+
+priv fn resolve_move_workspace_for_window(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId,
+    outputs: DisplayOutputs,
+) -> spaceman.WorkspaceId needs { Backend } {
+    if !runtime.config.per_display_workspaces() || workspace.pool() != .Some(0) {
+        return workspace
+    }
+    // A parked float's 1-px sliver can sit on another display's edge, so only consult its live
+    // display while unparked; parked floats resolve from their owning workspace's display.
+    if runtime.workspaces.floating_workspace_of(window).is_some()
+        && !park_table_contains(runtime.parked, window)
+    {
+        if window_display_output(mut runtime, window, outputs) is .Some(out) {
+            for display in outputs.displays() {
+                if display.frame == out {
+                    return workspace_for_display(runtime, workspace, display.id, outputs)
+                }
+            }
+        }
+    }
+    if runtime.workspaces.workspace_of_any(window) is .Some(owner) {
+        let display = outputs.resolve(runtime.workspaces.assignment(owner)).to_owned()
+        return workspace_for_display(runtime, workspace, display.id, outputs)
+    }
+    resolve_switch_workspace(mut runtime, workspace, outputs)
+}
+
 priv fn resolve_move_workspace(
     mut runtime: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
@@ -322,20 +423,7 @@ priv fn resolve_move_workspace(
             Backend.log("move: refresh before resolving failed: $error")
         }
     }
-    if runtime.workspaces.floating_workspace_of(window).is_some() {
-        if window_display_output(mut runtime, window, outputs) is .Some(out) {
-            for display in outputs.displays() {
-                if display.frame == out {
-                    return workspace_for_display(runtime, workspace, display.id, outputs)
-                }
-            }
-        }
-    }
-    if runtime.workspaces.workspace_of_any(window) is .Some(owner) {
-        let display = outputs.resolve(runtime.workspaces.assignment(owner)).to_owned()
-        return workspace_for_display(runtime, workspace, display.id, outputs)
-    }
-    resolve_switch_workspace(mut runtime, workspace, outputs)
+    resolve_move_workspace_for_window(mut runtime, window, workspace, outputs)
 }
 
 priv fn resolve_route_workspace(

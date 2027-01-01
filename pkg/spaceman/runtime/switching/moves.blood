@@ -19,6 +19,14 @@ priv enum HandMoveRecord {
     Skip
 }
 
+@derive(Copy, Eq, Show)
+priv enum MoveTargetFocus {
+    Follow
+    Preserve
+}
+
+priv const NO_WORKSPACE_HAS_WINDOW_PREFIX: str = "No workspace has window "
+
 priv fn move_focused(
     mut runtime: WorkspaceRuntime,
     target: spaceman.WorkspaceId,
@@ -60,6 +68,7 @@ priv fn move_focused_follow(
         outputs.clone(),
         .Explicit,
         .Record,
+        .Follow,
     )? {
         .Moved { status, source } => (status, source)
         .Retired { status } => return status
@@ -182,6 +191,7 @@ priv fn move_app(
             outputs.clone(),
             .Passive,
             .Record,
+            .Follow,
         ) {
             .Ok(value) => value
             .Err(error) => {
@@ -306,6 +316,79 @@ priv fn MoveWindowOutcome.windows_for_bundle(
     out
 }
 
+/// Finds a managed window (tile, float, or summoned scratchpad window) by window-server ID.
+/// Hidden scratchpad windows belong to no workspace and return `.None`.
+priv fn find_managed_window_by_id(
+    runtime: WorkspaceRuntime,
+    window_id: u32,
+) -> Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> {
+    let target: spaceman.SwitchWindowTarget = .Window(window_id)
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        if switch_target_window(runtime, workspace, target) is .Some(window) {
+            return .Some((window, workspace))
+        }
+    }
+    .None
+}
+
+/// Moves one managed window identified by `window_id` to `workspace` (optionally scoped to
+/// `display`) without switching any display, warping the pointer, or taking keyboard focus.
+priv fn move_window_by_id(
+    mut runtime: WorkspaceRuntime,
+    window_id: u32,
+    workspace: spaceman.WorkspaceId,
+    move display: Option<str>,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let explicit_target: Option<spaceman.WorkspaceId> = match move display {
+        .Some(display_id) =>
+            .Some(resolve_workspace_on_display(runtime, workspace, display_id, outputs)?)
+        .None => {
+            if !(runtime.config.per_display_workspaces() && workspace.pool() == .Some(0)) {
+                let _ = ensure_managed_workspace(runtime, workspace)?
+            }
+            .None
+        }
+    }
+    let found = find_managed_window_by_id(runtime, window_id)
+    if found.is_none() {
+        // `run_cycle` populates `cycle_cues_cache` only after completing a full snapshot and
+        // reconciliation, not when deferred by a Space hold or returning early to follow focus.
+        runtime.cycle_cues_cache = .None
+        let refreshed = cycle_workspace(mut runtime, outputs.clone())?
+        if refreshed.space_hold_until.is_some() {
+            fail .Message("Window $window_id could not be checked during a Space transition")
+        }
+        let observed_desk = runtime.cycle_cues_cache.is_some()
+        runtime.cycle_cues_cache = .None
+        found = find_managed_window_by_id(runtime, window_id)
+        if found.is_none() && !observed_desk {
+            fail .Message("Window $window_id could not be checked while following focus")
+        }
+    }
+    let .Some((window, source)) = found else {
+        fail .Message("$NO_WORKSPACE_HAS_WINDOW_PREFIX$window_id")
+    }
+    let _ = ensure_managed_workspace(runtime, source)?
+    let target = match explicit_target {
+        .Some(resolved) => resolved
+        .None => resolve_move_workspace_for_window(mut runtime, window, workspace, outputs)
+    }
+    match MoveWindowOutcome.run(
+        mut runtime,
+        window,
+        target,
+        .Handoff,
+        .None,
+        move outputs,
+        .Passive,
+        .Record,
+        .Preserve,
+    )? {
+        .Moved { status, .. } | .Retired { status } => status
+    }
+}
+
 priv fn move_window(
     mut runtime: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
@@ -332,6 +415,7 @@ priv fn move_window_without_hand_note(
         move outputs,
         .Passive,
         .Skip,
+        .Follow,
     )? {
         .Moved { status, .. } | .Retired { status } => status
     }
@@ -353,6 +437,7 @@ priv fn move_window_with_drop(
         move outputs,
         .Passive,
         .Record,
+        .Follow,
     )? {
         .Moved { status, .. } | .Retired { status } => status
     }
@@ -394,6 +479,7 @@ priv fn MoveWindowOutcome.move_with_focus(
         move outputs,
         origin,
         .Record,
+        .Follow,
     )? {
         .Moved { status, .. } | .Retired { status } => status
     }
@@ -408,6 +494,7 @@ priv fn MoveWindowOutcome.run(
     move outputs: DisplayOutputs,
     origin: CommandOrigin,
     hand_move: HandMoveRecord,
+    target_focus: MoveTargetFocus,
 ) -> MoveWindowOutcome needs { Backend } fails { Error } {
     let _ = ensure_managed_workspace(runtime, target)?
     let source = match runtime.workspaces.workspace_of_any(window) {
@@ -425,6 +512,13 @@ priv fn MoveWindowOutcome.run(
     }
     let reported = Backend.focused_window()
     let was_direct_focus = effective_focus(runtime, reported) == .Some(window)
+    // Snapshot before mutating `runtime.workspaces`, because moving `window` into a chosen empty
+    // workspace makes it non-empty.
+    let had_empty_choice = empty_choice_stands(runtime, reported)
+    let kept_focus = was_direct_focus
+        && !had_empty_choice
+        && !park_table_contains(runtime.parked, window)
+        && focus_tracker_guarded_window(runtime.focus) != .Some(window)
     let frontmost_before = Backend.frontmost_application()
     let is_floating = runtime.workspaces.floating_workspace_of(window).is_some()
     if is_floating {
@@ -574,7 +668,11 @@ priv fn MoveWindowOutcome.run(
         } else {
             window
         }
-        if handoff is .Handoff && was_focused && is_workspace_visible(runtime, source, outputs) {
+        if handoff is .Handoff
+            && was_focused
+            && is_workspace_visible(runtime, source, outputs)
+            && !(target_focus is .Preserve && had_empty_choice)
+        {
             MoveWindowOutcome.handoff_focus_after_park(
                 mut runtime,
                 source,
@@ -583,7 +681,7 @@ priv fn MoveWindowOutcome.run(
                 outputs,
                 origin,
             )
-        } else {
+        } else if target_focus is .Follow || was_focused || reported == .Some(window) {
             guard_departure(mut runtime, .Some(departing), .Some(window.app))
         }
     }
@@ -633,31 +731,64 @@ priv fn MoveWindowOutcome.run(
         {
             failed = failed + 1
         }
-        if !Backend.confirms_set_aside(window) {
-            let left: Vec<Option<spaceman.PhysicalWindowId>> = [reported]
-            if request_focus(mut runtime, window, left.view_of()) {
-                if stays_on_screen(runtime, window) {
-                    let _ = note_requested_shown_focus(mut runtime, window, target, outputs)
+        let clears_empty_choice = target_focus is .Preserve
+            && !runtime.workspaces.windows(target).is_empty()
+            && match focus_tracker_empty_choice(runtime.focus) {
+                .Some(choice) => choice.workspace == target
+                .None => false
+            }
+        if clears_empty_choice {
+            focus_tracker_set_empty_choice(mut runtime.focus, .None)
+        }
+        let should_apply_focus = match target_focus {
+            .Follow => true
+            .Preserve => kept_focus
+        }
+        if should_apply_focus && !Backend.confirms_set_aside(window) {
+            let already_reported = target_focus is .Preserve && reported == .Some(window)
+            let focused_ok = if already_reported {
+                let _ = note_requested_shown_focus(mut runtime, window, target, outputs)
+                if !is_floating {
+                    runtime.workspaces.with_engine(target) { engine =>
+                        engine.remember_insertion_focus(window)
+                    }
                 }
+                true
+            } else {
+                let left: Vec<Option<spaceman.PhysicalWindowId>> = [reported]
+                if request_focus(mut runtime, window, left.view_of()) {
+                    if stays_on_screen(runtime, window) {
+                        let _ = note_requested_shown_focus(mut runtime, window, target, outputs)
+                    }
+                    true
+                } else {
+                    match target_focus {
+                        .Follow => Backend.log("move focus follow failed for $window")
+                        .Preserve => Backend.log("move focus preserve failed for $window")
+                    }
+                    false
+                }
+            }
+            if focused_ok {
                 if !is_floating && runtime.workspaces.deck(target) is .Monocle {
                     runtime.workspaces.remember_focus(target, window)
                 }
                 // Focus followed the window to the workspace on screen elsewhere; Option+Tab goes
                 // back to where it came from.
                 record_focused_workspace(mut runtime, target)
-                let frame = focus_window_frame(mut runtime, window, target, target_output)
-                let target_display_id =
-                    outputs.resolve(runtime.workspaces.assignment(target)).id.clone()
-                follow_pointer_to(
-                    mut runtime,
-                    origin,
-                    target_display_id,
-                    target_output,
-                    frame,
-                    outputs,
-                )
-            } else {
-                Backend.log("move focus follow failed for $window")
+                if target_focus is .Follow {
+                    let frame = focus_window_frame(mut runtime, window, target, target_output)
+                    let target_display_id =
+                        outputs.resolve(runtime.workspaces.assignment(target)).id.clone()
+                    follow_pointer_to(
+                        mut runtime,
+                        origin,
+                        target_display_id,
+                        target_output,
+                        frame,
+                        outputs,
+                    )
+                }
             }
         }
     }
