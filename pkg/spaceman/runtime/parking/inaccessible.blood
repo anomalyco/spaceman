@@ -58,6 +58,39 @@ priv fn note_inaccessible_restore_failure(
     runtime.inaccessible_restore_failures.insert(window, next)
 }
 
+/// Whether macOS reported a Space change or swipe gesture at or after `attempted_at`.
+priv fn space_moved_since(
+    attempted_at: std.time.Instant,
+    space_changed_at: Option<std.time.Instant>,
+    space_gesture_at: Option<std.time.Instant>,
+) -> bool {
+    let changed = match space_changed_at {
+        .Some(at) => spaceman.instant_ge(at, attempted_at)
+        .None => false
+    }
+    let gestured = match space_gesture_at {
+        .Some(at) => spaceman.instant_ge(at, attempted_at)
+        .None => false
+    }
+    changed || gestured
+}
+
+/// Exponential retry delay for an unreachable parked window (`1s` to
+/// `INACCESSIBLE_RESTORE_RETRY_MAX_SECS`).
+priv fn inaccessible_retry_delay(failures: u32) -> std.time.Duration {
+    let clamped = if failures < 1u32 { 1u32 } else { failures }
+    let shift = std.num.min(clamped - 1u32, 8u32)
+    let factor: u64 = 1u64
+    for _ in 0u32..shift {
+        factor = std.u64.saturating_mul(factor, 2u64)
+    }
+    let delay_secs = std.num.min(
+        std.u64.saturating_mul(RESTORE_RETRY_INTERVAL_SECS, factor),
+        INACCESSIBLE_RESTORE_RETRY_MAX_SECS,
+    )
+    spaceman.duration_from_secs(delay_secs)
+}
+
 /// Returns when a throttled restore retry for `window` becomes due again, or `.None` if it may run
 /// now. Only prior restore or summon attempts (`.Restoring`) throttle; a recent park write does
 /// not. Reachable windows wait `RESTORE_RETRY_INTERVAL_SECS`; `inaccessible_since` windows back off
@@ -73,15 +106,7 @@ priv fn restore_retry_deadline(
     let .Some(attempted_at) = park_table_last_restore_write(runtime.parked, window) else {
         return .None
     }
-    let changed = match space_changed_at {
-        .Some(at) => spaceman.instant_ge(at, attempted_at)
-        .None => false
-    }
-    let gestured = match space_gesture_at {
-        .Some(at) => spaceman.instant_ge(at, attempted_at)
-        .None => false
-    }
-    let space_moved = changed || gestured
+    let space_moved = space_moved_since(attempted_at, space_changed_at, space_gesture_at)
     let delay = if !runtime.inaccessible_since.contains(window) {
         if space_moved {
             return .None
@@ -93,17 +118,7 @@ priv fn restore_retry_deadline(
             return .None
         }
         let count = runtime.inaccessible_restore_failures.get_cloned(window).unwrap_or(1u32)
-        let failures = if count < 1u32 { 1u32 } else { count }
-        let shift = std.num.min(failures - 1u32, 8u32)
-        let factor: u64 = 1u64
-        for _ in 0u32..shift {
-            factor = std.u64.saturating_mul(factor, 2u64)
-        }
-        let delay_secs = std.num.min(
-            std.u64.saturating_mul(RESTORE_RETRY_INTERVAL_SECS, factor),
-            INACCESSIBLE_RESTORE_RETRY_MAX_SECS,
-        )
-        spaceman.duration_from_secs(delay_secs)
+        inaccessible_retry_delay(count)
     }
     if spaceman.duration_lt(spaceman.elapsed_since(attempted_at, now), delay) {
         .Some(spaceman.instant_add(attempted_at, delay))
