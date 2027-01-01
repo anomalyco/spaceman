@@ -693,6 +693,51 @@ test "updater_event_codec_round_trip_and_rejections" {
     let dirty: Updater.Event = .Error { message: "line1\tcol\r\nline2\0end" }
     assert dirty.encode() == "ERROR\tline1 col  line2 end"
 
+    // Every ASCII control byte (< 0x20 and 0x7f) is sanitized to a space and round-trips cleanly,
+    // while multi-byte UTF-8 is preserved.
+    let ctrl_raw = "a\u{01}b\u{07}c\u{1B}d\u{7F}caf\u{00E9}"
+    assert sanitize_event_field(ctrl_raw) == "a b c d caf\u{00E9}"
+    let ctrl_err: Updater.Event = .Error { message: ctrl_raw.clone() }
+    assert Updater.Event.parse(ctrl_err.encode(), bundle)
+        == .Some(.Error { message: "a b c d caf\u{00E9}" })
+    let ctrl_rej: Updater.Event = .Rejected { sha256: TEST_SHA_A, message: ctrl_raw }
+    assert Updater.Event.parse(ctrl_rej.encode(), bundle)
+        == .Some(.Rejected { sha256: TEST_SHA_A, message: "a b c d caf\u{00E9}" })
+
+    // Direct is_allowed_download_url checks, including multi-byte UTF-8 at the 64-byte slice edge.
+    assert is_allowed_download_url(url)
+    let upper_sha = "Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert !is_allowed_download_url(
+        "https://anoma.ly/release/spaceman/files/$upper_sha/Spaceman.zip",
+    )
+    assert !is_allowed_download_url("")
+    assert !is_allowed_download_url("https://anoma.ly/release/spaceman/files/abcd/Spaceman.zip")
+    assert !is_allowed_download_url("https://anoma.ly/release/spaceman/files/$TEST_SHA_A/")
+    assert !is_allowed_download_url(
+        "https://evil.example/release/spaceman/files/$TEST_SHA_A/Spaceman.zip",
+    )
+    let sha_63 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert sha_63.len() == 63u64
+    // '\u{00E9}' is 2 UTF-8 bytes (0xC3 0xA9), straddling prefix_len + 64.
+    assert !is_allowed_download_url(
+        "https://anoma.ly/release/spaceman/files/$sha_63\u{00E9}/Spaceman.zip",
+    )
+    assert !is_allowed_download_url(
+        "https://anoma.ly/release/spaceman/files/$TEST_SHA_A\u{00E9}/Spaceman.zip",
+    )
+    assert !is_allowed_download_url(
+        "https://anoma.ly/release/spaceman/files/\u{00E9}$sha_63/Spaceman.zip",
+    )
+
+    // [u8] line/stderr helpers.
+    let crlf: [u8] = b"UP_TO_DATE\r\n"
+    assert find_newline_byte(crlf) == .Some(11u64)
+    assert extract_first_line(crlf, 11u64) == .Some("UP_TO_DATE")
+    let invalid_utf8: [u8] = [0xffu8, '\n']
+    assert extract_first_line(invalid_utf8, 1u64).is_none()
+    assert first_stderr_summary(b"") == ""
+    assert first_stderr_summary(b"  first line  \nsecond line\n") == "first line"
+
     let bad_lines: Vec<str> = [
         "",
         "UNKNOWN",
@@ -788,7 +833,7 @@ test "updater_core_transitions_backoff_and_staged_preservation" {
         .Available { version: "0.4.0-beta.2", sha256: TEST_SHA_A, url: url_a.clone() },
         t0,
     )
-    assert tr_same == .None
+    assert tr_same == .Unchanged
     assert core.status() == .Ready { version: "0.4.0-beta.2" }
     assert core.revision == r3
 
@@ -855,7 +900,7 @@ test "updater_core_transitions_backoff_and_staged_preservation" {
     assert core.apply_event(
         .Available { version: "0.4.0-beta.2", sha256: TEST_SHA_A, url: url_a.clone() },
         t0,
-    ) == .None
+    ) == .Unchanged
     assert core.status() == .Failed
     assert core.detail() == .Some("bundle signature verification failed")
     assert core.next_check == spaceman.instant_add(t0, spaceman.duration_from_secs(3_600u64))
@@ -872,7 +917,7 @@ test "updater_core_transitions_backoff_and_staged_preservation" {
     assert core.apply_event(
         .Available { version: "0.4.0-beta.2", sha256: TEST_SHA_A, url: url_a.clone() },
         t0,
-    ) == .None
+    ) == .Unchanged
     assert core.detail() == .Some("bundle signature verification failed")
 
     // Manual request_check clears the cached rejection so the same SHA retries staging.
@@ -951,7 +996,7 @@ test "updater_core_transitions_backoff_and_staged_preservation" {
     assert dl_only.apply_event(
         .Available { version: "0.4.0-beta.2", sha256: TEST_SHA_A, url: url_a },
         t0,
-    ) == .None
+    ) == .Unchanged
     assert dl_only.status() == .Download { version: "0.4.0-beta.2" }
 }
 
@@ -1708,7 +1753,7 @@ test "updater_channel_resolution_and_core_switching" {
         .Switch { channel: .Stable, version: "0.3.11", sha256: TEST_SHA_A },
         t0,
     )
-    assert tr_sw == .None
+    assert tr_sw == .Unchanged
     assert core.status() == .Switch { channel: "stable", version: "0.3.11" }
     assert !core.is_ready()
 
@@ -1746,7 +1791,7 @@ test "updater_channel_resolution_and_core_switching" {
     assert core.apply_event(
         .Switch { channel: .Stable, version: "0.3.11", sha256: TEST_SHA_A },
         t0,
-    ) == .None
+    ) == .Unchanged
     assert core.is_ready()
     assert core.status() == .Ready { version: "0.3.11" }
 
@@ -1775,7 +1820,7 @@ test "updater_channel_resolution_and_core_switching" {
     assert ch_mid == Updater.ChannelChange { changed: true, discard_staged: false, abort_active: true }
     assert !core.cleanup_done
     assert core.confirmed_sha_for(.Dev).is_none()
-    assert core.active_kind is .None
+    assert core.active_kind is .Idle
 
     // Stale STAGED event whose active_channel differs from selected_channel returns DiscardActive.
     core.note_active_started(.Stage, t0)
@@ -1800,14 +1845,14 @@ test "updater_channel_resolution_and_core_switching" {
     assert offer_core.apply_event(
         .Switch { channel: .Stable, version: "0.3.11", sha256: TEST_SHA_A },
         t0,
-    ) == .None
+    ) == .Unchanged
     assert offer_core.switch_sha256() == .Some(TEST_SHA_A)
     let rev_a = offer_core.revision
     offer_core.note_active_started(.Check, t0)
     assert offer_core.apply_event(
         .Switch { channel: .Stable, version: "0.3.11", sha256: TEST_SHA_B },
         t0,
-    ) == .None
+    ) == .Unchanged
     assert offer_core.revision != rev_a
     assert offer_core.switch_sha256() == .Some(TEST_SHA_B)
     assert !offer_core.confirm_switch_for(TEST_SHA_A)
@@ -1819,6 +1864,26 @@ test "updater_channel_resolution_and_core_switching" {
     assert offer_core.status() == .Checking
     assert offer_core.confirmed_sha_for(.Stable) == .Some(TEST_SHA_B)
     assert offer_core.switch_sha256().is_none()
+
+    // Mismatched SWITCH channel from a check started on the currently selected channel is treated
+    // as an unexpected event (fails, schedules retry, does not mark cleanup_done).
+    let mismatch_core = Updater.Core.new(.Enabled { method: .Direct, channel: .Beta }, t0)
+    let _ = mismatch_core.select_channel(.Stable)
+    mismatch_core.cleanup_done = false
+    mismatch_core.note_active_started(.Check, t0)
+    mismatch_core.active_cleanup = true
+    assert mismatch_core.apply_event(
+        .Switch { channel: .Dev, version: "0.0.0-dev-9", sha256: TEST_SHA_A },
+        t0,
+    ) == .LogError { message: "unexpected SWITCH event for unselected channel" }
+    assert mismatch_core.status() == .Failed
+    assert mismatch_core.detail().is_none()
+    assert !mismatch_core.cleanup_done
+    assert mismatch_core.failures == 1u32
+    assert mismatch_core.next_check == spaceman.instant_add(
+        t0,
+        spaceman.duration_from_secs(UPDATER_RETRY_INTERVAL_SECS),
+    )
 
     // Stable-stamped build switches stable <-> dev and rejects beta.
     let stable_core = Updater.Core.new(.Enabled { method: .Direct, channel: .Stable }, t0)
@@ -2520,6 +2585,508 @@ test "updater_coordinator_poll_and_apply_child" {
     }
 }
 
+priv fn updater_test_spawn_sh(
+    script: str,
+    extra_args: [str],
+) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    let args: Vec<str> = ["-c", script.clone(), "spaceman-updater-test"]
+    for item in extra_args {
+        args.push(item.clone())
+    }
+    cmd.args = move args
+    cmd.env = .Some(updater_stripped_env())
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn updater_test_write_oversize_file(
+    path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = UPDATER_MAX_OUT_BYTES + 4_096u64
+    let data = Vec.with_capacity<u8>(size)
+    for _ in 0..size {
+        data.push('a')
+    }
+    std.sys.Fs.write(path, data)?
+}
+
+priv fn updater_test_poll_until_idle(
+    init: Updater.Init,
+    core: std.sync.Shared<std.sync.Mutex<Updater.Core>>,
+    active_slot: std.sync.Channel<std.sys.IoChild>,
+    staged_slot: std.sync.Channel<std.sys.IoChild>,
+    started_at: std.time.Instant,
+) -> bool needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    for step in 1u64..200u64 {
+        let now = spaceman.instant_add(
+            started_at,
+            spaceman.duration_from_ms(UPDATER_ACTIVE_POLL_MS * step),
+        )
+        updater_poll_active(init, core, active_slot, staged_slot, now)
+        let is_idle = core.with_mutex { c => c.active_kind is .Idle }
+        if is_idle {
+            return true
+        }
+        let waiting = take_slot_child(active_slot)
+        match move waiting {
+            .Some(child) => {
+                match try std.sys.IoChild.wait_within(mut child, 25_000_000u64) {
+                    .Ok(_) | .Err(_) => {}
+                }
+                put_slot_child(active_slot, move child)
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn release_updater_test_urls(move urls: std.sync.Shared<std.sync.Mutex<Vec<str>>>) {
+    std.sync.Shared.release_mutex(move urls)
+}
+
+priv layer Host.RecordOpenUrl(
+    move recorded: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): spaceman.macos.Host needs { spaceman.macos.Host } {
+    defer release_updater_test_urls(move recorded)
+
+    fn open_url(url: str) fails { spaceman.macos.Error } {
+        recorded.with_mutex { mut urls => urls.push(url.clone()) }
+    }
+    ..
+}
+
+test "updater_coordinator_poll_errors_and_channel_abort" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemProcess,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let root = updater_test_scratch("coord-err")?
+        defer updater_test_remove_tree(root)
+        let log_path = std.path.join(root, "agent.log")
+        let big_file = std.path.join(root, "oversize.txt")
+        updater_test_write_oversize_file(big_file)?
+        let config_path = std.path.join(root, "config.toml")
+        updater_test_write_bytes(
+            config_path,
+            "version = 1\n[settings]\nupdate_channel = \"stable\"\n",
+        )?
+        let t0 = monotonic_now()
+        let init = Updater.Init {
+            eligibility: .Enabled { method: .Direct, channel: .Stable }
+            version: "0.3.11"
+            bundle_path: "/Applications/Spaceman.app"
+            exe_path: "/bin/false"
+            updates_dir: std.path.join(root, "updates")
+            agent_log: log_path.clone()
+            host_os: spaceman.macos.OsVersion { major: 15u32, minor: 4u32, patch: 0u32 }
+            started_at: t0
+            config_path: .Some(config_path.clone())
+            initial_channel: .Some(.Stable)
+            has_path_override: true
+        }
+        let active_slot = new_updater_child_slot()
+        defer release_updater_slot(move active_slot)
+        let staged_slot = new_updater_child_slot()
+        defer release_updater_slot(move staged_slot)
+        let core = new_updater_core(init)
+        defer release_updater_core(move core)
+
+        // 1. Timeout aborts active stage helper and resets cleanup_done.
+        let slow_child = updater_test_spawn_sh("exec sleep 30", [])?
+        core.with_mutex { mut c =>
+            c.cleanup_done = true
+            c.note_active_started(.Stage, t0)
+        }
+        put_slot_child(active_slot, move slow_child)
+        let t_timeout = spaceman.instant_add(t0, spaceman.duration_from_ms(UPDATER_STAGE_TIMEOUT_MS))
+        updater_poll_active(init, core, active_slot, staged_slot, t_timeout)
+        assert core.with_mutex { c =>
+            (c.active_kind is .Idle) && (c.status() == .Failed) && !c.cleanup_done
+        }
+
+        // 2. Oversize line (> 16 KiB without newline) aborts and fails.
+        let big_child = updater_test_spawn_sh("exec /bin/cat \"$$1\"", [big_file])?
+        core.with_mutex { mut c =>
+            c.phase = .Checking
+            c.note_active_started(.Check, t0)
+        }
+        put_slot_child(active_slot, move big_child)
+        assert updater_test_poll_until_idle(init, core, active_slot, staged_slot, t0)
+        assert core.with_mutex { c => c.status() == .Failed }
+
+        // 3. Invalid event line aborts and fails.
+        let bad_child = updater_test_spawn_sh("printf 'BOGUS\\tline\\n'", [])?
+        match try std.sys.IoChild.wait_within(mut bad_child, 5_000_000_000u64) {
+            .Ok(_) | .Err(_) => {}
+        }
+        core.with_mutex { mut c =>
+            c.phase = .Checking
+            c.note_active_started(.Check, t0)
+        }
+        put_slot_child(active_slot, move bad_child)
+        assert updater_test_poll_until_idle(init, core, active_slot, staged_slot, t0)
+        assert core.with_mutex { c => c.status() == .Failed }
+
+        // 4. EOF without stdout captures the first stderr line and fails.
+        let eof_child = updater_test_spawn_sh("printf 'boom detail\\nsecond line\\n' >&2; exit 1", [])?
+        match try std.sys.IoChild.wait_within(mut eof_child, 5_000_000_000u64) {
+            .Ok(_) | .Err(_) => {}
+        }
+        core.with_mutex { mut c =>
+            c.phase = .Checking
+            c.note_active_started(.Check, t0)
+        }
+        put_slot_child(active_slot, move eof_child)
+        assert updater_test_poll_until_idle(init, core, active_slot, staged_slot, t0)
+        assert core.with_mutex { c => c.status() == .Failed }
+
+        let log_text = test_read_text(log_path) ?? ""
+        assert log_text.contains("helper timed out and was aborted")
+        assert log_text.contains("helper stdout exceeded 16 KiB limit")
+        assert log_text.contains("helper emitted an invalid event line")
+        assert log_text.contains("helper exited: boom detail")
+
+        // 5. Channel change in config.toml while stage helper finishes discards the staged child.
+        let marker = std.path.join(root, "discarded.txt")
+        let stage_dir = "/Applications/.spaceman-update-0.4.0-0123456789abcdef01234567"
+        let staged_line = "STAGED\t0.4.0\t$TEST_SHA_A\t$TEST_SHA_B\t$stage_dir"
+        let stage_fifo = std.path.join(root, "stage.fifo")
+        assert updater_test_run_cmd("mkfifo", [stage_fifo.clone()], "")?.status is .Code { code: 0 }
+        let stage_child = updater_test_spawn_sh(
+            "printf '%s\\n' \"$$1\"; printf 'r\\n' > \"$$3\"; read cmd; printf '%s\\n' \"$$cmd\" > \"$$2\"",
+            [staged_line, marker.clone(), stage_fifo.clone()],
+        )?
+        core.with_mutex { mut c =>
+            c.cleanup_done = true
+            c.phase = .Downloading
+            c.note_active_started(.Stage, t0)
+        }
+        put_slot_child(active_slot, move stage_child)
+        updater_test_write_bytes(
+            config_path,
+            "version = 1\n[settings]\nupdate_channel = \"dev\"\n",
+        )?
+        assert updater_test_wait_fifo(stage_fifo)
+        assert updater_test_poll_until_idle(init, core, active_slot, staged_slot, t0)
+        assert core.with_mutex { c =>
+            c.selected_channel == .Some(.Dev)
+                && !c.is_ready()
+                && (c.status() == .Idle)
+                && !c.cleanup_done
+        }
+        assert test_read_text(marker) == .Some("DISCARD\n")
+    }
+}
+
+test "updater_apply_staged_and_poll_staged_lifecycle" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemProcess,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let root = updater_test_scratch("apply-life")?
+        defer updater_test_remove_tree(root)
+        let apps_dir = std.path.join(root, "Applications")
+        let bundle_path = std.path.join(apps_dir, "Spaceman.app")
+        std.sys.Fs.make_dir_all(bundle_path)?
+        let updates_dir = std.path.join(root, "updates")
+        let log_path = std.path.join(root, "agent.log")
+        let big_file = std.path.join(root, "oversize.txt")
+        updater_test_write_oversize_file(big_file)?
+        let stage_a = std.path.join(apps_dir, ".spaceman-update-0.4.0-beta.2-111111111111111111111111")
+        let stage_b = std.path.join(apps_dir, ".spaceman-update-0.4.0-beta.2-222222222222222222222222")
+        let stage_c = std.path.join(apps_dir, ".spaceman-update-0.4.0-beta.2-333333333333333333333333")
+        std.sys.Fs.make_dir_all(stage_b)?
+
+        // 1. apply_staged_child: ROLLBACK, ERROR, and oversize output.
+        let rb_child = updater_test_spawn_sh(
+            "read _cmd; printf 'ROLLBACK\\t%s\\n' \"$$1\"",
+            [stage_a.clone()],
+        )?
+        let rb_outcome = apply_staged_child(move rb_child, bundle_path, 5_000u64)
+        assert rb_outcome is .Rollback { stage_dir } && stage_dir == stage_a
+
+        let err_child = updater_test_spawn_sh("read _cmd; printf 'ERROR\\tdisk full\\n'", [])?
+        let err_outcome = apply_staged_child(move err_child, bundle_path, 5_000u64)
+        assert err_outcome is .Failed { message } && message == "disk full"
+
+        let big_child = updater_test_spawn_sh("read _cmd; exec /bin/cat \"$$1\"", [big_file])?
+        let big_outcome = apply_staged_child(move big_child, bundle_path, 5_000u64)
+        assert big_outcome is .Failed { message } && message == "update helper output exceeded limit"
+
+        let t0 = monotonic_now()
+        let init = Updater.Init {
+            eligibility: .Enabled { method: .Direct, channel: .Beta }
+            version: "0.4.0-beta.1"
+            bundle_path: bundle_path.clone()
+            exe_path: "/bin/false"
+            updates_dir: updates_dir.clone()
+            agent_log: log_path.clone()
+            host_os: spaceman.macos.OsVersion { major: 15u32, minor: 4u32, patch: 0u32 }
+            started_at: t0
+            has_path_override: true
+        }
+        let active_slot = new_updater_child_slot()
+        defer release_updater_slot(move active_slot)
+        let staged_slot = new_updater_child_slot()
+        defer release_updater_slot(move staged_slot)
+        let core = new_updater_core(init)
+        defer release_updater_core(move core)
+
+        // 2. updater_poll_staged: dead staged helper clears staged and resets cleanup_done.
+        let dead_child = updater_test_spawn_sh("exit 0", [])?
+        match try std.sys.IoChild.wait_within(mut dead_child, 5_000_000_000u64) {
+            .Ok(_) | .Err(_) => {}
+        }
+        core.with_mutex { mut c =>
+            c.staged = .Some(Updater.StagedMeta {
+                channel: .Beta
+                version: "0.4.0-beta.2"
+                sha256: TEST_SHA_A
+                exe_sha256: TEST_SHA_B
+                stage_dir: stage_a.clone()
+            })
+            c.last_staged_poll_at = t0
+            c.cleanup_done = true
+        }
+        put_slot_child(staged_slot, move dead_child)
+        let t_staged = spaceman.instant_add(t0, spaceman.duration_from_ms(UPDATER_STAGED_POLL_MS))
+        updater_poll_staged(init, core, staged_slot, t_staged)
+        assert core.with_mutex { c =>
+            c.staged.is_none() && !c.is_ready() && (c.status() == .Idle) && !c.cleanup_done
+        }
+
+        // 3. updater_apply_staged: pre-swap timeout (not retained) queues cleanup.
+        let pre_slow = updater_test_spawn_sh("exec sleep 30", [])?
+        core.with_mutex { mut c =>
+            c.staged = .Some(Updater.StagedMeta {
+                channel: .Beta
+                version: "0.4.0-beta.2"
+                sha256: TEST_SHA_A
+                exe_sha256: TEST_SHA_B
+                stage_dir: stage_a.clone()
+            })
+            c.cleanup_done = true
+        }
+        put_slot_child(staged_slot, move pre_slow)
+        let pre_res = updater_apply_staged(init, core, active_slot, staged_slot, 100u64, "install")
+        assert pre_res == .Err("installing the update timed out")
+        assert !is_stage_retained(updates_dir, stage_a)
+        assert core.with_mutex { c =>
+            c.staged.is_none() && (c.status() == .Failed) && !c.cleanup_done
+        }
+
+        // 4. updater_apply_staged: timeout after retained-recovery marker keeps retention intact.
+        assert record_retained_recovery(updates_dir, stage_b).is_ok()
+        let post_slow = updater_test_spawn_sh("exec sleep 30", [])?
+        core.with_mutex { mut c =>
+            c.staged = .Some(Updater.StagedMeta {
+                channel: .Beta
+                version: "0.4.0-beta.2"
+                sha256: TEST_SHA_A
+                exe_sha256: TEST_SHA_B
+                stage_dir: stage_b.clone()
+            })
+            c.cleanup_done = true
+        }
+        put_slot_child(staged_slot, move post_slow)
+        let post_res = updater_apply_staged(init, core, active_slot, staged_slot, 100u64, "install")
+        assert post_res == .Err("installing the update timed out; retained $stage_b")
+        assert is_stage_retained(updates_dir, stage_b)
+        assert core.with_mutex { c =>
+            c.staged.is_none() && (c.status() == .Failed) && c.cleanup_done
+        }
+        cleanup_stale_staging(bundle_path, updates_dir, .None)
+        assert std.sys.Fs.exists(stage_b)?
+
+        // 5. updater_apply_staged: unretained .Failed resets cleanup_done; retained preserves it.
+        let fail_child = updater_test_spawn_sh("read _cmd; printf 'ERROR\\tswap failed\\n'", [])?
+        core.with_mutex { mut c =>
+            c.staged = .Some(Updater.StagedMeta {
+                channel: .Beta
+                version: "0.4.0-beta.2"
+                sha256: TEST_SHA_A
+                exe_sha256: TEST_SHA_B
+                stage_dir: stage_c.clone()
+            })
+            c.cleanup_done = true
+        }
+        put_slot_child(staged_slot, move fail_child)
+        let fail_res = updater_apply_staged(init, core, active_slot, staged_slot, 5_000u64, "install")
+        assert fail_res == .Err("swap failed")
+        assert core.with_mutex { c =>
+            c.staged.is_none() && (c.status() == .Failed) && !c.cleanup_done
+        }
+
+        let retained_fail = updater_test_spawn_sh(
+            "read _cmd; printf 'ERROR\\tpost-marker failure\\n'",
+            [],
+        )?
+        core.with_mutex { mut c =>
+            c.staged = .Some(Updater.StagedMeta {
+                channel: .Beta
+                version: "0.4.0-beta.2"
+                sha256: TEST_SHA_A
+                exe_sha256: TEST_SHA_B
+                stage_dir: stage_b.clone()
+            })
+            c.cleanup_done = true
+        }
+        put_slot_child(staged_slot, move retained_fail)
+        let retained_res = updater_apply_staged(
+            init,
+            core,
+            active_slot,
+            staged_slot,
+            5_000u64,
+            "install",
+        )
+        assert retained_res == .Err("post-marker failure")
+        assert core.with_mutex { c =>
+            c.staged.is_none() && (c.status() == .Failed) && c.cleanup_done
+        }
+
+        let log_text = test_read_text(log_path) ?? ""
+        assert log_text.contains("staged helper exited unexpectedly")
+        assert log_text.contains("stage directory queued for cleanup")
+        assert log_text.contains("stage directory is retained")
+    }
+}
+
+priv fn updater_test_wait_fifo(
+    fifo: str,
+) -> bool needs { std.sys.Process } {
+    let reader_cmd = std.sys.command("/bin/cat")
+    reader_cmd.args = [fifo.clone()]
+    reader_cmd.env = .Some(updater_stripped_env())
+    let spawned = try std.sys.spawn_io(reader_cmd, std.sys.SpawnOptions.piped())
+    let .Ok(reader) = move spawned else { return false }
+    let ready = std.bytes.Bytes.new()
+    let signaled = for _ in 0..100u64 {
+        if find_newline_byte(ready.view_of()).is_some() {
+            break true
+        }
+        match try std.sys.IoChild.read_stdout_within(mut reader, mut ready, 50_000_000u64) {
+            .Ok(0u64) => break find_newline_byte(ready.view_of()).is_some()
+            .Ok(_) | .Err(_) => {}
+        }
+    } else {
+        false
+    }
+    std.sys.IoChild.abort(move reader)
+    signaled
+}
+
+test "updater_live_download_only_and_open_download" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemProcess,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let root = updater_test_scratch("live-dl")?
+        defer updater_test_remove_tree(root)
+        let url = "https://anoma.ly/release/spaceman/files/$TEST_SHA_A/Spaceman.zip"
+        let ok_fifo = std.path.join(root, "ok.fifo")
+        assert updater_test_run_cmd("mkfifo", [ok_fifo.clone()], "")?.status is .Code { code: 0 }
+        let helper = std.path.join(root, "check-dl.sh")
+        updater_test_write_bytes(
+            helper,
+            "#!/bin/sh\nprintf 'AVAILABLE\\t0.4.0-beta.2\\t$TEST_SHA_A\\t$url\\n'\nprintf 'r\\n' > \"$ok_fifo\"\n",
+        )?
+        assert test_set_mode(helper, 0o700u32)
+
+        let bad_fifo = std.path.join(root, "bad.fifo")
+        assert updater_test_run_cmd("mkfifo", [bad_fifo.clone()], "")?.status is .Code { code: 0 }
+        let bad_helper = std.path.join(root, "check-bad.sh")
+        updater_test_write_bytes(
+            bad_helper,
+            "#!/bin/sh\nprintf 'AVAILABLE\\t0.4.0-beta.2\\t$TEST_SHA_A\\thttps://evil.example/x.zip\\n'\nprintf 'r\\n' > \"$bad_fifo\"\n",
+        )?
+        assert test_set_mode(bad_helper, 0o700u32)
+
+        let recorded = std.sync.Shared.new_mutex<Vec<str>>([])
+        let recorded_share = recorded.share()
+        let t0 = monotonic_now()
+        let init = Updater.Init {
+            eligibility: .Enabled { method: .DownloadOnly, channel: .Beta }
+            version: "0.4.0-beta.1"
+            bundle_path: "/Applications/Spaceman.app"
+            exe_path: helper
+            updates_dir: std.path.join(root, "updates")
+            agent_log: std.path.join(root, "agent.log")
+            host_os: spaceman.macos.OsVersion { major: 15u32, minor: 4u32, patch: 0u32 }
+            started_at: t0
+            has_path_override: true
+        }
+        let bad_init = Updater.Init {
+            eligibility: .Enabled { method: .DownloadOnly, channel: .Beta }
+            version: "0.4.0-beta.1"
+            bundle_path: "/Applications/Spaceman.app"
+            exe_path: bad_helper
+            updates_dir: std.path.join(root, "updates-bad")
+            agent_log: std.path.join(root, "agent-bad.log")
+            host_os: spaceman.macos.OsVersion { major: 15u32, minor: 4u32, patch: 0u32 }
+            started_at: t0
+            has_path_override: true
+        }
+        provide { Host.RecordOpenUrl(move recorded_share) } {
+            provide { Updater.Live(move init) } {
+                assert Updater.status() == .Idle
+                assert !Updater.is_ready()
+                assert (try Updater.install()).is_err()
+                Updater.open_download()
+                assert recorded.with_mutex { urls => urls.is_empty() }
+
+                Updater.check_now()
+                assert updater_test_wait_fifo(ok_fifo)
+                let poll_at = spaceman.instant_add(
+                    monotonic_now(),
+                    spaceman.duration_from_ms(UPDATER_ACTIVE_POLL_MS),
+                )
+                assert Updater.step(poll_at)
+                assert Updater.status() == .Download { version: "0.4.0-beta.2" }
+                Updater.open_download()
+                Updater.shutdown()
+            }
+            provide { Updater.Live(move bad_init) } {
+                Updater.check_now()
+                assert updater_test_wait_fifo(bad_fifo)
+                let poll_at = spaceman.instant_add(
+                    monotonic_now(),
+                    spaceman.duration_from_ms(UPDATER_ACTIVE_POLL_MS),
+                )
+                assert Updater.step(poll_at)
+                assert Updater.status() == .Failed
+                Updater.open_download()
+                Updater.shutdown()
+            }
+        }
+        let opened = recorded.with_mutex { urls => urls.clone() }
+        std.sync.Shared.release_mutex(move recorded)
+        assert opened == [url]
+    }
+}
+
 test "updater_relaunch_command_argv_and_escaping" {
     let tricky = "/Applications/My \"Weird\" 'Dir' $$HOME `id`/Spaceman.app"
     let command = updater_relaunch_command(4242u32, tricky)
@@ -2591,7 +3158,7 @@ test "updater_same_group_and_abort_kills_grandchild" {
         let child = std.sys.spawn_io(tree_cmd, std.sys.SpawnOptions.piped())?
         let out = std.bytes.Bytes.new()
         for _ in 0..40u64 {
-            if find_newline_byte(out).is_some() {
+            if find_newline_byte(out.view_of()).is_some() {
                 break
             }
             match try std.sys.IoChild.read_stdout_within(mut child, mut out, 50_000_000u64) {
@@ -2601,7 +3168,7 @@ test "updater_same_group_and_abort_kills_grandchild" {
         }
         let ready = std.bytes.Bytes.new()
         for _ in 0..40u64 {
-            if find_newline_byte(ready).is_some() {
+            if find_newline_byte(ready.view_of()).is_some() {
                 break
             }
             match try std.sys.IoChild.read_stdout_within(mut reader, mut ready, 50_000_000u64) {
@@ -2610,17 +3177,17 @@ test "updater_same_group_and_abort_kills_grandchild" {
             }
         }
         std.sys.IoChild.abort(move child)
-        let .Some(nl) = find_newline_byte(out) else {
+        let .Some(nl) = find_newline_byte(out.view_of()) else {
             assert false
             return
         }
-        let .Some(line) = extract_first_line(out, nl) else {
+        let .Some(line) = extract_first_line(out.view_of(), nl) else {
             assert false
             return
         }
         let gpid = std.num.parse_u64(std.text.trim(line)) ?? 0u64
         assert gpid > 1u64
-        assert find_newline_byte(ready).is_some()
+        assert find_newline_byte(ready.view_of()).is_some()
 
         let drain = std.bytes.Bytes.new()
         let saw_eof = for _ in 0..40u64 {

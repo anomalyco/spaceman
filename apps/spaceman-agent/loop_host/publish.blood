@@ -1,0 +1,247 @@
+/// UI overlay, switcher, and workspace-notification publishers for `LoopHost.Live`, backed by a
+/// single first-failure-per-streak tracker.
+///
+/// Privacy invariant: never reads, logs, or forwards window titles or `AXDocument` values.
+namespace spaceman_agent
+
+/// Output channel tracked for first-failure-per-streak logging.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum PublishChannel {
+    WorkspaceNotification
+    WindowOverlay
+    Switcher
+    DragOutline
+    GhostOverlay
+    FocusCues
+}
+
+/// Compact bitmask recording which `PublishChannel`s have already logged the first failure of
+/// their active failure streak.
+@derive(Copy, Eq, Show)
+priv struct PublishFailures {
+    priv logged_mask: u8 = 0u8
+}
+
+priv fn publish_channel_bit(channel: PublishChannel) -> u8 {
+    match channel {
+        .WorkspaceNotification => 1u8
+        .WindowOverlay => 2u8
+        .Switcher => 4u8
+        .DragOutline => 8u8
+        .GhostOverlay => 16u8
+        .FocusCues => 32u8
+    }
+}
+
+priv fn publish_channel_label(channel: PublishChannel) -> str {
+    match channel {
+        .WorkspaceNotification => "workspace notification"
+        .WindowOverlay => "window overlay"
+        .Switcher => "command tab switcher"
+        .DragOutline => "drag outline"
+        .GhostOverlay => "ghost overlay"
+        .FocusCues => "focus cues"
+    }
+}
+
+/// Clears the active failure streak for `channel`.
+priv fn clear_publish_failure(mut failures: PublishFailures, channel: PublishChannel) {
+    let bit = publish_channel_bit(channel)
+    failures.logged_mask = failures.logged_mask & (0xFFu8 ^ bit)
+}
+
+/// Marks `channel` as failed and returns `true` only on the first failure of a streak.
+priv fn mark_publish_failure(mut failures: PublishFailures, channel: PublishChannel) -> bool {
+    let bit = publish_channel_bit(channel)
+    if (failures.logged_mask & bit) != 0u8 {
+        false
+    } else {
+        failures.logged_mask = failures.logged_mask | bit
+        true
+    }
+}
+
+priv fn record_publish_failure(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
+    channel: PublishChannel,
+    failure: spaceman.macos.Error,
+) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let should_log = state.with_mutex { mut s =>
+        mark_publish_failure(mut s.publish_failures, channel)
+    }
+    if should_log {
+        let label = publish_channel_label(channel)
+        append_agent_log_line(log_path, "$label unavailable: ${failure.to_str()}")
+    }
+}
+
+priv fn record_publish_outcome(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
+    channel: PublishChannel,
+    outcome: std.Result<(), spaceman.macos.Error>,
+) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    match outcome {
+        .Ok(()) => {
+            state.with_mutex { mut s =>
+                clear_publish_failure(mut s.publish_failures, channel)
+            }
+        }
+        .Err(failure) => record_publish_failure(state, log_path, channel, failure)
+    }
+}
+
+priv fn publish_workspace_change_to_host(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
+    move change: spaceman.runtime.WorkspaceChange,
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let outcome = try spaceman.macos.Host.post_workspace_changed(change)
+    record_publish_outcome(state, log_path, .WorkspaceNotification, outcome)
+}
+
+priv fn publish_window_overlay_to_host(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
+    move news: spaceman.runtime.UiWindowOverlay.News,
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let changed = state.with_mutex { s =>
+        match s.last_window_overlay {
+            .Some(previous) => previous != news
+            .None => true
+        }
+    }
+    if !changed {
+        return
+    }
+    let motion = spaceman.macos.Host.motion_policy()
+    match try spaceman.macos.Host.apply_window_overlay(news, motion) {
+        .Ok(()) => {
+            let saved: Option<spaceman.runtime.UiWindowOverlay.News> = .Some(move news)
+            state.with_mutex { mut s =>
+                s.last_window_overlay = saved.take()
+                clear_publish_failure(mut s.publish_failures, .WindowOverlay)
+            }
+        }
+        .Err(failure) => record_publish_failure(state, log_path, .WindowOverlay, failure)
+    }
+}
+
+priv fn publish_switcher_to_host(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
+    move next: spaceman.runtime.UiSwitcherState,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { spaceman.runtime.LoopHost.Error } {
+    let (changed, was_open) = state.with_mutex { s =>
+        let is_changed = match s.last_switcher {
+            .Some(previous) => previous != next
+            .None => next.open || s.switcher_open
+        }
+        (is_changed, s.switcher_open)
+    }
+    if !changed {
+        return
+    }
+    let opening = next.open
+    let command: spaceman.macos.SwitcherWindow.Command = if opening {
+        let motion = spaceman.macos.Host.motion_policy()
+        let snapshot = switcher_snapshot_from_ui(next, motion)
+        if was_open {
+            .Update { snapshot: move snapshot }
+        } else {
+            .Show { snapshot: move snapshot }
+        }
+    } else {
+        .Hide
+    }
+    match try spaceman.macos.Host.apply_switcher(command) {
+        .Ok(()) => {
+            let saved: Option<spaceman.runtime.UiSwitcherState> =
+                if opening { .Some(move next) } else { .None }
+            state.with_mutex { mut s =>
+                s.switcher_open = opening
+                s.last_switcher = saved.take()
+                clear_publish_failure(mut s.publish_failures, .Switcher)
+            }
+        }
+        .Err(failure) => {
+            record_publish_failure(state, log_path, .Switcher, failure)
+            fail failure.to_loop_host_error(.Ui)
+        }
+    }
+}
+
+priv fn publish_drag_outline_to_host(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
+    outline: Option<spaceman.runtime.UiDragOutline>,
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let changed = state.with_mutex { s => s.last_drag_outline != outline }
+    if !changed {
+        return
+    }
+    let motion = spaceman.macos.Host.motion_policy()
+    match try spaceman.macos.Host.apply_drag_outline(outline, motion) {
+        .Ok(()) => {
+            state.with_mutex { mut s =>
+                s.last_drag_outline = outline.clone()
+                clear_publish_failure(mut s.publish_failures, .DragOutline)
+            }
+        }
+        .Err(failure) => record_publish_failure(state, log_path, .DragOutline, failure)
+    }
+}
+
+priv fn publish_ghost_displays_to_host(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
+    move displays: Vec<spaceman.runtime.UiGhostDisplay>,
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let changed = state.with_mutex { s => s.last_ghost_displays != displays }
+    if !changed {
+        return
+    }
+    let motion = spaceman.macos.Host.motion_policy()
+    match try spaceman.macos.Host.apply_ghost_overlay(displays.view_of(), motion) {
+        .Ok(()) => {
+            let saved: Option<Vec<spaceman.runtime.UiGhostDisplay>> = .Some(move displays)
+            state.with_mutex { mut s =>
+                if saved.take() is .Some(value) {
+                    s.last_ghost_displays = move value
+                }
+                clear_publish_failure(mut s.publish_failures, .GhostOverlay)
+            }
+        }
+        .Err(failure) => record_publish_failure(state, log_path, .GhostOverlay, failure)
+    }
+}
+
+priv fn publish_focus_cues_to_host(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
+    move cues: spaceman.runtime.UiFocusCues,
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let changed = state.with_mutex { s => s.last_focus_cues != cues }
+    if !changed {
+        return
+    }
+    let motion = spaceman.macos.Host.motion_policy()
+    match try spaceman.macos.Host.apply_focus_cues(cues, motion) {
+        .Ok(()) => {
+            let saved: Option<spaceman.runtime.UiFocusCues> = .Some(move cues)
+            state.with_mutex { mut s =>
+                if saved.take() is .Some(value) {
+                    s.last_focus_cues = move value
+                }
+                clear_publish_failure(mut s.publish_failures, .FocusCues)
+            }
+        }
+        .Err(failure) => record_publish_failure(state, log_path, .FocusCues, failure)
+    }
+}

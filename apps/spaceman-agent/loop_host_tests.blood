@@ -1,0 +1,1243 @@
+/// Linux-runnable unit tests for `spaceman-agent` host wiring: launch-arg and deep-link parsing,
+/// hotkey workspace filtering, `PublishChannel` first-failure-per-streak logging,
+/// `update_status_item`, `pump_control_server` / `run_control_task`, `run_worker_loop`,
+/// `run_probe_loop`, and `InputPort.Live`.
+namespace spaceman_agent
+
+priv struct HostTestSpyState {
+    priv status_calls: u64
+    priv last_status: Option<spaceman.macos.StatusItem.Snapshot>
+    priv hud_calls: u64
+    priv overlay_calls: u64
+    priv fail_overlay: bool
+    priv key_tap_calls: u64
+    priv fail_key_tap: bool
+}
+
+priv fn host_test_spy_state_new() -> HostTestSpyState {
+    HostTestSpyState {
+        status_calls: 0u64
+        last_status: .None
+        hud_calls: 0u64
+        overlay_calls: 0u64
+        fail_overlay: false
+        key_tap_calls: 0u64
+        fail_key_tap: false
+    }
+}
+
+priv fn release_host_test_spy_state(move state: std.sync.Shared<std.sync.Mutex<HostTestSpyState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv layer Host.TestSpy(
+    move state: std.sync.Shared<std.sync.Mutex<HostTestSpyState>>,
+): spaceman.macos.Host {
+    defer release_host_test_spy_state(move state)
+
+    fn app_init() fails { spaceman.macos.Error } { fail spaceman.macos.Error.unsupported() }
+    fn set_dock_icon(_state: spaceman.ToggleState) {}
+    fn pump(_timeout_ms: u32, _tolerance_ms: u32) fails { spaceman.macos.Error } {}
+    fn poll_events() -> spaceman.macos.EventBatch fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn terminate_allow_next() {}
+    fn terminate_reply(_reply: spaceman.macos.TerminateReply) {}
+    fn terminate_cancel() {}
+    fn force_exit(_code: i32) {}
+    fn bundle_id() -> str fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn bundle_path() -> str fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn bundle_info_string(_key: str) -> Option<str> fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn path_writable(_path: str) -> bool { false }
+    fn os_version() -> spaceman.macos.OsVersion {
+        spaceman.macos.OsVersion { major: 15u32, minor: 0u32, patch: 0u32 }
+    }
+    fn redirect_stderr(_path: str) fails { spaceman.macos.Error } {}
+    fn open_url(_url: str) fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn open_file(_path: str) fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn reveal_file(_path: str) fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn motion_policy() -> spaceman.macos.MotionPolicy { .Full }
+    fn install_stop_signals() {}
+    fn stop_requested() -> bool { false }
+    fn app_name(bundle_id: str) -> str { bundle_id.clone() }
+
+    fn outputs() -> spaceman.runtime.DisplayOutputs fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn events_start() fails { spaceman.macos.Error } {}
+    fn events_stop() {}
+    fn events_refresh_apps() {}
+    fn events_invalidate() {}
+    fn post_workspace_changed(
+        _change: spaceman.runtime.WorkspaceChange,
+    ) fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+
+    fn register_hotkeys(
+        move _plan: spaceman.HotkeyPlan,
+    ) -> (spaceman.HotkeyRegistrationId, spaceman.HotkeyTable) fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn unregister_hotkeys(_id: spaceman.HotkeyRegistrationId) {}
+    fn clear_hotkeys() {}
+    fn keyboard_layout() -> spaceman.KeyboardLayout fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn keyboard_layout_fingerprint(
+    ) -> spaceman.KeyboardLayout.Fingerprint fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn set_key_tap(_toggle: spaceman.ToggleState) fails { spaceman.macos.Error } {
+        let should_fail = state.with_mutex { mut s =>
+            s.key_tap_calls += 1u64
+            s.fail_key_tap
+        }
+        if should_fail {
+            fail spaceman.macos.Error.unsupported()
+        }
+    }
+    fn set_option_click_guard(
+        _state: spaceman.ToggleState,
+        _option_key: spaceman.OptionKey,
+    ) fails { spaceman.macos.Error } {}
+    fn sync_swipe_monitor(
+        _config: spaceman.runtime.SwipeMonitorConfig,
+    ) fails { spaceman.macos.Error } {}
+    fn swipe_monitor_healthy() -> bool { true }
+    fn swipes_note(_note: spaceman.macos.SwipeNote, _at_sec: f64) {}
+    fn arm_command_tab(
+        _marker_path: str,
+    ) -> spaceman.macos.CommandTab.ArmOutcome fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn disarm_command_tab() fails { spaceman.macos.Error } {}
+    fn command_tab_watchdog_status() -> spaceman.macos.SymbolicGuard.WatchdogStatus { .Gone }
+    fn set_command_tab_tap(_state: spaceman.ToggleState) fails { spaceman.macos.Error } {}
+    fn recover_command_tab(
+        _marker_path: str,
+    ) -> spaceman.macos.CommandTab.Recovery fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn run_symbolic_hotkey_watchdog(
+        _options: spaceman.macos.CommandTab.WatchdogOptions,
+    ) fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn quit_application(_bundle_id: str) fails { spaceman.macos.Error } {}
+    fn hide_application(_bundle_id: str) fails { spaceman.macos.Error } {}
+
+    fn apply_status_item(
+        snapshot: spaceman.macos.StatusItem.Snapshot,
+    ) fails { spaceman.macos.Error } {
+        let copied = snapshot.clone()
+        state.with_mutex { mut s =>
+            s.status_calls += 1u64
+            s.last_status = .Some(copied.clone())
+        }
+    }
+    fn apply_hud(_command: spaceman.macos.Hud.Command) fails { spaceman.macos.Error } {
+        state.with_mutex { mut s =>
+            s.hud_calls += 1u64
+        }
+    }
+    fn apply_window_overlay(
+        _news: spaceman.runtime.UiWindowOverlay.News,
+        _motion: spaceman.macos.MotionPolicy,
+    ) fails { spaceman.macos.Error } {
+        let should_fail = state.with_mutex { mut s =>
+            s.overlay_calls += 1u64
+            s.fail_overlay
+        }
+        if should_fail {
+            fail spaceman.macos.Error.unsupported()
+        }
+    }
+    fn apply_drag_outline(
+        _outline: Option<spaceman.runtime.UiDragOutline>,
+        _motion: spaceman.macos.MotionPolicy,
+    ) fails { spaceman.macos.Error } {}
+    fn apply_ghost_overlay(
+        _displays: [spaceman.runtime.UiGhostDisplay],
+        _motion: spaceman.macos.MotionPolicy,
+    ) fails { spaceman.macos.Error } {}
+    fn apply_focus_cues(
+        _cues: spaceman.runtime.UiFocusCues,
+        _motion: spaceman.macos.MotionPolicy,
+    ) fails { spaceman.macos.Error } {}
+    fn apply_settings(
+        _command: spaceman.macos.SettingsWindow.Command,
+    ) fails { spaceman.macos.Error } {}
+    fn apply_onboarding(
+        _command: spaceman.macos.OnboardingWindow.Command,
+    ) fails { spaceman.macos.Error } {}
+    fn apply_switcher(
+        _command: spaceman.macos.SwitcherWindow.Command,
+    ) fails { spaceman.macos.Error } {}
+    fn onboarding_is_key() -> bool { false }
+    fn read_onboarding_conflicts(
+    ) -> Vec<spaceman.macos.OnboardingWindow.Conflict> fails { spaceman.macos.Error } {
+        []
+    }
+    fn resolve_onboarding_conflict(
+        _conflict: spaceman.macos.OnboardingWindow.Conflict,
+    ) fails { spaceman.macos.Error } {}
+    fn play_onboarding_sound(_cue: spaceman.macos.OnboardingWindow.SoundCue) {}
+    fn show_permission_guide() {}
+    fn close_permission_guide() {}
+    fn permission_guide_active() -> bool { false }
+    fn settings_focus() -> spaceman.runtime.SettingsFocus { spaceman.runtime.SettingsFocus {} }
+    fn prompt_accessibility_trust() -> bool { false }
+    fn render_preview_png(
+        _scene: spaceman.macos.PreviewScene,
+        _width_pt: u32,
+        _height_pt: u32,
+        _scale: u32,
+    ) -> Vec<u8> fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+}
+
+@derive(Copy)
+priv struct HostPlatformSpyState {
+    priv wake_calls: u64
+    priv cancel_menu_calls: u64
+    priv login_status: spaceman.runtime.LoginItemStatus
+    priv login_status_calls: u64
+    priv login_set_calls: u64
+    priv secure_input: bool
+}
+
+priv fn host_platform_spy_state_new() -> HostPlatformSpyState {
+    HostPlatformSpyState {
+        wake_calls: 0u64
+        cancel_menu_calls: 0u64
+        login_status: .Disabled
+        login_status_calls: 0u64
+        login_set_calls: 0u64
+        secure_input: false
+    }
+}
+
+priv fn release_host_platform_spy_state(
+    move state: std.sync.Shared<std.sync.Mutex<HostPlatformSpyState>>,
+) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv layer Platform.HostTestSpy(
+    move state: std.sync.Shared<std.sync.Mutex<HostPlatformSpyState>>,
+): spaceman.macos.Platform {
+    defer release_host_platform_spy_state(move state)
+
+    fn wake_main() {
+        state.with_mutex { mut s => s.wake_calls += 1u64 }
+    }
+    fn cancel_open_menus() {
+        state.with_mutex { mut s => s.cancel_menu_calls += 1u64 }
+    }
+    fn log_write(_formatted: str) -> bool { false }
+    fn now_ns() -> u64 { 0u64 }
+    fn sleep_ms(_ms: u64) {}
+    fn set_cancelled(_state: spaceman.ToggleState) {}
+    fn is_cancelled() -> bool { false }
+    fn accessibility_trusted() -> bool { true }
+    fn permission_list_name() -> str { "Accessibility" }
+    fn permission_drag_support() -> spaceman.macos.PermissionGuide.DragSupport { .Supported }
+    fn displays_asleep() -> bool { false }
+    fn display_topology() -> Option<spaceman.runtime.DisplayTopology> { .None }
+    fn screen_locked() -> bool { false }
+    fn space_times() -> spaceman.macos.SpaceTimes { spaceman.macos.SpaceTimes {} }
+    fn secure_input_enabled() -> bool {
+        state.with_mutex { s => s.secure_input }
+    }
+    fn secure_input() -> spaceman.macos.SecureInputState fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn command_tab_enabled() -> Option<bool> { .None }
+    fn restore_command_tab() -> spaceman.macos.CommandTabRestore fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn process_alive(_pid: u32) -> bool { false }
+    fn launch_application(_bundle_id: str) -> bool { false }
+    fn login_item_status() -> spaceman.runtime.LoginItemStatus fails { spaceman.macos.Error } {
+        state.with_mutex { mut s =>
+            s.login_status_calls += 1u64
+            s.login_status
+        }
+    }
+    fn login_item_set(
+        operation: spaceman.macos.LoginItemOperation,
+    ) -> spaceman.runtime.LoginItemStatus fails { spaceman.macos.Error } {
+        state.with_mutex { mut s =>
+            s.login_set_calls += 1u64
+            match operation {
+                .Enable => s.login_status = .Enabled
+                .Disable => s.login_status = .Disabled
+                .Toggle => {
+                    s.login_status = if s.login_status is .Enabled { .Disabled } else { .Enabled }
+                }
+                .OpenSettings => {}
+            }
+            s.login_status
+        }
+    }
+
+    fn snapshot(
+        _cycle: u64,
+        _outputs: spaceman.runtime.DisplayOutputs,
+    ) -> spaceman.NativeObservation fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn snapshot_unless_cancelled(
+        _cycle: u64,
+        _outputs: spaceman.runtime.DisplayOutputs,
+        _cancel: spaceman.runtime.CancelPolicy,
+    ) -> Option<spaceman.NativeObservation> fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn snapshot_in_output(
+        _cycle: u64,
+        _output: spaceman.Rect,
+    ) -> spaceman.NativeObservation fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn is_process_running(_app: spaceman.AppInstanceId) -> bool { false }
+    fn app_bundle_id(_app: spaceman.AppInstanceId) -> Option<str> { .None }
+    fn confirms_no_windows(_app: spaceman.AppInstanceId) -> bool { false }
+    fn confirms_set_aside(_window: spaceman.PhysicalWindowId) -> bool { false }
+    fn confirms_native_fullscreen(_window: spaceman.PhysicalWindowId) -> bool { false }
+    fn confirms_app_native_fullscreen(_app: spaceman.AppInstanceId) -> bool { false }
+    fn is_app_accessibility_blocked(_app: spaceman.AppInstanceId) -> bool { false }
+    fn frame(
+        _window: spaceman.PhysicalWindowId,
+    ) -> spaceman.Rect fails { spaceman.runtime.WindowAccessError } {
+        fail .Gone
+    }
+    fn window_server_frame(_window: spaceman.PhysicalWindowId) -> Option<spaceman.Rect> { .None }
+    fn modal_window_frame(
+        _window: spaceman.PhysicalWindowId,
+    ) -> Option<(spaceman.Rect, i64)> {
+        .None
+    }
+    fn window_server_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> { .None }
+    fn onscreen_window_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> { .None }
+    fn onscreen_window_order() -> Option<Vec<u32>> { .None }
+    fn window_owners(
+        _window_ids: std.BTreeSet<u32>,
+    ) -> Option<spaceman.runtime.WindowOwners> {
+        .None
+    }
+    fn modal_window_candidates() -> Option<Vec<spaceman.runtime.ModalWindowCandidate>> { .None }
+    fn windows_at_point(_point: (i32, i32)) -> Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> {
+        []
+    }
+    fn is_rescuable_offscreen_window(
+        _window: spaceman.PhysicalWindowId,
+    ) -> bool fails { spaceman.runtime.WindowAccessError } {
+        fail .Gone
+    }
+    fn window_rule_probe(
+        _window: spaceman.PhysicalWindowId,
+    ) -> Option<spaceman.runtime.WindowRuleProbe> {
+        .None
+    }
+    fn focused_window() -> Option<spaceman.PhysicalWindowId> { .None }
+    fn frontmost_application() -> Option<spaceman.AppInstanceId> { .None }
+    fn frontmost_focus_is_desktop() -> bool { false }
+    fn mission_control_active(_outputs: spaceman.runtime.DisplayOutputs) -> bool { false }
+    fn pointer_location() -> Option<(i32, i32)> { .None }
+    fn hover_window_at(
+        _point: (i32, i32),
+        _outputs: spaceman.runtime.DisplayOutputs,
+    ) -> Option<u32> {
+        .None
+    }
+    fn mouse_down() -> bool { false }
+    fn any_mouse_button_down() -> bool { false }
+    fn pointer_modifiers() -> spaceman.InputPort.PointerModifiers {
+        spaceman.InputPort.PointerModifiers { modifiers: spaceman.Modifiers {} }
+    }
+    fn recent_input() -> Option<spaceman.runtime.RecentInput> { .None }
+
+    fn set_position(
+        _window: spaceman.PhysicalWindowId,
+        _target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome {
+        .Unavailable
+    }
+    fn set_restore_frame(
+        _window: spaceman.PhysicalWindowId,
+        _target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome {
+        .Unavailable
+    }
+    fn set_float_frame(
+        _window: spaceman.PhysicalWindowId,
+        _target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome {
+        .Unavailable
+    }
+    fn set_parked_position(
+        move permit: spaceman.runtime.ParkPermit,
+    ) -> spaceman.runtime.ApplyOutcome {
+        let _ = permit.into_write()
+        .Unavailable
+    }
+    fn apply_observed(
+        _placements: [spaceman.Placement],
+        _settings: spaceman.Settings,
+        _cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult> {
+        []
+    }
+    fn apply_managed(
+        _placements: [spaceman.Placement],
+        _settings: spaceman.Settings,
+        _cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult> {
+        []
+    }
+    fn apply_managed_during_drag(
+        _placements: [spaceman.Placement],
+        _settings: spaceman.Settings,
+        _dragged: spaceman.PhysicalWindowId,
+        _cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult> {
+        []
+    }
+    fn raise_window(_window: spaceman.PhysicalWindowId) -> bool { false }
+    fn focus_window(_window: spaceman.PhysicalWindowId) -> bool { false }
+    fn warp_pointer(_point: (i32, i32)) -> bool { false }
+    fn window_has_multiple_tabs(_window: spaceman.PhysicalWindowId) -> bool { false }
+    fn detach_tab(_window: spaceman.PhysicalWindowId) -> spaceman.runtime.TabDetachResult {
+        .SingleTabOrUnsupported
+    }
+}
+
+priv fn loop_host_test_bytes_args(items: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for item in items {
+        let bytes = std.bytes.Bytes.with_capacity(item.len())
+        bytes.push_bytes(item)
+        out.push(move bytes)
+    }
+    out
+}
+
+priv fn open_host_test_socket_dir(
+    prefix: str,
+) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let candidate = std.r#test.TempDir.with_prefix(prefix)?
+    if candidate.path().len() + 18u64 <= std.os.UNIX_PATH_MAX {
+        return candidate
+    }
+    std.r#test.TempDir.close_quiet(move candidate)
+    std.r#test.TempDir.new_in("/tmp", prefix)?
+}
+
+priv fn release_test_lock_handoff(
+    move lock_handoff: std.sync.Channel<spaceman.control.Server.Lock>,
+) needs { std.sys.Fs } {
+    let held_locks = std.sync.Channel.into_vec(move lock_handoff)
+    for lock in move held_locks {
+        spaceman.control.Server.Lock.release(move lock)
+    }
+}
+
+priv fn send_test_status_request(
+    sock: str,
+) -> std.Result<str, str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let args: [str; 1] = ["status"]
+    match try spaceman.control.send_with_timeout_at(sock, args, 2_000u64) {
+        .Ok(reply) => .Ok(reply)
+        .Err(error) => .Err(error.to_str())
+    }
+}
+
+priv fn send_test_quit_request(
+    sock: str,
+) -> std.Result<str, str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let args: [str; 1] = ["quit"]
+    match try spaceman.control.send_with_timeout_at(sock, args, 2_000u64) {
+        .Ok(reply) => .Ok(reply)
+        .Err(error) => .Err(error.to_str())
+    }
+}
+
+priv fn run_test_worker_once(
+    paths: AgentPaths,
+    config_stamp: Option<std.time.Timestamp>,
+    move queued: Vec<spaceman.runtime.WorkerCommand>,
+) -> (Vec<spaceman.runtime.WorkerResult>, bool, u64) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+} {
+    let (writer, runner) = StateWriter.new("")
+    let log_path = paths.agent_log.clone()
+    let backend_paths = paths.clone()
+    let init = WorkerInit {
+        paths: paths.clone()
+        scope: .Both
+        parked: std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+        config: spaceman.config.Config.default()
+        config_stamp
+        workspace_state: .None
+        window_memory: spaceman.WindowMemory.default()
+        initial_outputs: .None
+        build_version: VERSION
+        pid: 1234u32
+    }
+    let cmd_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerCommand>()
+    let cmd_tx = cmd_rx.sink()
+    for item in move queued {
+        match cmd_tx.send(move item) {
+            .Ok(()) | .Err(_) => {}
+        }
+    }
+    cmd_tx.close()
+    let res_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerResult>()
+    let res_tx = res_rx.sink()
+    let toast_rx = std.sync.Channel.unbounded<spaceman.runtime.UiHudEvent.Toast>()
+    let toast_tx = toast_rx.sink()
+    let ready = std.sync.Shared.new_atomic<bool>(false)
+    let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(host_platform_spy_state_new())
+    let platform_for_layer = platform_spy.share()
+
+    provide {
+        Platform.HostTestSpy(move platform_for_layer),
+        Log.AgentFile(move log_path),
+    } {
+        scope {
+            let writer_task = fork { run_state_writer(runner) }
+            provide { Backend.Live(move backend_paths, move writer) } {
+                run_worker_loop(move init, cmd_rx, res_tx, toast_tx, ready)
+            }
+            std.tasks.Task.join_ok(move writer_task)
+        }
+    }
+
+    let results = std.sync.Channel.into_vec(move res_rx)
+    let was_ready = ready.with { flag => flag.load(.Acquire) }
+    let wakes = platform_spy.with_mutex { s => s.wake_calls }
+    std.sync.Sink.release(move cmd_tx)
+    std.sync.Channel.release(move cmd_rx)
+    std.sync.Sink.release(move res_tx)
+    std.sync.Sink.release(move toast_tx)
+    std.sync.Channel.release(move toast_rx)
+    std.sync.Shared.release_atomic(move ready)
+    std.sync.Shared.release_mutex(move platform_spy)
+    StateWriter.release_runner(move runner)
+    (move results, was_ready, wakes)
+}
+
+test "parse_launch_args_handles_help_version_urls_preview_and_errors" {
+    assert parse_launch_args(loop_host_test_bytes_args(["-h"]).view_of()) is .Help
+    assert parse_launch_args(loop_host_test_bytes_args(["--help"]).view_of()) is .Help
+    assert parse_launch_args(loop_host_test_bytes_args(["-V"]).view_of()) is .Version
+    assert parse_launch_args(loop_host_test_bytes_args(["--version"]).view_of()) is .Version
+
+    let empty: Vec<std.bytes.Bytes> = []
+    let empty_mode = parse_launch_args(empty.view_of())
+    assert empty_mode is .Run { urls } && urls.is_empty()
+
+    // Unknown LaunchServices / AppKit flags are ignored while URLs preserve order.
+    let mixed = loop_host_test_bytes_args([
+        "-psn_0_12345",
+        "spaceman://settings",
+        "-NSDocumentRevisionsDebugMode",
+        "YES",
+        "spaceman-dev://settings/labs",
+    ])
+    let .Run { urls } = parse_launch_args(mixed.view_of()) else {
+        assert false
+        return
+    }
+    assert urls == ["spaceman://settings", "spaceman-dev://settings/labs"]
+
+    // Preview defaults to scale 2 and accepts 1..=4.
+    let default_preview = loop_host_test_bytes_args(["--render-preview", "all", "--out", "/tmp/out"])
+    let .Preview { options: default_options } = parse_launch_args(default_preview.view_of()) else {
+        assert false
+        return
+    }
+    assert default_options.scene == "all"
+    assert default_options.out == "/tmp/out"
+    assert default_options.scale == 2u32
+
+    let scaled_low = loop_host_test_bytes_args([
+        "--render-preview",
+        "hud",
+        "--out",
+        "/tmp/hud.png",
+        "--scale",
+        "1",
+    ])
+    assert parse_launch_args(scaled_low.view_of()) is .Preview { options } && options.scale == 1u32
+
+    let scaled_high = loop_host_test_bytes_args([
+        "--scale",
+        "4",
+        "--out",
+        "/tmp/hud.png",
+        "--render-preview",
+        "hud",
+    ])
+    assert parse_launch_args(scaled_high.view_of()) is .Preview { options } && options.scale == 4u32
+
+    // Invalid preview and scale combinations fail with `.Invalid`.
+    assert parse_launch_args(loop_host_test_bytes_args(["--render-preview"]).view_of()) is .Invalid
+    assert parse_launch_args(loop_host_test_bytes_args(["--out"]).view_of()) is .Invalid
+    assert parse_launch_args(loop_host_test_bytes_args(["--scale"]).view_of()) is .Invalid
+    assert parse_launch_args(loop_host_test_bytes_args(["--scale", "0"]).view_of()) is .Invalid
+    assert parse_launch_args(loop_host_test_bytes_args(["--scale", "5"]).view_of()) is .Invalid
+    assert parse_launch_args(loop_host_test_bytes_args(["--scale", "two"]).view_of()) is .Invalid
+    assert parse_launch_args(
+        loop_host_test_bytes_args(["--render-preview", "all"]).view_of(),
+    ) is .Invalid
+    assert parse_launch_args(
+        loop_host_test_bytes_args(["--out", "/tmp/only-out"]).view_of(),
+    ) is .Invalid
+
+    // Watchdog flag routes directly to `CommandTab.parse_watchdog_args`.
+    let watchdog_ok = loop_host_test_bytes_args([
+        spaceman.macos.COMMAND_TAB_WATCHDOG_FLAG,
+        "/tmp/command-tab.json",
+    ])
+    assert parse_launch_args(watchdog_ok.view_of()) is .SymbolicHotkeyWatchdog
+    let watchdog_bad = loop_host_test_bytes_args([spaceman.macos.COMMAND_TAB_WATCHDOG_FLAG])
+    assert parse_launch_args(watchdog_bad.view_of()) is .Invalid
+
+    // Invalid UTF-8 argument is rejected.
+    let bad = std.bytes.Bytes.with_capacity(2u64)
+    bad.push_byte(0xFFu8)
+    bad.push_byte(0xFEu8)
+    let bad_args: Vec<std.bytes.Bytes> = [move bad]
+    assert parse_launch_args(bad_args.view_of()) is .Invalid { message }
+        && message == "invalid UTF-8 argument"
+}
+
+test "parse_agent_deep_link_normalizes_dev_scheme_and_rejects_invalid" {
+    let release_link = parse_agent_deep_link("spaceman://settings/labs")?
+    assert release_link.resolve().pane == .Some(.Labs)
+
+    let dev_link = parse_agent_deep_link("spaceman-dev://settings/shortcuts")?
+    assert dev_link.canonical_url() == "spaceman://settings/shortcuts"
+    assert dev_link.resolve().pane == .Some(.Shortcuts)
+
+    let mixed_case = parse_agent_deep_link("SPACEMAN-DEV://settings/general/hud")?
+    let target = mixed_case.resolve()
+    assert target.pane == .Some(.General)
+    assert target.highlight_feature == .Some("hud")
+
+    assert (try parse_agent_deep_link("https://example.com/settings")).is_err()
+    assert (try parse_agent_deep_link("not-a-url")).is_err()
+    assert (try parse_agent_deep_link("spaceman-dev://")).is_err()
+}
+
+test "compute_hotkey_workspaces_filters_by_scope_and_deduplicates_named" {
+    let default_config = spaceman.config.Config.default()
+    let default_both = compute_hotkey_workspaces(.Both, default_config, .None)
+    assert default_both == spaceman.WorkspaceId.numbered()
+
+    let source = "version = 1\n\n[[workspaces]]\nworkspace = \"M\"\nmonitor = \"secondary\"\n\n[[workspaces]]\nworkspace = \"G\"\nmonitor = \"main\"\n"
+    let config = spaceman.config.Config.parse(source)?
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws6 = spaceman.WorkspaceId.six()
+    let ws_g = spaceman.WorkspaceId.named('G')?
+    let ws_m = spaceman.WorkspaceId.named('M')?
+    let ws_r = spaceman.WorkspaceId.named('R')?
+
+    let saved = spaceman.WorkspaceState.default()
+    saved.active.push((.Main, ws_r))
+    saved.previous.push((.Secondary, ws_m))
+
+    let both = compute_hotkey_workspaces(.Both, config, .Some(saved.clone()))
+    assert both.len() == 13u64
+    assert both.contains(ws_g)
+    assert both.contains(ws_m)
+    assert both.contains(ws_r)
+
+    let main_only = compute_hotkey_workspaces(.Main, config, .Some(saved.clone()))
+    assert main_only.contains(ws1)
+    assert main_only.contains(ws_g)
+    assert main_only.contains(ws_r)
+    assert !main_only.contains(ws6)
+    assert !main_only.contains(ws_m)
+
+    let secondary_only = compute_hotkey_workspaces(.Secondary, config, .Some(saved))
+    assert secondary_only.contains(ws6)
+    assert secondary_only.contains(ws_m)
+    assert !secondary_only.contains(ws1)
+    assert !secondary_only.contains(ws_g)
+    assert !secondary_only.contains(ws_r)
+}
+
+test "publish_channel_tracks_first_failure_per_streak_independently" {
+    let channels: [PublishChannel; 6] = [
+        .WorkspaceNotification,
+        .WindowOverlay,
+        .Switcher,
+        .DragOutline,
+        .GhostOverlay,
+        .FocusCues,
+    ]
+    let failures = PublishFailures {}
+    for channel in channels {
+        assert mark_publish_failure(mut failures, channel)
+        assert !mark_publish_failure(mut failures, channel)
+    }
+    clear_publish_failure(mut failures, .DragOutline)
+    assert mark_publish_failure(mut failures, .DragOutline)
+    assert !mark_publish_failure(mut failures, .WindowOverlay)
+    assert !mark_publish_failure(mut failures, .FocusCues)
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-lh-pub")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        let now = std.time.Instant { ns: 1_000_000_000u64 }
+        let state = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(now))
+        let host_spy = std.sync.Shared.new_mutex<HostTestSpyState>(host_test_spy_state_new())
+        let host_for_layer = host_spy.share()
+        let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+            host_platform_spy_state_new(),
+        )
+
+        provide {
+            Host.TestSpy(move host_for_layer),
+            Platform.HostTestSpy(move platform_spy),
+        } {
+            record_publish_outcome(
+                state,
+                paths.agent_log,
+                .WorkspaceNotification,
+                .Err(spaceman.macos.Error.unsupported()),
+            )
+            record_publish_outcome(
+                state,
+                paths.agent_log,
+                .WorkspaceNotification,
+                .Err(spaceman.macos.Error.unsupported()),
+            )
+            record_publish_outcome(
+                state,
+                paths.agent_log,
+                .Switcher,
+                .Err(spaceman.macos.Error.unsupported()),
+            )
+            record_publish_outcome(state, paths.agent_log, .WorkspaceNotification, .Ok(()))
+            record_publish_outcome(
+                state,
+                paths.agent_log,
+                .WorkspaceNotification,
+                .Err(spaceman.macos.Error.unsupported()),
+            )
+
+            // `publish_window_overlay_to_host` logs once per failure streak and skips duplicate
+            // `News` once applied.
+            host_spy.with_mutex { mut s => s.fail_overlay = true }
+            publish_window_overlay_to_host(state, paths.agent_log, .Hide)
+            publish_window_overlay_to_host(state, paths.agent_log, .Hide)
+            host_spy.with_mutex { mut s => s.fail_overlay = false }
+            publish_window_overlay_to_host(state, paths.agent_log, .Hide)
+            publish_window_overlay_to_host(state, paths.agent_log, .Hide)
+        }
+
+        let overlay_calls = host_spy.with_mutex { s => s.overlay_calls }
+        assert overlay_calls == 3u64
+        let logged = test_read_text(paths.agent_log) ?? ""
+        assert count_lines_containing(logged, "workspace notification unavailable:") == 2u64
+        assert count_lines_containing(logged, "command tab switcher unavailable:") == 1u64
+        assert count_lines_containing(logged, "window overlay unavailable:") == 1u64
+
+        std.sync.Shared.release_mutex(move host_spy)
+        std.sync.Shared.release_mutex(move state)
+    }
+}
+
+test "update_status_item_applies_only_when_changed" {
+    let now = std.time.Instant { ns: 1_000_000_000u64 }
+    let state = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(now))
+    let host_spy = std.sync.Shared.new_mutex<HostTestSpyState>(host_test_spy_state_new())
+    let host_for_layer = host_spy.share()
+
+    provide { Host.TestSpy(move host_for_layer) } {
+        let unchanged = update_status_item(state, { mut _snapshot: spaceman.macos.StatusItem.Snapshot =>
+            false
+        })
+        assert !unchanged
+        assert (host_spy.with_mutex { s => s.status_calls }) == 0u64
+
+        let changed = update_status_item(state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+            snapshot.status_line = .Some("Paused")
+            true
+        })
+        assert changed
+        let (calls, line) = host_spy.with_mutex { s =>
+            let current: Option<str> = match s.last_status {
+                .Some(snap) => snap.status_line.clone()
+                .None => .None
+            }
+            (s.status_calls, current)
+        }
+        assert calls == 1u64
+        assert line == .Some("Paused")
+        assert (state.with_mutex { s => s.status.status_line.clone() }) == .Some("Paused")
+    }
+
+    std.sync.Shared.release_mutex(move host_spy)
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "run_control_task_forwards_requests_cancels_menus_and_hands_off_lock" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = open_host_test_socket_dir("sm-lh-ctl")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), spaceman.control.SOCKET_FILE)
+        let server = spaceman.control.Server.listen_at(sock)?
+        let waker = match try server.waker() {
+            .Ok(handle) => handle
+            .Err(error) => {
+                spaceman.control.Server.shutdown(move server)
+                fail error
+            }
+        }
+
+        let req_rx = std.sync.Channel.unbounded<spaceman.runtime.ControlRequest>()
+        let reply_rx = std.sync.Channel.unbounded<ControlReply>()
+        let reply_tx = reply_rx.sink()
+        let ready = std.sync.Shared.new_atomic<bool>(false)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        let done = std.sync.Shared.new_atomic<bool>(false)
+        let lock_handoff = std.sync.Channel.new<spaceman.control.Server.Lock>(1u64)
+        let control_handoff = ControlTaskHandles.into_handoff(ControlTaskHandles {
+            server: move server
+            pump: ControlPumpHandles {
+                requests: req_rx.sink()
+                replies: move reply_rx
+                has_subscribers: std.sync.Shared.new_atomic<bool>(false)
+                ready: ready.share()
+                stop: stop.share()
+                log_path: ""
+            }
+            done: done.share()
+        })
+        let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+            host_platform_spy_state_new(),
+        )
+        let platform_for_layer = platform_spy.share()
+        let timeout_ns = 2_000u64 * AGENT_NANOS_PER_MILLI
+
+        let (status_reply, quit_reply, was_ready) = provide {
+            Platform.HostTestSpy(move platform_for_layer),
+        } {
+            scope {
+                let server_task = fork { run_control_task(control_handoff, lock_handoff) }
+
+                let status_client = fork { send_test_status_request(sock) }
+                let got_status: std.Result<str, str> = match req_rx.recv_timeout(timeout_ns) {
+                    .Ok(status_req) => {
+                        assert status_req.command == .Status
+                        match reply_tx.send(.Response {
+                            id: status_req.id
+                            response: .Ok("healthy")
+                        }) {
+                            .Ok(()) | .Err(_) => {}
+                        }
+                        waker.wake()
+                        std.tasks.Task.join_ok(move status_client)
+                    }
+                    .Err(_) => {
+                        stop.with { flag => flag.store(true, .Release) }
+                        waker.wake()
+                        let _ = std.tasks.Task.join_ok(move status_client)
+                        .Err("missing status")
+                    }
+                }
+                let saw_ready = ready.with { flag => flag.load(.Acquire) }
+
+                let got_quit: std.Result<str, str> = if got_status.is_ok() {
+                    let quit_client = fork { send_test_quit_request(sock) }
+                    match req_rx.recv_timeout(timeout_ns) {
+                        .Ok(quit_req) => {
+                            assert quit_req.command == .Quit
+                            match reply_tx.send(.Response {
+                                id: quit_req.id
+                                response: .Ok("bye")
+                            }) {
+                                .Ok(()) | .Err(_) => {}
+                            }
+                            waker.wake()
+                            std.tasks.Task.join_ok(move quit_client)
+                        }
+                        .Err(_) => {
+                            stop.with { flag => flag.store(true, .Release) }
+                            waker.wake()
+                            let _ = std.tasks.Task.join_ok(move quit_client)
+                            .Err("missing quit")
+                        }
+                    }
+                } else {
+                    .Err("skipped quit")
+                }
+
+                stop.with { flag => flag.store(true, .Release) }
+                waker.wake()
+                reply_tx.close()
+                std.tasks.Task.join_ok(move server_task)
+                (got_status, got_quit, saw_ready)
+            }
+        }
+
+        assert status_reply == .Ok("healthy")
+        assert was_ready
+        assert quit_reply == .Ok("bye")
+        assert (done.with { flag => flag.load(.Acquire) })
+        let (wakes, cancels) = platform_spy.with_mutex { s => (s.wake_calls, s.cancel_menu_calls) }
+        assert wakes >= 2u64
+        assert cancels == 1u64
+
+        // `control.lock` stays held inside `lock_handoff` after `run_control_task` exits.
+        let while_held = try spaceman.control.Server.listen_at(sock)
+        match move while_held {
+            .Ok(unexpected) => {
+                spaceman.control.Server.shutdown(move unexpected)
+                assert false
+            }
+            .Err(_) => {}
+        }
+
+        release_test_lock_handoff(move lock_handoff)
+        ControlTaskHandles.release_handoff(move control_handoff)
+        std.sync.Channel.release(move req_rx)
+        std.sync.Sink.release(move reply_tx)
+        std.sys.Waker.release(move waker)
+        std.sync.Shared.release_atomic(move ready)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_atomic(move done)
+        std.sync.Shared.release_mutex(move platform_spy)
+
+        // Once the handed-off lock is released, a new server can bind the socket path.
+        let rebound = spaceman.control.Server.listen_at(sock)?
+        spaceman.control.Server.shutdown(move rebound)
+    }
+}
+
+test "pump_control_server_sets_subscriber_flag_before_queueing_subscribe" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = open_host_test_socket_dir("sm-lh-sub")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), spaceman.control.SOCKET_FILE)
+        let server = spaceman.control.Server.listen_at(sock)?
+        let waker = match try server.waker() {
+            .Ok(handle) => handle
+            .Err(error) => {
+                spaceman.control.Server.shutdown(move server)
+                fail error
+            }
+        }
+
+        let req_rx = std.sync.Channel.unbounded<spaceman.runtime.ControlRequest>()
+        let reply_rx = std.sync.Channel.unbounded<ControlReply>()
+        let reply_tx = reply_rx.sink()
+        let has_subscribers = std.sync.Shared.new_atomic<bool>(false)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        let lock_handoff = std.sync.Channel.new<spaceman.control.Server.Lock>(1u64)
+        let control_handoff = ControlTaskHandles.into_handoff(ControlTaskHandles {
+            server: move server
+            pump: ControlPumpHandles {
+                requests: req_rx.sink()
+                replies: move reply_rx
+                has_subscribers: has_subscribers.share()
+                ready: std.sync.Shared.new_atomic<bool>(false)
+                stop: stop.share()
+                log_path: ""
+            }
+            done: std.sync.Shared.new_atomic<bool>(false)
+        })
+        let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+            host_platform_spy_state_new(),
+        )
+        let timeout_ns = 2_000u64 * AGENT_NANOS_PER_MILLI
+
+        provide { Platform.HostTestSpy(move platform_spy) } {
+            scope {
+                let server_task = fork { run_control_task(control_handoff, lock_handoff) }
+                let sub_result = try spaceman.control.subscribe_at(sock, 2_000u64)
+                match move sub_result {
+                    .Ok(sub) => {
+                        let got_req = req_rx.recv_timeout(timeout_ns)
+                        let flag_on_recv = has_subscribers.with { flag => flag.load(.Acquire) }
+                        assert got_req is .Ok(req) && req.command == .Subscribe
+                        assert flag_on_recv
+
+                        match reply_tx.send(.State { json: "{\"ok\":true}" }) {
+                            .Ok(()) | .Err(_) => {}
+                        }
+                        waker.wake()
+                        let line = try sub.next_line(.Some(2_000u64))
+                        assert line == .Ok(.Some("{\"ok\":true}"))
+                        spaceman.control.Subscription.close(move sub)
+                    }
+                    .Err(_) => assert false
+                }
+
+                stop.with { flag => flag.store(true, .Release) }
+                waker.wake()
+                reply_tx.close()
+                std.tasks.Task.join_ok(move server_task)
+            }
+        }
+
+        assert !(has_subscribers.with { flag => flag.load(.Acquire) })
+        release_test_lock_handoff(move lock_handoff)
+        ControlTaskHandles.release_handoff(move control_handoff)
+        std.sync.Channel.release(move req_rx)
+        std.sync.Sink.release(move reply_tx)
+        std.sys.Waker.release(move waker)
+        std.sync.Shared.release_atomic(move has_subscribers)
+        std.sync.Shared.release_atomic(move stop)
+    }
+}
+
+test "run_worker_loop_reloads_config_skips_session_lock_and_forwards_undo_toast" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-lh-worker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        assert test_write_text(paths.config, "version = 1\n[settings]\nhud = false\n")
+
+        // `.NoteSessionLocked` alone must not trigger a config reload.
+        let lock_at = std.time.Instant { ns: 5_000_000u64 }
+        let (lock_results, lock_ready, lock_wakes) = run_test_worker_once(
+            paths,
+            .None,
+            [.NoteSessionLocked { at: lock_at }],
+        )
+        assert lock_results.len() == 1u64
+        assert lock_results[0] is .SessionLockNoted
+        assert lock_ready
+        assert lock_wakes == 1u64
+        let after_lock = test_read_text(paths.agent_log) ?? ""
+        assert count_lines_containing(after_lock, "reloaded config") == 0u64
+
+        // A subsequent non-lock command reloads the changed config and stops cleanly on `.Stop`.
+        let (state_results, state_ready, state_wakes) = run_test_worker_once(
+            paths,
+            .None,
+            [.State { outputs: .None }, .Stop],
+        )
+        assert state_results.len() == 1u64
+        assert state_results[0] is .State
+        assert state_ready
+        assert state_wakes == 1u64
+        let after_reload = test_read_text(paths.agent_log) ?? ""
+        assert count_lines_containing(after_reload, "reloaded config") == 1u64
+
+        // Invalid config keeps the previous config and logs the error without aborting.
+        assert test_write_text(paths.config, "not valid toml [[[\n")
+        let (bad_results, _, _) = run_test_worker_once(
+            paths,
+            .None,
+            [.State { outputs: .None }, .Stop],
+        )
+        assert bad_results.len() == 1u64
+        let after_bad = test_read_text(paths.agent_log) ?? ""
+        assert count_lines_containing(after_bad, "kept the previous config:") == 1u64
+
+        // Undo-kept toast forwarding ignores `.None` and `0`, and wakes main when non-zero.
+        let toast_rx = std.sync.Channel.unbounded<spaceman.runtime.UiHudEvent.Toast>()
+        let toast_tx = toast_rx.sink()
+        let spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(host_platform_spy_state_new())
+        let spy_for_layer = spy.share()
+        provide { Platform.HostTestSpy(move spy_for_layer) } {
+            forward_undo_kept_toast(.None, toast_tx)
+            forward_undo_kept_toast(.Some(0u64), toast_tx)
+            forward_undo_kept_toast(.Some(2u64), toast_tx)
+        }
+        let toasts = std.sync.Channel.into_vec(move toast_rx)
+        assert toasts.len() == 1u64
+        assert toasts[0] == spaceman.runtime.UiHudEvent.Toast.paused(
+            "2 windows kept their tiled size",
+        )
+        assert (spy.with_mutex { s => s.wake_calls }) == 1u64
+        std.sync.Sink.release(move toast_tx)
+        std.sync.Shared.release_mutex(move spy)
+    }
+}
+
+test "run_probe_loop_batches_queued_login_requests_and_reads_changed_config" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-lh-probe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let config_path = std.path.join(tmp.path(), "config.toml")
+        assert test_write_text(config_path, "version = 1\n[settings]\nhud_style = \"layouts\"\n")
+
+        let init = ProbeInit {
+            config_path
+            config_stamp: .None
+            settings: spaceman.runtime.SettingsSnapshot.from_config(spaceman.config.Config.default())
+            launch_status: .Ok(.Disabled)
+            started_at: monotonic_now()
+        }
+        let req_rx = std.sync.Channel.unbounded<spaceman.runtime.LoginRequest>()
+        let req_tx = req_rx.sink()
+        match req_tx.send(.Refresh) { .Ok(()) | .Err(_) => {} }
+        match req_tx.send(.Refresh) { .Ok(()) | .Err(_) => {} }
+        match req_tx.send(.Set { state: .On }) { .Ok(()) | .Err(_) => {} }
+        req_tx.close()
+
+        let res_rx = std.sync.Channel.unbounded<ProbeOutput>()
+        let res_tx = res_rx.sink()
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        let spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(host_platform_spy_state_new())
+        let spy_for_layer = spy.share()
+
+        provide { Platform.HostTestSpy(move spy_for_layer) } {
+            run_probe_loop(move init, req_rx, res_tx, stop)
+        }
+
+        let outputs = std.sync.Channel.into_vec(move res_rx)
+        assert outputs.len() == 1u64
+        assert outputs[0].handled_login_requests == 3u64
+        assert outputs[0].hud_style == .Some(.Layouts)
+        assert outputs[0].hud_position.is_some()
+        match outputs[0].probe {
+            .Some(probe) => {
+                assert probe.launch_at_login == .Some(.Ok(.Enabled))
+                assert probe.login_change_requested
+            }
+            .None => assert false
+        }
+
+        let (set_calls, status_calls, wakes) = spy.with_mutex { s =>
+            (s.login_set_calls, s.login_status_calls, s.wake_calls)
+        }
+        assert set_calls == 1u64
+        assert status_calls == 0u64
+        assert wakes == 1u64
+
+        std.sync.Sink.release(move req_tx)
+        std.sync.Channel.release(move req_rx)
+        std.sync.Sink.release(move res_tx)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_mutex(move spy)
+    }
+}
+
+test "input_port_live_menu_line_listen_and_error_mapping" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-lh-input")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        let log_path = paths.agent_log.clone()
+        let now = std.time.Instant { ns: 1_000_000_000u64 }
+        let state = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(now))
+        let state_for_layer = state.share()
+        let host_spy = std.sync.Shared.new_mutex<HostTestSpyState>(host_test_spy_state_new())
+        let host_for_layer = host_spy.share()
+        let platform_init = host_platform_spy_state_new()
+        platform_init.secure_input = true
+        let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(platform_init)
+
+        provide {
+            Host.TestSpy(move host_for_layer),
+            Platform.HostTestSpy(move platform_spy),
+            InputPort.Live(move paths, move state_for_layer),
+        } {
+            // `menu_line` deduplicates identical values through `update_status_item`.
+            spaceman.InputPort.menu_line(.Some("Secure Input active"))
+            spaceman.InputPort.menu_line(.Some("Secure Input active"))
+            assert (host_spy.with_mutex { s => s.status_calls }) == 1u64
+            assert (state.with_mutex { s => s.status.secure_input_line.clone() })
+                == .Some("Secure Input active")
+
+            spaceman.InputPort.menu_line(.None)
+            assert (host_spy.with_mutex { s => s.status_calls }) == 2u64
+            assert (state.with_mutex { s => s.status.secure_input_line.is_none() })
+
+            // `listen` logs failure without latching, then latches once installed.
+            host_spy.with_mutex { mut s => s.fail_key_tap = true }
+            spaceman.InputPort.listen()
+            assert !(state.with_mutex { s => s.key_tap_installed })
+            host_spy.with_mutex { mut s => s.fail_key_tap = false }
+            spaceman.InputPort.listen()
+            spaceman.InputPort.listen()
+            assert (state.with_mutex { s => s.key_tap_installed })
+            assert (host_spy.with_mutex { s => s.key_tap_calls }) == 2u64
+
+            // Non-macOS queries and error mapping.
+            assert spaceman.InputPort.secure_input()
+            assert spaceman.InputPort.secure_input_holder().is_none()
+            let _ = spaceman.InputPort.modifiers()
+            let empty_ws: Vec<spaceman.WorkspaceId> = []
+            let plan_err = (try spaceman.InputPort.plan(
+                empty_ws.view_of(),
+                spaceman.Shortcuts.default(),
+            )).err()
+            assert plan_err is .Some(err) && err.kind is .Plan
+            let layout_err = (try spaceman.InputPort.layout()).err()
+            assert layout_err is .Some(err) && err.kind is .Layout
+
+            spaceman.InputPort.log("input port ready")
+            spaceman.InputPort.toast("Paused")
+            assert (host_spy.with_mutex { s => s.hud_calls }) == 1u64
+        }
+
+        let logged = test_read_text(log_path) ?? ""
+        assert count_lines_containing(logged, "hotkey delivery check unavailable:") == 1u64
+        assert count_lines_containing(logged, "input port ready") == 1u64
+
+        std.sync.Shared.release_mutex(move host_spy)
+        std.sync.Shared.release_mutex(move state)
+    }
+}

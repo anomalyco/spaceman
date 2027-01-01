@@ -1,0 +1,589 @@
+/// Pure `Updater.Core` state machine for the two-slot updater coordinator (zero effects).
+namespace spaceman_agent
+
+/// Target channel and archive SHA-256 of a channel switch the user explicitly confirmed.
+@derive(Eq, Show)
+priv struct Updater.ConfirmedSwitch {
+    priv channel: Updater.Channel
+    priv sha256: str
+}
+
+/// Discardable state machine for the two-slot updater coordinator.
+pub struct Updater.Core {
+    priv eligibility: Updater.Eligibility
+    priv selected_channel: Option<Updater.Channel>
+    priv phase: Updater.Phase
+    priv staged: Option<Updater.StagedMeta>
+    priv confirmed_switch: Option<Updater.ConfirmedSwitch>
+    priv rejected_sha: Option<str>
+    priv rejected_message: Option<str>
+    priv show_rejection: bool
+    priv revision: u64
+    priv next_check: std.time.Instant
+    priv failures: u32
+    priv check_requested: bool
+    priv active_kind: Updater.ActiveKind
+    priv active_channel: Option<Updater.Channel>
+    priv active_cleanup: bool
+    priv active_started_at: std.time.Instant
+    priv last_poll_at: std.time.Instant
+    priv last_staged_poll_at: std.time.Instant
+    priv out_buffer: std.bytes.Bytes
+    priv err_buffer: std.bytes.Bytes
+    priv cleanup_done: bool
+    priv stop: bool
+}
+
+pub fn Updater.Core.new(
+    move eligibility: Updater.Eligibility,
+    started_at: std.time.Instant,
+) -> Updater.Core {
+    let selected_channel: Option<Updater.Channel> = match eligibility {
+        .Enabled { channel, .. } => .Some(channel)
+        .Disabled => .None
+    }
+    Updater.Core {
+        eligibility: move eligibility
+        selected_channel
+        phase: .Idle
+        staged: .None
+        confirmed_switch: .None
+        rejected_sha: .None
+        rejected_message: .None
+        show_rejection: false
+        revision: 0u64
+        next_check: spaceman.instant_add(
+            started_at,
+            spaceman.duration_from_secs(UPDATER_STARTUP_DELAY_SECS),
+        )
+        failures: 0u32
+        check_requested: false
+        active_kind: .Idle
+        active_channel: .None
+        active_cleanup: false
+        active_started_at: started_at
+        last_poll_at: started_at
+        last_staged_poll_at: started_at
+        out_buffer: std.bytes.Bytes.new()
+        err_buffer: std.bytes.Bytes.new()
+        cleanup_done: false
+        stop: false
+    }
+}
+
+pub fn Updater.Core.is_live(core: Updater.Core) -> bool {
+    !core.stop
+        && (core.eligibility is .Enabled)
+        && !(core.phase is .Installed)
+        && !(core.phase is .NeedsReopen)
+}
+
+pub fn Updater.Core.is_ready(core: Updater.Core) -> bool {
+    if !core.is_live() {
+        return false
+    }
+    match core.staged {
+        .Some(meta) => core.selected_channel == .Some(meta.channel)
+        .None => false
+    }
+}
+
+/// Projects `Updater.Core` to `UiUpdateStatus`, matching oracle `Core::status` (preserving
+/// `.Ready` while a background re-check or newer download runs).
+pub fn Updater.Core.status(core: Updater.Core) -> spaceman.runtime.UiUpdateStatus {
+    if core.eligibility is .Disabled { status } {
+        return status.clone()
+    }
+    let fallback: spaceman.runtime.UiUpdateStatus = match core.phase {
+        .Installed => return .Installing
+        .NeedsReopen { version } => return .NeedsReopen { version: version.clone() }
+        .Switch { channel, version, .. } => return .Switch {
+            channel: channel.to_str()
+            version: version.clone()
+        }
+        .Download { version, .. } => return .Download { version: version.clone() }
+        .Idle => .Idle
+        .Checking => .Checking
+        .UpToDate => .UpToDate
+        .Downloading => .Downloading
+        .Failed => .Failed
+    }
+    if core.staged is .Some(meta) && core.selected_channel == .Some(meta.channel) {
+        return .Ready { version: meta.version.clone() }
+    }
+    fallback
+}
+
+/// Returns the deterministic rejection reason while `status()` is `.Failed`.
+pub fn Updater.Core.detail(core: Updater.Core) -> Option<str> {
+    if (core.status() is .Failed) && core.show_rejection {
+        core.rejected_message.clone()
+    } else {
+        .None
+    }
+}
+
+/// Returns the archive SHA-256 of the `Switch` offer currently displayed, if any.
+pub fn Updater.Core.switch_sha256(core: Updater.Core) -> Option<str> {
+    if core.eligibility is .Disabled {
+        return .None
+    }
+    match core.phase {
+        .Switch { sha256, .. } => .Some(sha256.clone())
+        _ => .None
+    }
+}
+
+priv fn Updater.Core.clear_rejection(mut core: Updater.Core) {
+    core.rejected_sha = .None
+    core.rejected_message = .None
+    core.show_rejection = false
+}
+
+priv fn updater_core_bump_if_changed(
+    mut core: Updater.Core,
+    before: spaceman.runtime.UiUpdateStatus,
+) -> bool {
+    if core.status() != before {
+        core.revision = std.u64.wrapping_add(core.revision, 1u64)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Updater.Core.schedule_next_ok(mut core: Updater.Core, now: std.time.Instant) {
+    core.failures = 0u32
+    if core.eligibility is .Enabled { channel, .. } {
+        let target = core.selected_channel ?? channel
+        core.next_check = spaceman.instant_add(
+            now,
+            spaceman.duration_from_secs(target.check_interval_secs()),
+        )
+    }
+}
+
+priv fn Updater.Core.schedule_next_retry(mut core: Updater.Core, now: std.time.Instant) {
+    if core.failures < std.u32.MAX {
+        core.failures = core.failures + 1u32
+    }
+    if core.eligibility is .Enabled { channel, .. } {
+        let target = core.selected_channel ?? channel
+        let delay = updater_retry_delay_secs(core.failures, target)
+        core.next_check = spaceman.instant_add(now, spaceman.duration_from_secs(delay))
+    }
+}
+
+priv fn updater_core_clear_active(mut core: Updater.Core) {
+    core.active_kind = .Idle
+    core.active_channel = .None
+    core.active_cleanup = false
+    core.out_buffer.clear()
+    core.err_buffer.clear()
+}
+
+pub fn Updater.Core.confirmed_sha_for(
+    core: Updater.Core,
+    channel: Updater.Channel,
+) -> Option<str> {
+    match core.confirmed_switch {
+        .Some(confirmed) if confirmed.channel == channel => .Some(confirmed.sha256.clone())
+        _ => .None
+    }
+}
+
+pub fn Updater.Core.take_confirmed_sha_for(
+    mut core: Updater.Core,
+    channel: Updater.Channel,
+) -> Option<str> {
+    let taken = core.confirmed_switch.take()
+    match move taken {
+        .Some(confirmed) if confirmed.channel == channel => .Some(move confirmed.sha256)
+        _ => .None
+    }
+}
+
+/// Updates the selected target channel, dropping any staged update, pending switch confirmation,
+/// or in-flight helper belonging to another channel so an offline switch never installs a stale
+/// release.
+pub fn Updater.Core.select_channel(
+    mut core: Updater.Core,
+    channel: Updater.Channel,
+) -> Updater.ChannelChange {
+    let none = Updater.ChannelChange { changed: false, discard_staged: false, abort_active: false }
+    if !core.is_live() {
+        return none
+    }
+    let .Enabled { channel: stamped, .. } = core.eligibility else {
+        return none
+    }
+    if !stamped.allows_target(channel) {
+        return none
+    }
+    let before = core.status()
+    let before_detail = core.detail()
+    let changed = core.selected_channel != .Some(channel)
+    core.selected_channel = .Some(channel)
+    let drop_confirmed = match core.confirmed_switch {
+        .Some(confirmed) => confirmed.channel != channel
+        .None => false
+    }
+    if drop_confirmed {
+        core.confirmed_switch = .None
+    }
+    let discard_staged = match core.staged {
+        .Some(meta) => meta.channel != channel
+        .None => false
+    }
+    if discard_staged {
+        core.staged = .None
+    }
+    let abort_active = !(core.active_kind is .Idle) && core.active_channel != .Some(channel)
+    if abort_active {
+        if core.active_kind is .Stage {
+            core.cleanup_done = false
+        }
+        updater_core_clear_active(mut core)
+    }
+    if changed {
+        core.clear_rejection()
+        match core.phase {
+            .Switch | .Download | .Downloading | .Checking | .UpToDate | .Failed => {
+                core.phase = .Idle
+            }
+            _ => {}
+        }
+    }
+    if !updater_core_bump_if_changed(mut core, before) && core.detail() != before_detail {
+        core.revision = std.u64.wrapping_add(core.revision, 1u64)
+    }
+    Updater.ChannelChange { changed, discard_staged, abort_active }
+}
+
+/// Records the user's explicit confirmation for the `Switch` release currently on offer and
+/// requests an immediate check that stages it if its SHA-256 still matches.
+pub fn Updater.Core.confirm_switch(mut core: Updater.Core) -> bool {
+    if !core.is_live() {
+        return false
+    }
+    let (channel, sha256) = match core.phase {
+        .Switch { channel, sha256, .. } => (channel, sha256.clone())
+        _ => return false
+    }
+    if core.selected_channel != .Some(channel) {
+        return false
+    }
+    let before = core.status()
+    core.confirmed_switch = .Some(Updater.ConfirmedSwitch { channel, sha256 })
+    core.clear_rejection()
+    core.phase = .Checking
+    core.check_requested = true
+    if !updater_core_bump_if_changed(mut core, before) {
+        core.revision = std.u64.wrapping_add(core.revision, 1u64)
+    }
+    true
+}
+
+/// Records the user's explicit confirmation for the `Switch` release currently on offer only when
+/// its SHA-256 matches `expected_sha256`, ignoring stale or malformed confirmations.
+pub fn Updater.Core.confirm_switch_for(
+    mut core: Updater.Core,
+    expected_sha256: str,
+) -> bool {
+    if !release.is_sha256(expected_sha256) {
+        return false
+    }
+    let matches_offer = match core.phase {
+        .Switch { sha256, .. } => sha256 == expected_sha256
+        _ => false
+    }
+    if !matches_offer {
+        return false
+    }
+    core.confirm_switch()
+}
+
+pub fn Updater.Core.request_check(mut core: Updater.Core) -> bool {
+    if !core.is_live() {
+        return false
+    }
+    let before = core.status()
+    let before_detail = core.detail()
+    // Manual checks always clear a cached rejection so the user can explicitly retry.
+    core.clear_rejection()
+    core.check_requested = true
+    match core.phase {
+        .Idle | .UpToDate | .Failed | .Download | .Switch => {
+            core.phase = .Checking
+        }
+        _ => {}
+    }
+    if updater_core_bump_if_changed(mut core, before) {
+        true
+    } else if core.detail() != before_detail {
+        core.revision = std.u64.wrapping_add(core.revision, 1u64)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn Updater.Core.note_active_started(
+    mut core: Updater.Core,
+    kind: Updater.ActiveKind,
+    now: std.time.Instant,
+) {
+    core.active_kind = kind
+    core.active_channel = core.selected_channel
+    core.active_started_at = now
+    core.last_poll_at = now
+    core.out_buffer.clear()
+    core.err_buffer.clear()
+}
+
+pub fn Updater.Core.note_active_failure(mut core: Updater.Core, now: std.time.Instant) {
+    let before = core.status()
+    let before_detail = core.detail()
+    if core.active_kind is .Stage {
+        core.cleanup_done = false
+    }
+    updater_core_clear_active(mut core)
+    if core.is_live() {
+        core.show_rejection = false
+        core.phase = .Failed
+        core.schedule_next_retry(now)
+    }
+    if !updater_core_bump_if_changed(mut core, before) && core.detail() != before_detail {
+        core.revision = std.u64.wrapping_add(core.revision, 1u64)
+    }
+}
+
+/// Clears a staged bundle whose sleeping helper exited unexpectedly and queues stale-stage cleanup
+/// for the next check (`cleanup_stale_staging` independently skips any `retained-recovery` entry).
+pub fn Updater.Core.note_staged_died(mut core: Updater.Core) {
+    if core.staged.is_none() {
+        return
+    }
+    let before = core.status()
+    core.staged = .None
+    core.cleanup_done = false
+    if core.is_live() && (core.active_kind is .Idle) {
+        core.phase = .Idle
+    }
+    let _ = updater_core_bump_if_changed(mut core, before)
+}
+
+pub fn Updater.Core.note_install_failed(mut core: Updater.Core, now: std.time.Instant) {
+    let before = core.status()
+    core.staged = .None
+    core.show_rejection = false
+    core.phase = .Failed
+    core.schedule_next_retry(now)
+    if !updater_core_bump_if_changed(mut core, before) {
+        core.revision = std.u64.wrapping_add(core.revision, 1u64)
+    }
+}
+
+pub fn Updater.Core.note_installed(mut core: Updater.Core) {
+    core.staged = .None
+    core.phase = .Installed
+    core.stop = true
+    core.revision = std.u64.wrapping_add(core.revision, 1u64)
+}
+
+pub fn Updater.Core.note_needs_reopen(mut core: Updater.Core, version: str) {
+    core.staged = .None
+    core.phase = .NeedsReopen { version: version.clone() }
+    core.stop = true
+    core.revision = std.u64.wrapping_add(core.revision, 1u64)
+}
+
+/// Applies one validated event from `active_slot` and returns the required slot action.
+pub fn Updater.Core.apply_event(
+    mut core: Updater.Core,
+    move event: Updater.Event,
+    now: std.time.Instant,
+) -> Updater.Transition {
+    let before = core.status()
+    let before_detail = core.detail()
+    let before_switch_sha = core.switch_sha256()
+    let was_kind = core.active_kind
+    let was_channel = core.active_channel
+    let was_cleanup = core.active_cleanup
+    updater_core_clear_active(mut core)
+    if !core.is_live() {
+        return .Unchanged
+    }
+    let .Enabled { method, channel: stamped_channel } = core.eligibility else {
+        return .Unchanged
+    }
+    if was_channel.is_some() && was_channel != core.selected_channel {
+        return if event is .Staged { .DiscardActive } else { .Unchanged }
+    }
+    let transition: Updater.Transition = match move event {
+        .UpToDate => {
+            if was_cleanup {
+                core.cleanup_done = true
+            }
+            let had_staged = core.staged.is_some()
+            core.staged = .None
+            core.confirmed_switch = .None
+            core.clear_rejection()
+            core.phase = .UpToDate
+            core.schedule_next_ok(now)
+            if had_staged { .DiscardStaged } else { .Unchanged }
+        }
+        .Available { version, sha256, url } => {
+            if !(was_kind is .Check) {
+                core.show_rejection = false
+                core.phase = .Failed
+                core.schedule_next_retry(now)
+                .LogError { message: "unexpected AVAILABLE event from stage helper" }
+            } else {
+                if was_cleanup {
+                    core.cleanup_done = true
+                }
+                let stale_confirm = match core.confirmed_switch {
+                    .Some(confirmed) =>
+                        core.selected_channel != .Some(confirmed.channel)
+                            || confirmed.sha256 != sha256
+                    .None => false
+                }
+                if stale_confirm {
+                    core.confirmed_switch = .None
+                }
+                if (match core.rejected_sha {
+                    .Some(rejected) => rejected == sha256
+                    .None => false
+                }) {
+                    core.confirmed_switch = .None
+                    core.show_rejection = true
+                    core.phase = .Failed
+                    core.schedule_next_ok(now)
+                    .Unchanged
+                } else {
+                    core.clear_rejection()
+                    let already_staged = match core.staged {
+                        .Some(meta) =>
+                            meta.sha256 == sha256 && core.selected_channel == .Some(meta.channel)
+                        .None => false
+                    }
+                    if already_staged {
+                        core.confirmed_switch = .None
+                        core.phase = .Idle
+                        core.schedule_next_ok(now)
+                        .Unchanged
+                    } else if method is .Direct {
+                        core.phase = .Downloading
+                        .StartStage
+                    } else if is_allowed_download_url_for(url, sha256) {
+                        core.confirmed_switch = .None
+                        core.phase = .Download { version: move version, url: move url }
+                        core.schedule_next_ok(now)
+                        .Unchanged
+                    } else {
+                        core.confirmed_switch = .None
+                        core.show_rejection = false
+                        core.phase = .Failed
+                        core.schedule_next_retry(now)
+                        .LogError { message: "rejected disallowed update download URL" }
+                    }
+                }
+            }
+        }
+        .Switch { channel, version, sha256 } => {
+            if !(was_kind is .Check) {
+                core.show_rejection = false
+                core.phase = .Failed
+                core.schedule_next_retry(now)
+                .LogError { message: "unexpected SWITCH event from stage helper" }
+            } else if core.selected_channel != .Some(channel) {
+                core.show_rejection = false
+                core.phase = .Failed
+                core.schedule_next_retry(now)
+                .LogError { message: "unexpected SWITCH event for unselected channel" }
+            } else {
+                if was_cleanup {
+                    core.cleanup_done = true
+                }
+                if (match core.staged {
+                    .Some(meta) => meta.channel == channel && meta.sha256 == sha256
+                    .None => false
+                }) {
+                    core.confirmed_switch = .None
+                    core.phase = .Idle
+                    core.schedule_next_ok(now)
+                    .Unchanged
+                } else {
+                    let had_staged = core.staged.is_some()
+                    core.staged = .None
+                    core.confirmed_switch = .None
+                    core.clear_rejection()
+                    core.phase = .Switch {
+                        channel
+                        version: move version
+                        sha256: move sha256
+                    }
+                    core.schedule_next_ok(now)
+                    if had_staged { .DiscardStaged } else { .Unchanged }
+                }
+            }
+        }
+        .Staged { version, sha256, exe_sha256, stage_dir } => {
+            if !(was_kind is .Stage) || !(method is .Direct) {
+                core.show_rejection = false
+                core.phase = .Failed
+                core.schedule_next_retry(now)
+                .LogError { message: "unexpected STAGED event" }
+            } else {
+                let staged_channel = was_channel ?? (core.selected_channel ?? stamped_channel)
+                core.staged = .Some(Updater.StagedMeta {
+                    channel: staged_channel
+                    version: move version
+                    sha256: move sha256
+                    exe_sha256: move exe_sha256
+                    stage_dir: move stage_dir
+                })
+                core.confirmed_switch = .None
+                core.clear_rejection()
+                core.phase = .Idle
+                core.last_staged_poll_at = now
+                core.schedule_next_ok(now)
+                .PromoteActiveToStaged
+            }
+        }
+        .Rejected { sha256, message } => {
+            if was_kind is .Stage {
+                core.cleanup_done = false
+            }
+            core.confirmed_switch = .None
+            core.rejected_sha = .Some(move sha256)
+            core.rejected_message = .Some(message.clone())
+            core.show_rejection = true
+            core.phase = .Failed
+            core.schedule_next_ok(now)
+            .LogError { message: move message }
+        }
+        .Error { message } => {
+            if was_kind is .Stage {
+                core.cleanup_done = false
+            }
+            core.show_rejection = false
+            core.phase = .Failed
+            core.schedule_next_retry(now)
+            .LogError { message: move message }
+        }
+        .Applied | .Rollback => {
+            core.show_rejection = false
+            core.phase = .Failed
+            core.schedule_next_retry(now)
+            .LogError { message: "unexpected apply event before APPLY command" }
+        }
+    }
+    if !updater_core_bump_if_changed(mut core, before)
+        && (core.detail() != before_detail || core.switch_sha256() != before_switch_sha)
+    {
+        core.revision = std.u64.wrapping_add(core.revision, 1u64)
+    }
+    transition
+}

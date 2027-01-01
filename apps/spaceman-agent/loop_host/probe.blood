@@ -1,0 +1,250 @@
+/// Background `fork` task polling `config.toml` (1 s) and `SMAppService` Launch at Login status
+/// (30 s TTL plus immediate `LoginRequest` handling), and draining results onto `MainHostState`.
+namespace spaceman_agent
+
+priv const CONFIG_PROBE_INTERVAL_MS: u64 = 1_000
+
+priv fn read_login_status() -> std.Result<spaceman.runtime.LoginItemStatus, str> needs {
+    spaceman.macos.Platform,
+} {
+    match try spaceman.macos.Platform.login_item_status() {
+        .Ok(status) => .Ok(status)
+        .Err(error) => .Err(error.to_str())
+    }
+}
+
+priv fn apply_login_request(
+    request: spaceman.runtime.LoginRequest,
+) -> std.Result<spaceman.runtime.LoginItemStatus, str> needs { spaceman.macos.Platform } {
+    let result = match request {
+        .Refresh => try spaceman.macos.Platform.login_item_status()
+        .Toggle => try spaceman.macos.Platform.login_item_set(.Toggle)
+        .Set { state } => {
+            let op: spaceman.macos.LoginItemOperation = if state.is_on() {
+                .Enable
+            } else {
+                .Disable
+            }
+            try spaceman.macos.Platform.login_item_set(op)
+        }
+    }
+    match result {
+        .Ok(status) => .Ok(status)
+        .Err(error) => .Err(error.to_str())
+    }
+}
+
+/// Initial baseline moved into `run_probe_task` so startup does not repeat the initial
+/// `config.toml` read or `SMAppService` XPC round trip.
+pub struct ProbeInit {
+    pub config_path: str
+    pub config_stamp: Option<std.time.Timestamp>
+    pub settings: spaceman.runtime.SettingsSnapshot
+    pub launch_status: std.Result<spaceman.runtime.LoginItemStatus, str>
+    pub started_at: std.time.Instant
+}
+
+/// Output sent from `run_probe_task` back to the main thread.
+pub struct ProbeOutput {
+    pub probe: Option<spaceman.runtime.HostProbe>
+    pub hud_style: Option<spaceman.HudStyle>
+    pub hud_position: Option<spaceman.HudPosition>
+    pub handled_login_requests: u64
+}
+
+priv fn finish_probe_task(
+    results: std.sync.Sink<ProbeOutput>,
+    done: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { spaceman.macos.Platform } {
+    results.close()
+    done.with { flag =>
+        flag.store(true, .Release)
+    }
+    spaceman.macos.Platform.wake_main()
+}
+
+priv fn run_probe_loop(
+    move init: ProbeInit,
+    requests: std.sync.Channel<spaceman.runtime.LoginRequest>,
+    results: std.sync.Sink<ProbeOutput>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let ProbeInit {
+        config_path,
+        config_stamp: initial_stamp,
+        settings: initial_settings,
+        launch_status: initial_login,
+        started_at,
+    } = move init
+
+    let probe_state = spaceman.runtime.ProbeState.default()
+    let _ = probe_state.record(
+        started_at,
+        .Scheduled,
+        .None,
+        initial_stamp,
+        .Some(move initial_settings),
+        .Some(move initial_login),
+    )
+
+    let interval_ns = CONFIG_PROBE_INTERVAL_MS * AGENT_NANOS_PER_MILLI
+    loop {
+        if (stop.with { flag => flag.load(.Acquire) }) {
+            break
+        }
+        let batch: Vec<spaceman.runtime.LoginRequest> = []
+        match requests.recv_timeout(interval_ns) {
+            .Ok(first) => {
+                batch.push(first)
+                loop {
+                    let .Some(next_request) = requests.try_recv().ok() else {
+                        break
+                    }
+                    batch.push(next_request)
+                }
+            }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => break
+        }
+        if (stop.with { flag => flag.load(.Acquire) }) {
+            break
+        }
+
+        // Drain queued requests in arrival order: coalesce refreshes, apply explicit Toggle/Set
+        // mutations sequentially, and let `ProbeState.record` give mutations precedence while
+        // retaining the prior OS baseline on `.Err`.
+        let refresh: spaceman.runtime.ProbeState.Refresh = .Scheduled
+        let mutation_result: Option<std.Result<spaceman.runtime.LoginItemStatus, str>> = .None
+        let handled: u64 = 0u64
+        for request in batch {
+            handled += 1u64
+            match request {
+                .Refresh => refresh = .Forced
+                .Toggle | .Set => mutation_result = .Some(apply_login_request(request))
+            }
+        }
+
+        let now = monotonic_now()
+        let stamp = config_modified_at(config_path)
+        let loaded_config: Option<spaceman.runtime.SettingsSnapshot> = .None
+        let hud_style: Option<spaceman.HudStyle> = .None
+        let hud_position: Option<spaceman.HudPosition> = .None
+        if probe_state.needs_config(stamp) {
+            if (try load_config_or_default_at(config_path)) is .Ok(config) {
+                hud_style = .Some(config.hud_style())
+                hud_position = .Some(config.hud_position())
+                loaded_config = .Some(spaceman.runtime.SettingsSnapshot.from_config(config))
+            }
+        }
+
+        let need_poll = match mutation_result {
+            .Some(outcome) => outcome.is_err() && probe_state.needs_login_baseline()
+            .None => probe_state.needs_login(now, refresh)
+        }
+        let polled_login: Option<std.Result<spaceman.runtime.LoginItemStatus, str>> = if need_poll {
+            .Some(read_login_status())
+        } else {
+            .None
+        }
+
+        let probe = probe_state.record(
+            now,
+            refresh,
+            move mutation_result,
+            stamp,
+            move loaded_config,
+            move polled_login,
+        )
+        if probe.is_some() || handled > 0u64 {
+            let output = ProbeOutput {
+                probe: move probe
+                hud_style
+                hud_position
+                handled_login_requests: handled
+            }
+            match results.send(move output) {
+                .Ok(()) => spaceman.macos.Platform.wake_main()
+                .Err(_) => break
+            }
+        }
+    }
+}
+
+/// Background `fork` task polling `config.toml` every 1 s and `SMAppService` Launch at Login status
+/// via `spaceman.runtime.ProbeState` (30 s TTL, plus immediate `LoginRequest` handling).
+pub fn run_probe_task(
+    init_handoff: std.sync.Channel<ProbeInit>,
+    requests: std.sync.Channel<spaceman.runtime.LoginRequest>,
+    results: std.sync.Sink<ProbeOutput>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    done: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    defer finish_probe_task(results, done)
+    let received: std.Result<ProbeInit, std.sync.ChannelClosed> = try init_handoff.recv()
+    match move received {
+        .Ok(init) => run_probe_loop(move init, requests, results, stop)
+        .Err(_) => {}
+    }
+}
+
+/// Drains completed `ProbeOutput` messages from `run_probe_task` onto `MainHostState`, applying any
+/// updated `Hud.Config` with the main-thread motion policy.
+priv fn drain_host_probes(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    probe_rx: std.sync.Channel<ProbeOutput>,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let any_probe = false
+    let hud_to_apply: Option<spaceman.macos.Hud.Config> = .None
+    loop {
+        let .Some(output) = probe_rx.try_recv().ok() else {
+            break
+        }
+        let ProbeOutput { probe, hud_style, hud_position, handled_login_requests } = move output
+        let next_hud: Option<spaceman.macos.Hud.Config> = match (hud_style, hud_position) {
+            (.Some(style), .Some(position)) => .Some(spaceman.macos.Hud.Config {
+                style
+                position
+                motion: spaceman.macos.Host.motion_policy()
+            })
+            _ => .None
+        }
+        let probe_slot: Option<spaceman.runtime.HostProbe> = move probe
+        let pushed = state.with_mutex { mut s =>
+            s.in_flight_login_requests = std.u64.saturating_sub(
+                s.in_flight_login_requests,
+                handled_login_requests,
+            )
+            if next_hud is .Some(candidate) {
+                if s.hud_config != candidate {
+                    s.hud_config = candidate
+                    hud_to_apply = .Some(candidate)
+                }
+            }
+            if probe_slot.take() is .Some(item) {
+                s.last_config_stamp = item.config_stamp
+                if item.launch_at_login is .Some(reading) {
+                    s.last_login_status = .Some(reading.clone())
+                }
+                s.probes.push(move item)
+                true
+            } else {
+                false
+            }
+        }
+        if pushed {
+            any_probe = true
+        }
+    }
+    if hud_to_apply is .Some(config) {
+        apply_hud_quiet(.SetConfig { config })
+    }
+    if any_probe {
+        push_settings_update(state, paths, .IfChanged, .IfChanged)
+    }
+}

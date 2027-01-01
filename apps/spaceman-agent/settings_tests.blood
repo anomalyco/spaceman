@@ -486,6 +486,144 @@ test "settings_build_activity_formats_notable_rows_and_skips_bookkeeping" {
     assert activity.recent[2].title == "Agent started (v0.3.11)"
 }
 
+test "settings_build_activity_formats_all_remaining_row_variants" {
+    let now_ms: u64 = 100_000_000u64
+    let ws1 = spaceman.WorkspaceId.new(1u8)?
+    let ws2 = spaceman.WorkspaceId.new(2u8)?
+    let anomaly = spaceman.Anomaly {
+        kind: .ParkedVisible
+        window: 11u32
+        bundle_id: "com.apple.Safari"
+        workspace: .Some(ws2)
+        frame: .None
+        expected: .None
+    }
+    let lines: Vec<spaceman.JournalLine> = [
+        spaceman.JournalLine {
+            t: now_ms - 100_000u64
+            event: .Stop
+        },
+        spaceman.JournalLine {
+            t: now_ms - 90_000u64
+            event: .Restore { reason: "restore all", requested: 3u64, failed: 2u64 }
+        },
+        spaceman.JournalLine {
+            t: now_ms - 85_000u64
+            event: .Restore {
+                reason: "startup without saved workspaces"
+                requested: 1u64
+                failed: 1u64
+            }
+        },
+        spaceman.JournalLine {
+            t: now_ms - 80_000u64
+            event: .Recall {
+                bundle_id: "com.apple.Safari"
+                window: 7u32
+                workspace: ws2
+                floating: true
+            }
+        },
+        spaceman.JournalLine {
+            t: now_ms - 70_000u64
+            event: .WrongPlacement {
+                bundle_id: "com.apple.Terminal"
+                window: 9u32
+                source: .Rule
+                placed: ws1
+                moved_to: ws2
+                after_ms: 1_200u64
+            }
+        },
+        spaceman.JournalLine {
+            t: now_ms - 60_000u64
+            event: .Anomaly { state: .Begin, anomaly: anomaly.clone(), duration_ms: .None }
+        },
+        spaceman.JournalLine {
+            t: now_ms - 15_000u64
+            event: .Anomaly { state: .End, anomaly, duration_ms: .Some(45_000u64) }
+        },
+        spaceman.JournalLine {
+            t: now_ms - 12_000u64
+            event: .SecureInput {
+                state: .Blocked
+                pid: .Some(200i32)
+                app: .Some("Terminal")
+                duration_ms: .None
+            }
+        },
+        spaceman.JournalLine {
+            t: now_ms - 10_000u64
+            event: .SecureInput {
+                state: .Blocked
+                pid: .None
+                app: .None
+                duration_ms: .None
+            }
+        },
+        spaceman.JournalLine {
+            t: now_ms - 8_000u64
+            event: .EventTapDisabled { reason: .UserInput }
+        },
+        spaceman.JournalLine {
+            t: now_ms - 5_000u64
+            event: .EventTapDisabled { reason: .Timeout }
+        },
+    ]
+    let activity = settings_build_activity(lines.view_of(), now_ms)
+    assert activity.total_events == 11u64
+    assert activity.restore_failures == 3u64
+    assert activity.recalled == 1u64
+    assert activity.wrong_placements == 1u64
+    assert activity.anomaly_count == 1u64
+    assert activity.open_anomalies == 0u64
+    assert activity.top_anomaly_label == .Some("Parked but visible")
+    assert activity.top_anomaly_count == 1u64
+
+    // EventTapDisabled::UserInput is skipped; remaining 10 rows appear newest first.
+    assert activity.recent.len() == 10u64
+
+    assert activity.recent[0].tone is .Warning
+    assert activity.recent[0].title == "macOS turned off the key check"
+    assert activity.recent[0].detail == "Spaceman was slow to answer and turned it back on."
+
+    assert activity.recent[1].tone is .Warning
+    assert activity.recent[1].title == "Secure Input paused ⌥ shortcuts"
+    assert activity.recent[1].detail == "⌃⌥ and ⌘⌥ shortcuts keep working."
+
+    assert activity.recent[2].tone is .Warning
+    assert activity.recent[2].title == "Secure Input paused ⌥ shortcuts"
+    assert activity.recent[2].detail == "Held by Terminal. ⌃⌥ and ⌘⌥ shortcuts keep working."
+
+    assert activity.recent[3].tone is .Ok
+    assert activity.recent[3].title == "Resolved parked but visible: Safari"
+    assert activity.recent[3].detail == "Settled after 45s"
+
+    assert activity.recent[4].tone is .Warning
+    assert activity.recent[4].title == "Parked but visible: Safari on Workspace 2"
+    assert activity.recent[4].detail == "Marked hidden but on screen"
+
+    assert activity.recent[5].tone is .Warning
+    assert activity.recent[5].title == "Hand-moved Terminal from 1 to 2"
+    assert activity.recent[5].detail == "Originally routed by a rule"
+
+    assert activity.recent[6].tone is .Neutral
+    assert activity.recent[6].title == "Recalled Safari to Workspace 2"
+    assert activity.recent[6].detail == "Matched remembered floating placement (com.apple.Safari)"
+
+    assert activity.recent[7].tone is .Warning
+    assert activity.recent[7].title == "Window restore had 1 failure"
+    assert activity.recent[7].detail == "Startup recovery without saved workspaces"
+
+    assert activity.recent[8].tone is .Warning
+    assert activity.recent[8].title == "Window restore had 2 failures"
+    assert activity.recent[8].detail == "Paused or quitting Spaceman"
+
+    assert activity.recent[9].tone is .Ok
+    assert activity.recent[9].title == "Agent stopped cleanly"
+    assert activity.recent[9].detail == "Saved workspace state before exit."
+}
+
 test "settings_activity_poll_paths_tails_prunes_and_reloads_on_rotation_or_truncation" {
     provide {
         std.sys.SystemFs,
@@ -570,7 +708,12 @@ test "settings_activity_poll_paths_tails_prunes_and_reloads_on_rotation_or_trunc
     }
 }
 
-test "settings_activity_poll_paths_tracks_skipped_lines_across_read_tail_and_rotation" {
+priv fn settings_test_restore_mode_and_close(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = (try std.sys.set_file_mode(fd, 0o600u32)).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+test "settings_activity_poll_paths_skips_malformed_lines_across_read_tail_and_rotation" {
     provide {
         std.sys.SystemFs,
         std.sys.SystemEnv,
@@ -582,7 +725,7 @@ test "settings_activity_poll_paths_tracks_skipped_lines_across_read_tail_and_rot
         let unused_rot = std.path.join(tmp.path(), "unused.jsonl")
         let now_ms: u64 = 200_000_000u64
 
-        // Initial load: 1 malformed line in rotated + 1 malformed line in live = 2 skipped.
+        // Initial load: 1 malformed line in rotated + 1 malformed line in live; both valid rows survive.
         std.sys.Fs.write(rotated, std.bytes.of_str("{bad-rotated\n"))?
         spaceman.store.append_journal(
             rotated,
@@ -600,9 +743,11 @@ test "settings_activity_poll_paths_tracks_skipped_lines_across_read_tail_and_rot
         let first = settings_activity_poll_paths(mut cache, live, rotated, now_ms, .IfChanged)
         assert first.read_error.is_none()
         assert first.total_events == 2u64
-        assert cache.skipped == 2u64
+        assert first.recent.len() == 2u64
+        assert first.recent[0].title == "Snapshot saved"
+        assert first.recent[1].title == "Agent stopped cleanly"
 
-        // Incremental tail (same inode): append 2 malformed lines + 1 valid line -> 4 skipped.
+        // Incremental tail (same inode): append 2 malformed lines + 1 valid line.
         {
             let fd = std.sys.Fs.open(live, .Append)?
             defer std.sys.Fs.close_quiet(move fd)
@@ -614,10 +759,14 @@ test "settings_activity_poll_paths_tracks_skipped_lines_across_read_tail_and_rot
             spaceman.JournalLine { t: now_ms - 10_000u64, event: .Stop },
         )?
         let second = settings_activity_poll_paths(mut cache, live, rotated, now_ms, .IfChanged)
+        assert second.read_error.is_none()
         assert second.total_events == 3u64
-        assert cache.skipped == 4u64
+        assert second.recent.len() == 3u64
+        assert second.recent[0].title == "Agent stopped cleanly"
+        assert second.recent[1].title == "Snapshot saved"
+        assert second.recent[2].title == "Agent stopped cleanly"
 
-        // Rotate live (3 malformed lines) -> rotated and create a clean live file: resets to 3.
+        // Rotate live (3 malformed lines + 2 valid lines) -> rotated and create a clean live file.
         std.sys.Fs.rename(live, rotated)?
         spaceman.store.append_journal(
             live,
@@ -625,14 +774,77 @@ test "settings_activity_poll_paths_tracks_skipped_lines_across_read_tail_and_rot
             spaceman.JournalLine { t: now_ms - 5_000u64, event: .MarkedWrong },
         )?
         let after_rot = settings_activity_poll_paths(mut cache, live, rotated, now_ms, .IfChanged)
+        assert after_rot.read_error.is_none()
         assert after_rot.total_events == 3u64
-        assert cache.skipped == 3u64
+        assert after_rot.recent.len() == 3u64
+        assert after_rot.recent[0].title == "Snapshot saved"
+        assert after_rot.recent[1].title == "Agent stopped cleanly"
+        assert after_rot.recent[2].title == "Snapshot saved"
 
-        // Replace rotated with empty and force reload: skipped resets to 0.
+        // Replace rotated with empty and force reload: only the live valid line remains.
         std.sys.Fs.write(rotated, std.bytes.of_str(""))?
         let after_reload = settings_activity_poll_paths(mut cache, live, rotated, now_ms, .Force)
+        assert after_reload.read_error.is_none()
         assert after_reload.total_events == 1u64
-        assert cache.skipped == 0u64
+        assert after_reload.recent.len() == 1u64
+        assert after_reload.recent[0].title == "Snapshot saved"
+    }
+}
+
+test "settings_activity_poll_paths_retries_after_full_read_failure_without_stamp_change" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-act-retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let live = std.path.join(tmp.path(), "journal.jsonl")
+        let rotated = std.path.join(tmp.path(), "journal.1.jsonl")
+        let now_ms: u64 = 200_000_000u64
+
+        spaceman.store.append_journal(
+            live,
+            rotated,
+            spaceman.JournalLine { t: now_ms - 5_000u64, event: .MarkedWrong },
+        )?
+        let before_stamp = settings_file_stamp(live)
+        assert before_stamp.is_some()
+
+        // Keep an open descriptor so fchmod can restore 0600 without a path-based chmod(2).
+        // Mode changes only touch ctime, leaving the (file_id, modified, size) stamp unchanged.
+        {
+            let fd = std.sys.Fs.open(live, .Read)?
+            defer settings_test_restore_mode_and_close(move fd)
+            std.sys.set_file_mode(fd, 0o000u32)?
+            let cache = settings_activity_cache_new()
+            let failed = settings_activity_poll_paths(mut cache, live, rotated, now_ms, .IfChanged)
+            if failed.read_error.is_some() {
+                assert cache.live_stamp.is_none()
+                assert cache.rotated_stamp.is_none()
+                assert settings_file_stamp(live) == before_stamp
+
+                std.sys.set_file_mode(fd, 0o600u32)?
+                assert settings_file_stamp(live) == before_stamp
+
+                let recovered = settings_activity_poll_paths(mut cache, live, rotated, now_ms, .IfChanged)
+                assert recovered.read_error.is_none()
+                assert recovered.total_events == 1u64
+                assert recovered.recent.len() == 1u64
+                assert recovered.recent[0].title == "Snapshot saved"
+            }
+        }
+
+        // Directly verify the unchanged-stamp fast-path guard rejects a cached read_error even when
+        // stamps already match (also covers root containers with CAP_DAC_OVERRIDE).
+        let stale_cache = settings_activity_cache_new()
+        stale_cache.loaded = true
+        stale_cache.live_stamp = before_stamp
+        stale_cache.rotated_stamp = .None
+        stale_cache.read_error = .Some("transient read failure")
+        let retried = settings_activity_poll_paths(mut stale_cache, live, rotated, now_ms, .IfChanged)
+        assert retried.read_error.is_none()
+        assert retried.total_events == 1u64
+        assert stale_cache.read_error.is_none()
     }
 }
 
@@ -857,20 +1069,20 @@ test "settings_preview_scenes_all_49_resolve" {
     for name in PREVIEW_SCENE_NAMES {
         let spec = build_preview_spec(name)
         assert spec.is_some()
-        if std.text.starts_with(name, "settings-") {
+        if name.starts_with("settings-") {
             if spec is .Some(found) {
                 assert found.width_pt == 860u32
                 assert found.height_pt == 660u32
             }
         }
-        if std.text.starts_with(name, "onboarding-") {
+        if name.starts_with("onboarding-") {
             if spec is .Some(found) {
                 assert found.width_pt == 860u32
                 assert found.height_pt == 640u32
                 assert found.scene is .Onboarding
             }
         }
-        if name == "switcher" || std.text.starts_with(name, "switcher-") {
+        if name == "switcher" || name.starts_with("switcher-") {
             if spec is .Some(found) {
                 assert found.width_pt == 1280u32
                 assert found.height_pt == 760u32
@@ -1046,5 +1258,302 @@ test "settings_action_set_shortcut_option_key_persists_and_omits_default" {
         assert !source.contains("option_key")
         let after_both = spaceman.store.load_config_at(paths.config)?
         assert after_both.shortcuts().option_key == .Both
+    }
+}
+
+priv layer Host.FallbackKeyboardLayout: spaceman.macos.Host needs { spaceman.macos.Host } {
+    fn keyboard_layout() -> spaceman.KeyboardLayout fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    ..
+}
+
+test "settings_action_shortcut_recording_conflict_commit_unbind_and_cancel" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-rec-shortcut")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        spaceman.store.write_atomic_owner_only(paths.config, "version = 1\n")?
+
+        let start = std.time.Instant { ns: 1_000_000_000u64 }
+        let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(start))
+        defer std.sync.Shared.release_mutex(move shared)
+        let default_hud = hud_config_from(spaceman.config.Config.default())
+        shared.with_mutex { mut s => s.hud_config = default_hud }
+
+        // Begin recording `balance`.
+        assert !handle_settings_action(
+            shared,
+            paths,
+            .SetRecording { state: .On, command: "balance" },
+        )
+        assert shared.with_mutex { s =>
+            s.settings.recording_active && s.settings.recorder_command == .Some("balance")
+        }
+
+        // Conflict: `alt+1` (key_code 18) is already owned by `switch 1`.
+        assert !handle_settings_action(
+            shared,
+            paths,
+            .RecordShortcut {
+                command: "balance"
+                key_code: 18u16
+                modifiers: spaceman.Modifiers.OPTION
+                characters: "1"
+            },
+        )
+        assert shared.with_mutex { s =>
+            s.settings.recording_active
+                && s.settings.recorder_state is .Refused
+                && s.settings.recorder_seq == 1u32
+                && s.settings.recorder_message.is_some()
+        }
+
+        // Commit: `ctrl+alt+b` (key_code 0x0b) is free and saves to config.toml.
+        // Mask the live keyboard layout so non-QWERTY macOS input sources resolve via US ANSI.
+        let ctrl_alt = spaceman.Modifiers.parse("ctrl+alt")?
+        provide { Host.FallbackKeyboardLayout } {
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .RecordShortcut {
+                    command: "balance"
+                    key_code: 0x0bu16
+                    modifiers: ctrl_alt
+                    characters: "b"
+                },
+            )
+        }
+        assert shared.with_mutex { s =>
+            !s.settings.recording_active
+                && s.settings.recording_dirty
+                && s.settings.recorder_state is .Saved
+                && s.settings.recorder_seq == 2u32
+                && s.settings.recorder_message.is_none()
+                && !s.probes.is_empty()
+        }
+        let after_commit = spaceman.store.read_config_source_at(paths.config)?.get()?
+        assert after_commit.contains("ctrl+alt+b")
+        assert after_commit.contains("balance")
+
+        // Unbind: bare Backspace (0x33) clears `balance`.
+        assert !handle_settings_action(
+            shared,
+            paths,
+            .RecordShortcut {
+                command: "balance"
+                key_code: 0x33u16
+                modifiers: spaceman.Modifiers.default()
+                characters: ""
+            },
+        )
+        assert shared.with_mutex { s =>
+            !s.settings.recording_active
+                && s.settings.recorder_state is .Saved
+                && s.settings.recorder_seq == 3u32
+        }
+        let after_unbind = spaceman.store.read_config_source_at(paths.config)?.get()?
+        assert !after_unbind.contains("\"balance\"")
+
+        // Cancel: bare Escape (0x35) exits recording without saving.
+        let _ = handle_settings_action(
+            shared,
+            paths,
+            .SetRecording { state: .On, command: "balance" },
+        )
+        assert !handle_settings_action(
+            shared,
+            paths,
+            .RecordShortcut {
+                command: "balance"
+                key_code: 0x35u16
+                modifiers: spaceman.Modifiers.default()
+                characters: ""
+            },
+        )
+        assert shared.with_mutex { s =>
+            !s.settings.recording_active
+                && s.settings.recording_dirty
+                && s.settings.recorder_state is .Idle
+                && s.settings.recorder_seq == 4u32
+                && s.settings.recorder_message.is_none()
+        }
+    }
+}
+
+test "settings_action_set_lab_gating_and_live_action" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-set-lab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        spaceman.store.write_atomic_owner_only(paths.config, "version = 1\n")?
+
+        let start = std.time.Instant { ns: 1_000_000_000u64 }
+        let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(start))
+        defer std.sync.Shared.release_mutex(move shared)
+        let default_hud = hud_config_from(spaceman.config.Config.default())
+        shared.with_mutex { mut s => s.hud_config = default_hud }
+
+        // Unknown key is refused with a UI error and no queued action.
+        assert !handle_settings_action(shared, paths, .SetLab { key: "not_a_lab", state: .On })
+        assert shared.with_mutex { s =>
+            s.settings.ui_error == .Some("Lab `not_a_lab` is not available in this build")
+                && s.actions.is_empty()
+        }
+
+        // Non-focus lab persists and pushes a probe without a fast live action.
+        assert !handle_settings_action(shared, paths, .SetLab { key: "scratchpad", state: .On })
+        assert shared.with_mutex { s =>
+            s.settings.ui_error.is_none() && s.actions.is_empty() && !s.probes.is_empty()
+        }
+        assert spaceman.store.load_config_at(paths.config)?.labs().is_enabled(.Scratchpad)
+
+        // Focus labs also enqueue a live `.SetFocusLab` action.
+        assert handle_settings_action(shared, paths, .SetLab { key: "focus_border", state: .On })
+        assert handle_settings_action(
+            shared,
+            paths,
+            .SetLab { key: "dim_inactive_displays", state: .On },
+        )
+        let actions = shared.with_mutex { mut s => std.mem.replace(mut s.actions, []) }
+        assert actions.len() == 2u64
+        assert actions[0] is .Ui { action }
+            && action is .SetFocusLab { feature: .FocusBorder, state: .On }
+        assert actions[1] is .Ui { action }
+            && action is .SetFocusLab { feature: .DimInactiveDisplays, state: .On }
+        let labs = spaceman.store.load_config_at(paths.config)?.labs()
+        assert labs.is_enabled(.FocusBorder)
+        assert labs.is_enabled(.DimInactiveDisplays)
+    }
+}
+
+test "settings_action_confirm_update_switch_validates_sha256" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let start = std.time.Instant { ns: 1_000_000_000u64 }
+        let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(start))
+        defer std.sync.Shared.release_mutex(move shared)
+        let paths = backend_test_paths("/tmp/blood-spaceman-confirm-switch-test")
+
+        let upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+        let valid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+        assert !handle_settings_action(shared, paths, .ConfirmUpdateSwitch { sha256: "short" })
+        assert !handle_settings_action(shared, paths, .ConfirmUpdateSwitch { sha256: upper })
+        assert shared.with_mutex { s =>
+            s.settings.pending_confirm_switches.is_empty() && s.actions.is_empty()
+        }
+
+        assert handle_settings_action(shared, paths, .ConfirmUpdateSwitch { sha256: valid.clone() })
+        let (pending, actions) = shared.with_mutex { mut s =>
+            (
+                std.mem.replace(mut s.settings.pending_confirm_switches, []),
+                std.mem.replace(mut s.actions, []),
+            )
+        }
+        assert pending == [valid]
+        assert actions.len() == 1u64
+        assert actions[0] is .Ui { action } && action is .ConfirmUpdateSwitch
+    }
+}
+
+test "settings_action_rule_swipe_layout_and_config_file_actions" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-cfg-actions")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        spaceman.store.write_atomic_owner_only(paths.config, "version = 1\n")?
+
+        let start = std.time.Instant { ns: 1_000_000_000u64 }
+        let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(start))
+        defer std.sync.Shared.release_mutex(move shared)
+        let default_hud = hud_config_from(spaceman.config.Config.default())
+        shared.with_mutex { mut s => s.hud_config = default_hud }
+
+        assert handle_settings_action(shared, paths, .SetLayout { mode: .Columns })
+        assert handle_settings_action(shared, paths, .SetSwipeMode { mode: .Four })
+        let long_threshold = spaceman.Swipe.Threshold.long()
+        assert handle_settings_action(shared, paths, .SetSwipeThreshold { threshold: long_threshold })
+        assert !handle_settings_action(
+            shared,
+            paths,
+            .AddRule {
+                bundle_id: "com.apple.Safari"
+                title_contains: .None
+                action: .Float
+            },
+        )
+        assert shared.with_mutex { s => s.settings.ui_error.is_none() }
+
+        let loaded = spaceman.store.load_config_at(paths.config)?
+        assert loaded.layout() == .Columns
+        assert loaded.trackpad_swipe()
+        assert loaded.swipe_fingers() == .Four
+        assert loaded.trackpad_swipe_threshold() == long_threshold
+        let source = spaceman.store.read_config_source_at(paths.config)?.get()?
+        let rules = spaceman.config.inspect_rules(source)?
+        assert rules.len() == 1u64
+        assert rules[0].bundle_id == .Some("com.apple.Safari")
+        assert rules[0].action == .Float
+
+        assert handle_settings_action(shared, paths, .SetSwipeMode { mode: .Off })
+        assert !spaceman.store.load_config_at(paths.config)?.trackpad_swipe()
+
+        let actions = shared.with_mutex { mut s => std.mem.replace(mut s.actions, []) }
+        assert actions.len() == 4u64
+        assert actions[0] is .Ui { action } && action is .Retile
+        assert actions[1] is .Ui { action }
+            && action is .SetSwipeMode { fingers: .Some(.Four) }
+        assert actions[2] is .Ui { action }
+            && action is .SetSwipeThreshold { threshold }
+            && threshold == long_threshold
+        assert actions[3] is .Ui { action }
+            && action is .SetSwipeMode { fingers: .None }
+
+        // On non-macOS, Host.open_file / reveal_file return unsupported without launching apps.
+        if !(std.os.target() is .MacOs) {
+            let missing_dir = std.path.join(tmp.path(), "fresh")
+            std.sys.Fs.make_dir_all(missing_dir)?
+            let missing_paths = backend_test_paths(missing_dir)
+            assert !handle_settings_action(shared, missing_paths, .OpenConfig)
+            assert (try std.sys.Fs.exists(missing_paths.config)) is .Ok(true)
+            assert shared.with_mutex { s => s.settings.ui_error.is_some() }
+
+            assert !handle_settings_action(shared, missing_paths, .DismissError)
+            assert shared.with_mutex { s => s.settings.ui_error.is_none() }
+
+            assert !handle_settings_action(shared, missing_paths, .RevealConfig)
+            assert shared.with_mutex { s => s.settings.ui_error.is_some() }
+        }
     }
 }

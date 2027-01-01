@@ -1,9 +1,11 @@
 /// Background worker `fork` loop owning `spaceman.runtime.WorkspaceRuntime`.
 ///
-/// Clears cooperative cancellation before every command, reloads `config.toml` when its mtime
-/// changes, logs commands taking `>= 2_000 ms`, forwards `undo_kept` toasts, and wakes the main
-/// AppKit loop after each result. `WorkspaceRuntime.execute(.Stop)` already journals `Stop` and
-/// flushes state, so this loop never double-journals `Stop`.
+/// Cooperative cancellation is cleared by `WorkerDispatch` on the main thread strictly before
+/// `LoopHost.send_worker` (for non-`.Stop` commands) so a preemption or pause raised in flight is
+/// never wiped out here. Reloads `config.toml` when its mtime changes, logs commands taking
+/// `>= 2_000 ms`, forwards `undo_kept` toasts, and wakes the main AppKit loop after each result.
+/// `WorkspaceRuntime.execute(.Stop)` already journals `Stop` and flushes state, so this loop never
+/// double-journals `Stop`.
 namespace spaceman_agent
 
 /// Initial state moved into `run_worker`.
@@ -18,6 +20,76 @@ pub struct WorkerInit {
     pub initial_outputs: Option<spaceman.runtime.DisplayOutputs>
     pub build_version: str
     pub pid: u32
+}
+
+/// Owned initial state and handles handed into `run_worker` through a one-shot `Channel` (matching
+/// `StateWriter.Runner`, since Blood v0.0.27 forbids sharing a `linear struct` directly in `fork`).
+pub linear struct WorkerHandles {
+    pub init: WorkerInit
+    pub writer: StateWriter
+    pub commands: std.sync.Channel<spaceman.runtime.WorkerCommand>
+    pub results: std.sync.Sink<spaceman.runtime.WorkerResult>
+    pub toasts: std.sync.Sink<spaceman.runtime.UiHudEvent.Toast>
+    pub ready: std.sync.Shared<std.sync.Atomic<bool>>
+    pub done: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Releases an unconsumed `WorkerHandles`.
+pub fn WorkerHandles.release(move handles: WorkerHandles) {
+    let WorkerHandles {
+        init: _,
+        writer,
+        commands,
+        results,
+        toasts,
+        ready,
+        done,
+    } = move handles
+    StateWriter.release(move writer)
+    std.sync.Channel.release(move commands)
+    std.sync.Sink.release(move results)
+    std.sync.Sink.release(move toasts)
+    std.sync.Shared.release_atomic(move ready)
+    std.sync.Shared.release_atomic(move done)
+}
+
+/// Wraps `handles` in a closed, `Shareable` one-shot handoff channel for `fork { ... }`.
+pub fn WorkerHandles.into_handoff(
+    move handles: WorkerHandles,
+) -> std.sync.Channel<WorkerHandles> {
+    let handoff = std.sync.Channel.new<WorkerHandles>(1u64)
+    let sent = handoff.try_send(move handles)
+    match move sent {
+        .Ok(()) => {}
+        .Err(send_err) => match move send_err {
+            .Full { item } => WorkerHandles.release(move item)
+            .Closed { item } => WorkerHandles.release(move item)
+        }
+    }
+    handoff.close()
+    handoff
+}
+
+/// Drains and releases a `WorkerHandles` handoff channel after its `fork` task is joined.
+pub fn WorkerHandles.release_handoff(move handoff: std.sync.Channel<WorkerHandles>) {
+    let leftovers = std.sync.Channel.into_vec(move handoff)
+    for leftover in move leftovers {
+        WorkerHandles.release(move leftover)
+    }
+}
+
+priv fn forward_undo_kept_toast(
+    undo_kept: Option<u64>,
+    toasts: std.sync.Sink<spaceman.runtime.UiHudEvent.Toast>,
+) needs { spaceman.macos.Platform } {
+    if undo_kept is .Some(kept) {
+        if spaceman.runtime.undo_partial_restore_message(kept) is .Some(message) {
+            match toasts.send(spaceman.runtime.UiHudEvent.Toast.paused(message)) {
+                .Ok(()) => spaceman.macos.Platform.wake_main()
+                .Err(_) => {}
+            }
+        }
+    }
 }
 
 priv fn run_worker_loop(
@@ -113,14 +185,7 @@ priv fn run_worker_loop(
             break
         }
 
-        if runtime.take_undo_kept() is .Some(kept) {
-            if spaceman.runtime.undo_partial_restore_message(kept) is .Some(message) {
-                match toasts.send(spaceman.runtime.UiHudEvent.Toast.paused(message)) {
-                    .Ok(()) => spaceman.macos.Platform.wake_main()
-                    .Err(_) => {}
-                }
-            }
-        }
+        forward_undo_kept_toast(runtime.take_undo_kept(), toasts)
 
         let elapsed = spaceman.elapsed_since(started, monotonic_now())
         if spaceman.duration_ge(elapsed, spaceman.runtime.slow_worker_command()) {
@@ -160,16 +225,9 @@ priv fn finish_worker(
 }
 
 /// Entry point for the worker `fork` task.
-/// All arguments are borrowed so the function can be called directly inside `fork { ... }`;
-/// owned `WorkerInit` and linear `StateWriter` arrive through one-shot handoff channels.
+/// Borrows the `Shareable` one-shot handoff channel so it can run directly inside `fork { ... }`.
 pub fn run_worker(
-    init_handoff: std.sync.Channel<WorkerInit>,
-    writer_handoff: std.sync.Channel<StateWriter>,
-    commands: std.sync.Channel<spaceman.runtime.WorkerCommand>,
-    results: std.sync.Sink<spaceman.runtime.WorkerResult>,
-    toasts: std.sync.Sink<spaceman.runtime.UiHudEvent.Toast>,
-    ready: std.sync.Shared<std.sync.Atomic<bool>>,
-    done: std.sync.Shared<std.sync.Atomic<bool>>,
+    handoff: std.sync.Channel<WorkerHandles>,
 ) needs {
     spaceman.macos.Platform,
     std.sys.Fs,
@@ -177,18 +235,28 @@ pub fn run_worker(
     std.sys.Process,
     std.Log,
 } {
-    defer finish_worker(results, toasts, ready, done)
-    let received_init: std.Result<WorkerInit, std.sync.ChannelClosed> = try init_handoff.recv()
-    let received_writer: std.Result<StateWriter, std.sync.ChannelClosed> = try writer_handoff.recv()
-    match move received_writer {
-        .Ok(writer) => match move received_init {
-            .Ok(init) => {
-                let backend_paths = init.paths.clone()
-                provide { Backend.Live(move backend_paths, move writer) } {
-                    run_worker_loop(move init, commands, results, toasts, ready)
-                }
+    let received: std.Result<WorkerHandles, std.sync.ChannelClosed> = try handoff.recv()
+    match move received {
+        .Ok(handles) => {
+            let WorkerHandles {
+                init,
+                writer,
+                commands,
+                results,
+                toasts,
+                ready,
+                done,
+            } = move handles
+            let backend_paths = init.paths.clone()
+            provide { Backend.Live(move backend_paths, move writer) } {
+                run_worker_loop(move init, commands, results, toasts, ready)
             }
-            .Err(_) => StateWriter.release(move writer)
+            finish_worker(results, toasts, ready, done)
+            std.sync.Channel.release(move commands)
+            std.sync.Sink.release(move results)
+            std.sync.Sink.release(move toasts)
+            std.sync.Shared.release_atomic(move ready)
+            std.sync.Shared.release_atomic(move done)
         }
         .Err(_) => {}
     }

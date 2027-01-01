@@ -1,0 +1,806 @@
+/// Live main-thread `spaceman.runtime.LoopHost` layer (`LoopHost.Live`) and its bundled linear
+/// handle record (`LoopHostInit`).
+///
+/// Privacy invariant: never reads, logs, or forwards window titles or `AXDocument` values.
+namespace spaceman_agent
+
+/// Owned paths, shared host state, and linear channel/waker handles moved into `LoopHost.Live`.
+pub linear struct LoopHostInit {
+    pub paths: AgentPaths
+    pub state: std.sync.Shared<std.sync.Mutex<MainHostState>>
+    pub worker_tx: std.sync.Sink<spaceman.runtime.WorkerCommand>
+    pub worker_rx: std.sync.Channel<spaceman.runtime.WorkerResult>
+    pub control_rx: std.sync.Channel<spaceman.runtime.ControlRequest>
+    pub control_reply_tx: std.sync.Sink<ControlReply>
+    pub control_waker: std.sys.Waker
+    pub control_has_subscribers: std.sync.Shared<std.sync.Atomic<bool>>
+    pub probe_req_tx: std.sync.Sink<spaceman.runtime.LoginRequest>
+}
+
+priv fn release_loop_host_init(move init: LoopHostInit) {
+    let LoopHostInit {
+        paths: _,
+        state,
+        worker_tx,
+        worker_rx,
+        control_rx,
+        control_reply_tx,
+        control_waker,
+        control_has_subscribers,
+        probe_req_tx,
+    } = move init
+    std.sync.Sink.release(move probe_req_tx)
+    std.sync.Shared.release_atomic(move control_has_subscribers)
+    std.sys.Waker.release(move control_waker)
+    std.sync.Sink.release(move control_reply_tx)
+    std.sync.Channel.release(move control_rx)
+    std.sync.Channel.release(move worker_rx)
+    std.sync.Sink.release(move worker_tx)
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Live main-thread `LoopHost` implementation driving `spaceman.runtime.AppLoop`.
+pub layer LoopHost.Live(
+    move init: LoopHostInit,
+): spaceman.runtime.LoopHost needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    Updater,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    defer release_loop_host_init(move init)
+    // Clock and diagnostics
+
+    fn now() -> std.time.Instant {
+        monotonic_now()
+    }
+
+    fn unix_millis() -> u64 {
+        spaceman.store.unix_millis()
+    }
+
+    fn log(line: str) {
+        append_agent_log_line(init.paths.agent_log, line)
+    }
+
+    // Queues and worker
+
+    fn try_recv_action() -> Option<spaceman.runtime.Action> {
+        init.state.with_mutex { mut s =>
+            if s.actions.is_empty() {
+                .None
+            } else {
+                (try s.actions.remove(0u64)).ok()
+            }
+        }
+    }
+
+    fn enqueue_action(move action: spaceman.runtime.Action) -> bool {
+        push_host_action(init.state, move action)
+        true
+    }
+
+    fn try_recv_control() -> Option<spaceman.runtime.ControlRequest> {
+        init.control_rx.try_recv().ok()
+    }
+
+    fn respond_control(id: u64, response: std.Result<str, str>) {
+        let reply: ControlReply = .Response { id, response: response.clone() }
+        match init.control_reply_tx.send(move reply) {
+            .Ok(()) => init.control_waker.wake()
+            .Err(_) => {}
+        }
+    }
+
+    fn has_state_subscribers() -> bool {
+        init.control_has_subscribers.with { flag => flag.load(.Acquire) }
+    }
+
+    fn publish_control_state(json: str) {
+        let reply: ControlReply = .State { json: json.clone() }
+        match init.control_reply_tx.send(move reply) {
+            .Ok(()) => init.control_waker.wake()
+            .Err(_) => {}
+        }
+    }
+
+    fn send_worker(move command: spaceman.runtime.WorkerCommand) -> bool {
+        match init.worker_tx.send(move command) {
+            .Ok(()) => true
+            .Err(_) => false
+        }
+    }
+
+    fn try_recv_worker() -> spaceman.runtime.WorkerPoll {
+        let polled = init.worker_rx.try_recv()
+        match move polled {
+            .Ok(result) => .Item { result: move result }
+            .Err(reason) => match reason {
+                .Empty => .Empty
+                .Closed => .Disconnected
+            }
+        }
+    }
+
+    fn set_cancelled(toggle: spaceman.ToggleState) {
+        spaceman.macos.Platform.set_cancelled(toggle)
+    }
+
+    // Background probe and post-skip pause marker
+
+    fn try_recv_probe() -> Option<spaceman.runtime.HostProbe> {
+        init.state.with_mutex { mut s =>
+            if s.probes.is_empty() {
+                .None
+            } else {
+                (try s.probes.remove(0u64)).ok()
+            }
+        }
+    }
+
+    fn request_login(request: spaceman.runtime.LoginRequest) -> bool {
+        match init.probe_req_tx.send(request) {
+            .Ok(()) => {
+                init.state.with_mutex { mut s =>
+                    s.in_flight_login_requests += 1u64
+                }
+                true
+            }
+            .Err(_) => false
+        }
+    }
+
+    fn record_paused_after_skip() {
+        match try spaceman.store.record_paused_after_skip_at(init.paths.support_dir) {
+            .Ok(()) => {}
+            .Err(error) => append_agent_log_line(
+                init.paths.agent_log,
+                "could not record paused-after-skip marker: ${error.to_str()}",
+            )
+        }
+    }
+
+    fn clear_paused_after_skip() {
+        spaceman.store.clear_paused_after_skip_at(init.paths.support_dir)
+    }
+
+    fn record_paused_after_update(version: str) {
+        match try spaceman.store.record_paused_after_update_at(init.paths.support_dir, version) {
+            .Ok(()) => {}
+            .Err(error) => append_agent_log_line(
+                init.paths.agent_log,
+                "could not record paused-after-update marker: ${error.to_str()}",
+            )
+        }
+    }
+
+    fn clear_paused_after_update() {
+        spaceman.store.clear_paused_after_update_at(init.paths.support_dir)
+    }
+
+    // System reads and AX event monitor
+
+    fn accessibility_trusted() -> bool {
+        spaceman.macos.Platform.accessibility_trusted()
+    }
+
+    fn outputs() -> spaceman.runtime.DisplayOutputs fails { spaceman.runtime.LoopHost.Error } {
+        try {
+            spaceman.macos.Host.outputs()?
+        } catch {
+            error => fail error.to_loop_host_error(.Unavailable)
+        }
+    }
+
+    fn display_topology() -> Option<spaceman.runtime.DisplayTopology> {
+        spaceman.macos.Platform.display_topology()
+    }
+
+    fn displays_asleep() -> bool {
+        spaceman.macos.Platform.displays_asleep()
+    }
+
+    fn screen_locked() -> bool {
+        spaceman.macos.Platform.screen_locked()
+    }
+
+    fn frontmost_application() -> Option<spaceman.AppInstanceId> {
+        spaceman.macos.Platform.frontmost_application()
+    }
+
+    fn mouse_down() -> bool {
+        spaceman.macos.Platform.mouse_down()
+    }
+
+    fn any_mouse_button_down() -> bool {
+        spaceman.macos.Platform.any_mouse_button_down()
+    }
+
+    fn mouse_position() -> Option<(i32, i32)> {
+        spaceman.macos.Platform.pointer_location()
+    }
+
+    fn windows_at_point(point: (i32, i32)) -> Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> {
+        spaceman.macos.Platform.windows_at_point(point)
+    }
+
+    fn hover_window_at(
+        point: (i32, i32),
+        outputs: spaceman.runtime.DisplayOutputs,
+    ) -> Option<u32> {
+        spaceman.macos.Platform.hover_window_at(point, outputs)
+    }
+
+    fn window_server_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> {
+        spaceman.macos.Platform.window_server_frames()
+    }
+
+    fn onscreen_window_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> {
+        spaceman.macos.Platform.onscreen_window_frames()
+    }
+
+    fn take_active_space_changed() -> bool {
+        init.state.with_mutex { mut s =>
+            std.mem.replace(mut s.sticky_active_space_changed, false)
+        }
+    }
+
+    fn last_active_space_change() -> Option<std.time.Instant> {
+        spaceman.macos.Platform.space_times().changed_at()
+    }
+
+    fn last_space_gesture() -> Option<std.time.Instant> {
+        spaceman.macos.Platform.space_times().gesture_at()
+    }
+
+    fn mission_control_active(outputs: spaceman.runtime.DisplayOutputs) -> bool {
+        spaceman.macos.Platform.mission_control_active(outputs)
+    }
+
+    fn last_mission_control() -> Option<std.time.Instant> {
+        spaceman.macos.Platform.space_times().mission_control_at()
+    }
+
+    fn take_events_dirty() -> bool {
+        let now = monotonic_now()
+        init.state.with_mutex { mut s =>
+            take_coalesced_dirty(mut s, now)
+        }
+    }
+
+    fn take_window_created() -> bool {
+        init.state.with_mutex { mut s =>
+            std.mem.replace(mut s.sticky_window_created, false)
+        }
+    }
+
+    fn take_frontmost_changed() -> bool {
+        init.state.with_mutex { mut s =>
+            std.mem.replace(mut s.sticky_frontmost_changed, false)
+        }
+    }
+
+    fn take_session_locked() -> bool {
+        init.state.with_mutex { mut s =>
+            take_session_locked_flag(mut s)
+        }
+    }
+
+    fn take_power_off() -> bool {
+        init.state.with_mutex { mut s =>
+            std.mem.replace(mut s.sticky_power_off, false)
+        }
+    }
+
+    fn invalidate_events() {
+        init.state.with_mutex { mut s =>
+            s.sticky_dirty = true
+        }
+    }
+
+    // Taps and symbolic hotkey recovery
+
+    fn sync_swipe_monitor(
+        config: spaceman.runtime.SwipeMonitorConfig,
+    ) fails { spaceman.runtime.LoopHost.Error } {
+        let reinstalling = config.mode != .Off
+            && !spaceman.macos.Host.swipe_monitor_healthy()
+        let scrub_mode: spaceman.macos.ScrubMode = if config.scrub_mode { .On } else { .Off }
+        let cancelled: Option<spaceman.ScrubEvent> = init.state.with_mutex { mut s =>
+            let c1 = s.swipe_gate.set_fingers(config.fingers)
+            s.swipe_gate.set_threshold(config.threshold)
+            let c2 = s.swipe_gate.set_scrub_mode(scrub_mode)
+            let c3: Option<spaceman.ScrubEvent> = if config.mode != s.swipe_mode || reinstalling {
+                s.swipe_gate.reset()
+            } else {
+                .None
+            }
+            s.swipe_mode = config.mode
+            if c1.is_some() {
+                c1
+            } else if c2.is_some() {
+                c2
+            } else {
+                c3
+            }
+        }
+        if cancelled is .Some(event) {
+            push_host_action(init.state, .SwipeScrub { event, point: (0, 0) })
+        }
+        try {
+            spaceman.macos.Host.sync_swipe_monitor(config)?
+        } catch {
+            error => {
+                let failed_cancel = init.state.with_mutex { mut s =>
+                    let event = s.swipe_gate.reset()
+                    s.swipe_mode = .Off
+                    event
+                }
+                if failed_cancel is .Some(event) {
+                    push_host_action(init.state, .SwipeScrub { event, point: (0, 0) })
+                }
+                fail error.to_loop_host_error(.Input)
+            }
+        }
+    }
+
+    fn swipe_monitor_healthy() -> bool {
+        spaceman.macos.Host.swipe_monitor_healthy()
+    }
+
+    fn set_option_click_guard(
+        toggle: spaceman.ToggleState,
+        option_key: spaceman.OptionKey,
+    ) fails { spaceman.runtime.LoopHost.Error } {
+        try {
+            spaceman.macos.Host.set_option_click_guard(toggle, option_key)?
+        } catch {
+            error => fail error.to_loop_host_error(.Input)
+        }
+    }
+
+    fn sync_command_tab_guard(
+        desired: spaceman.runtime.CommandTabArm,
+    ) -> spaceman.runtime.CommandTabGuardStatus fails { spaceman.runtime.LoopHost.Error } {
+        match desired {
+            .Disarmed => {
+                init.state.with_mutex { mut s =>
+                    s.command_tab_guard.note_disarmed()
+                }
+                try {
+                    spaceman.macos.Host.disarm_command_tab()?
+                } catch {
+                    error => fail error.to_loop_host_error(.Input)
+                }
+                .Disarmed
+            }
+            .Armed => {
+                let existing = init.state.with_mutex { s => s.command_tab_guard }
+                if existing.is_armed() {
+                    let status = spaceman.macos.Host.command_tab_watchdog_status()
+                    if existing.check_watchdog(status) is .Healthy {
+                        if existing.watchdog_pid() is .Some(watchdog_pid) {
+                            return .Armed { watchdog_pid }
+                        }
+                    }
+                    shutdown_command_tab_quiet(init.state, init.paths)
+                    fail spaceman.runtime.LoopHost.Error {
+                        kind: .Input
+                        message: "the \u{2318}Tab watchdog exited"
+                    }
+                }
+                let marker = spaceman.store.command_tab_marker_path_at(init.paths.support_dir)
+                let outcome = try {
+                    spaceman.macos.Host.arm_command_tab(marker)?
+                } catch {
+                    error => fail error.to_loop_host_error(.Input)
+                }
+                init.state.with_mutex { mut s =>
+                    s.command_tab_guard.note_arm_outcome(outcome)
+                    if outcome is .Armed {
+                        s.sticky_command_tab_guard_lost = false
+                    }
+                }
+                match outcome {
+                    .Armed { watchdog_pid, tap } => {
+                        if tap is .Unavailable {
+                            append_agent_log_line(
+                                init.paths.agent_log,
+                                "command tab: switcher key tap unavailable; \u{2318}Tab still cycles windows",
+                            )
+                        }
+                        .Armed { watchdog_pid }
+                    }
+                    .AlreadyDisabled => fail spaceman.runtime.LoopHost.Error {
+                        kind: .Input
+                        message: "another app already turned native \u{2318}Tab off"
+                    }
+                    .Unavailable => fail spaceman.runtime.LoopHost.Error {
+                        kind: .Input
+                        message: "SkyLight's symbolic hotkey functions are unavailable"
+                    }
+                }
+            }
+        }
+    }
+
+    fn take_command_tab_guard_lost() -> bool {
+        init.state.with_mutex { mut s =>
+            std.mem.replace(mut s.sticky_command_tab_guard_lost, false)
+        }
+    }
+
+    fn set_switcher_tap(
+        tap: spaceman.runtime.SwitcherTapState,
+    ) fails { spaceman.runtime.LoopHost.Error } {
+        let toggle: spaceman.ToggleState = match tap {
+            .Enabled => .On
+            .Disabled => .Off
+        }
+        match try spaceman.macos.Host.set_command_tab_tap(toggle) {
+            .Ok(()) => {
+                init.state.with_mutex { mut s =>
+                    s.command_tab_guard.note_tap(toggle)
+                }
+            }
+            .Err(failure) => {
+                init.state.with_mutex { mut s =>
+                    s.command_tab_guard.note_tap(.Off)
+                }
+                if toggle.is_on() {
+                    append_agent_log_line(
+                        init.paths.agent_log,
+                        "command tab: could not enable switcher key tap: ${failure.to_str()}",
+                    )
+                }
+                fail failure.to_loop_host_error(.Input)
+            }
+        }
+    }
+
+    fn perform_switcher_app_action(
+        action: spaceman.runtime.SwitcherAppAction,
+        bundle_id: str,
+    ) {
+        let result = match action {
+            .Quit => try spaceman.macos.Host.quit_application(bundle_id)
+            .Hide => try spaceman.macos.Host.hide_application(bundle_id)
+        }
+        if result is .Err(failure) {
+            let verb = match action {
+                .Quit => "quit"
+                .Hide => "hide"
+            }
+            append_agent_log_line(
+                init.paths.agent_log,
+                "command tab: could not $verb $bundle_id: ${failure.to_str()}",
+            )
+        }
+    }
+
+    fn restore_command_tab() -> str fails { spaceman.runtime.LoopHost.Error } {
+        shutdown_command_tab_quiet(init.state, init.paths)
+        let outcome = try {
+            spaceman.macos.Platform.restore_command_tab()?
+        } catch {
+            error => fail error.to_loop_host_error(.Input)
+        }
+        match outcome {
+            .Enabled => {
+                let marker = spaceman.store.command_tab_marker_path_at(init.paths.support_dir)
+                spaceman.store.remove_command_tab_marker_at(marker)
+                spaceman.macos.COMMAND_TAB_ENABLED_MESSAGE
+            }
+            .ReadbackOff => fail spaceman.runtime.LoopHost.Error {
+                kind: .Input
+                message: spaceman.macos.COMMAND_TAB_READBACK_OFF_MESSAGE
+            }
+        }
+    }
+
+    // Permission guide
+
+    fn permission_required_error() -> str {
+        let name = spaceman.macos.Platform.permission_list_name()
+        spaceman.macos.PermissionGuide.required_error_for(name)
+    }
+
+    fn permission_paused_status() -> str {
+        let name = spaceman.macos.Platform.permission_list_name()
+        spaceman.macos.PermissionGuide.paused_status_for(name)
+    }
+
+    fn permission_guide_active() -> bool {
+        spaceman.macos.Host.permission_guide_active()
+    }
+
+    fn show_permission_guide() {
+        spaceman.macos.Host.show_permission_guide()
+    }
+
+    fn close_permission_guide() {
+        spaceman.macos.Host.close_permission_guide()
+    }
+
+    fn prompt_accessibility_trust() -> bool {
+        spaceman.macos.Host.prompt_accessibility_trust()
+    }
+
+    fn settings_focus() -> spaceman.runtime.SettingsFocus {
+        spaceman.macos.Host.settings_focus()
+    }
+
+    // Status item
+
+    fn set_status_text(text: str) {
+        let next: Option<str> = .Some(text.clone())
+        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+            if snapshot.status_line == next {
+                false
+            } else {
+                snapshot.status_line = next.clone()
+                true
+            }
+        })
+    }
+
+    fn clear_status_text() {
+        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+            if snapshot.status_line.is_none() {
+                false
+            } else {
+                snapshot.status_line = .None
+                true
+            }
+        })
+    }
+
+    fn set_status_automatic(toggle: spaceman.ToggleState) {
+        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+            let before = snapshot.clone()
+            snapshot.set_automatic(toggle)
+            snapshot != before
+        })
+    }
+
+    fn set_status_accessibility(toggle: spaceman.ToggleState) {
+        let trusted = toggle.is_on()
+        let changed = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+            if snapshot.trusted == trusted {
+                false
+            } else {
+                snapshot.trusted = trusted
+                true
+            }
+        })
+        if changed && trusted {
+            spaceman.macos.Host.events_refresh_apps()
+        }
+    }
+
+    fn set_status_hud(toggle: spaceman.ToggleState) {
+        let enabled = toggle.is_on()
+        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+            if snapshot.hud_enabled == enabled {
+                false
+            } else {
+                snapshot.hud_enabled = enabled
+                true
+            }
+        })
+        set_hud_flows_enabled(init.state, toggle)
+    }
+
+    fn set_status_visible(toggle: spaceman.ToggleState) {
+        let visible = toggle.is_on()
+        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+            if snapshot.visible == visible {
+                false
+            } else {
+                snapshot.visible = visible
+                true
+            }
+        })
+    }
+
+    fn set_status_launch_at_login(status: spaceman.runtime.LoginItemStatus) {
+        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+            if snapshot.login_status == status {
+                false
+            } else {
+                snapshot.login_status = status
+                true
+            }
+        })
+    }
+
+    fn set_status_update(version: Option<str>) {
+        let next = version.clone()
+        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+            if snapshot.update_version == next {
+                false
+            } else {
+                snapshot.update_version = next.clone()
+                true
+            }
+        })
+    }
+
+    fn set_status_layouts(layouts: [spaceman.runtime.WorkspaceLayout]) {
+        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+            let before = snapshot.clone()
+            snapshot.set_layouts(layouts)
+            snapshot != before
+        })
+    }
+
+    fn set_status_menu(menu: [spaceman.runtime.DisplayWorkspaces]) {
+        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+            let before = snapshot.clone()
+            snapshot.set_menu(menu)
+            snapshot != before
+        })
+    }
+
+    // UI publish and host callbacks
+
+    fn publish_snapshot(
+        move snapshot: spaceman.runtime.UiAgentSnapshot,
+        _config_change: spaceman.runtime.ConfigChange,
+    ) {
+        // `drain_host_probes` is the single home for reloading `config.toml` into `Hud.Config`.
+        let filtered = filter_onboarding_agent_snapshot(init.state, move snapshot)
+        let hud_toggle: spaceman.ToggleState = if filtered.hud { .On } else { .Off }
+        set_hud_flows_enabled(init.state, hud_toggle)
+        note_settings_agent_snapshot(init.state, init.paths, move filtered)
+        let _ = tick_onboarding_if_open(init.state, init.paths, monotonic_now())
+    }
+
+    fn publish_hud(move event: spaceman.runtime.UiHudEvent) {
+        publish_hud_event(init.state, move event)
+    }
+
+    fn publish_hud_scrub(move scrub: spaceman.runtime.UiHudScrub) {
+        publish_hud_scrub_event(init.state, move scrub)
+    }
+
+    fn publish_toast(move toast: spaceman.runtime.UiHudEvent.Toast) {
+        trigger_hud_toast(init.state, move toast)
+    }
+
+    fn publish_workspace_change(move change: spaceman.runtime.WorkspaceChange) {
+        publish_workspace_change_to_host(init.state, init.paths.agent_log, move change)
+    }
+
+    fn publish_window_overlay(move news: spaceman.runtime.UiWindowOverlay.News) {
+        publish_window_overlay_to_host(init.state, init.paths.agent_log, move news)
+    }
+
+    fn publish_switcher(
+        move next: spaceman.runtime.UiSwitcherState,
+    ) fails { spaceman.runtime.LoopHost.Error } {
+        publish_switcher_to_host(init.state, init.paths.agent_log, move next)?
+    }
+
+    fn publish_drag_outline(outline: Option<spaceman.runtime.UiDragOutline>) {
+        publish_drag_outline_to_host(init.state, init.paths.agent_log, outline)
+    }
+
+    fn publish_ghost_displays(move displays: Vec<spaceman.runtime.UiGhostDisplay>) {
+        publish_ghost_displays_to_host(init.state, init.paths.agent_log, move displays)
+    }
+
+    fn publish_focus_cues(move cues: spaceman.runtime.UiFocusCues) {
+        publish_focus_cues_to_host(init.state, init.paths.agent_log, move cues)
+    }
+    fn publish_inventory(move inventory: spaceman.OnboardingPlan.Inventory) {
+        note_onboarding_inventory(init.state, init.paths, move inventory)
+    }
+
+    fn open_settings_pane() -> Option<spaceman.DeepLink.Pane> {
+        init.state.with_mutex { s =>
+            if s.settings.open { .Some(s.settings.pane) } else { .None }
+        }
+    }
+
+    fn open_settings() fails { spaceman.runtime.LoopHost.Error } {
+        // Match the oracle's single-window `open_settings`: while a setup tour is open (including
+        // on return from System Settings after granting Accessibility), bring the active tour
+        // forward preserving its state instead of opening a separate Settings window over it.
+        if bring_onboarding_forward_if_open(init.state, init.paths)? {
+            return
+        }
+        open_settings_window(init.state, init.paths, .None, .None)?
+    }
+
+    fn open_target(target: spaceman.DeepLink.Target) fails { spaceman.runtime.LoopHost.Error } {
+        dismiss_onboarding_window(init.state, init.paths)
+        let pane: spaceman.DeepLink.Pane = target.pane ?? .General
+        let highlight: Option<str> = if target.highlight_lab.is_some() {
+            target.highlight_lab.clone()
+        } else {
+            target.highlight_feature.clone()
+        }
+        open_settings_window(init.state, init.paths, .Some(pane), highlight)?
+    }
+
+    fn open_setup() fails { spaceman.runtime.LoopHost.Error } {
+        open_onboarding_manual(init.state, init.paths)?
+    }
+
+    fn open_arrange() fails { spaceman.runtime.LoopHost.Error } {
+        open_onboarding_arrange(init.state, init.paths)?
+    }
+
+    fn save_hud(toggle: spaceman.ToggleState) fails { spaceman.runtime.LoopHost.Error } {
+        let edited = match try spaceman.store.apply_config_edit_at(
+            init.paths.config,
+            .SetHud { state: toggle },
+        ) {
+            .Ok(result) => result
+            .Err(failure) => fail spaceman.runtime.LoopHost.Error {
+                kind: .Persist
+                message: failure.to_str()
+            }
+        }
+        apply_edited_config_to_host(init.state, init.paths, edited)
+        set_hud_flows_enabled(init.state, toggle)
+        push_settings_update(init.state, init.paths, .IfChanged, .IfChanged)
+    }
+
+    // Updater and termination
+
+    fn updater_status() -> spaceman.runtime.UiUpdateStatus {
+        Updater.status()
+    }
+
+    fn updater_revision() -> u64 {
+        Updater.revision()
+    }
+
+    fn updater_ready() -> bool {
+        Updater.is_ready()
+    }
+
+    fn updater_check_now() {
+        Updater.check_now()
+        sync_update_rejection(init.state)
+    }
+
+    fn updater_confirm_switch() {
+        let expected: Option<str> = init.state.with_mutex { mut s =>
+            if s.settings.pending_confirm_switches.is_empty() {
+                .None
+            } else {
+                (try s.settings.pending_confirm_switches.remove(0u64)).ok()
+            }
+        }
+        match move expected {
+            .Some(sha256) => Updater.confirm_switch_for(sha256)
+            .None => Updater.confirm_switch()
+        }
+        sync_update_rejection(init.state)
+    }
+
+    fn updater_open_download() {
+        Updater.open_download()
+    }
+
+    fn updater_install(
+    ) -> spaceman.runtime.InstallOutcome fails { spaceman.runtime.LoopHost.Error } {
+        Updater.install()?
+    }
+
+    fn updater_install_on_quit() {
+        Updater.install_on_quit()
+    }
+
+    fn allow_next_termination() {
+        spaceman.macos.Host.terminate_allow_next()
+    }
+
+    fn cancel_pending_termination() {
+        spaceman.macos.Host.terminate_cancel()
+    }
+}

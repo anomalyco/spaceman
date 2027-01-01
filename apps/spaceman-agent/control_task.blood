@@ -15,6 +15,78 @@ pub enum ControlReply {
     State { json: str }
 }
 
+/// Channel and flag handles owned by the control task and borrowed by `pump_control_server`.
+pub linear struct ControlPumpHandles {
+    pub requests: std.sync.Sink<spaceman.runtime.ControlRequest>
+    pub replies: std.sync.Channel<ControlReply>
+    pub has_subscribers: std.sync.Shared<std.sync.Atomic<bool>>
+    pub ready: std.sync.Shared<std.sync.Atomic<bool>>
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>
+    pub log_path: str
+}
+
+/// Releases the channel and shared-flag handles owned by `ControlPumpHandles`.
+pub fn ControlPumpHandles.release(move handles: ControlPumpHandles) {
+    let ControlPumpHandles {
+        requests,
+        replies,
+        has_subscribers,
+        ready,
+        stop,
+        log_path: _,
+    } = move handles
+    std.sync.Sink.release(move requests)
+    std.sync.Channel.release(move replies)
+    std.sync.Shared.release_atomic(move has_subscribers)
+    std.sync.Shared.release_atomic(move ready)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+/// Owned server and handles handed into `run_control_task` through a one-shot `Channel` (matching
+/// `StateWriter.Runner`, since Blood v0.0.27 forbids sharing a `linear struct` directly in `fork`).
+pub linear struct ControlTaskHandles {
+    pub server: spaceman.control.Server
+    pub pump: ControlPumpHandles
+    pub done: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Releases an unconsumed `ControlTaskHandles`, shutting down its bound `Server`.
+pub fn ControlTaskHandles.release(
+    move handles: ControlTaskHandles,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let ControlTaskHandles { server, pump, done } = move handles
+    spaceman.control.Server.shutdown(move server)
+    ControlPumpHandles.release(move pump)
+    std.sync.Shared.release_atomic(move done)
+}
+
+/// Wraps `handles` in a closed, `Shareable` one-shot handoff channel for `fork { ... }`.
+pub fn ControlTaskHandles.into_handoff(
+    move handles: ControlTaskHandles,
+) -> std.sync.Channel<ControlTaskHandles> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let handoff = std.sync.Channel.new<ControlTaskHandles>(1u64)
+    let sent = handoff.try_send(move handles)
+    match move sent {
+        .Ok(()) => {}
+        .Err(send_err) => match move send_err {
+            .Full { item } => ControlTaskHandles.release(move item)
+            .Closed { item } => ControlTaskHandles.release(move item)
+        }
+    }
+    handoff.close()
+    handoff
+}
+
+/// Drains and releases a `ControlTaskHandles` handoff channel after its `fork` task is joined.
+pub fn ControlTaskHandles.release_handoff(
+    move handoff: std.sync.Channel<ControlTaskHandles>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let leftovers = std.sync.Channel.into_vec(move handoff)
+    for leftover in move leftovers {
+        ControlTaskHandles.release(move leftover)
+    }
+}
+
 priv fn sync_subscriber_flag(
     server: spaceman.control.Server,
     has_subscribers: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -49,12 +121,7 @@ priv fn drain_control_replies(
 
 priv fn pump_control_server(
     move server: spaceman.control.Server,
-    requests: std.sync.Sink<spaceman.runtime.ControlRequest>,
-    replies: std.sync.Channel<ControlReply>,
-    has_subscribers: std.sync.Shared<std.sync.Atomic<bool>>,
-    ready: std.sync.Shared<std.sync.Atomic<bool>>,
-    stop: std.sync.Shared<std.sync.Atomic<bool>>,
-    log_path: str,
+    handles: ControlPumpHandles,
 ) -> spaceman.control.Server.Lock needs {
     spaceman.macos.Platform,
     std.sys.Fs,
@@ -64,9 +131,9 @@ priv fn pump_control_server(
     std.sys.Clock,
 } {
     loop {
-        drain_control_replies(mut server, replies)
-        sync_subscriber_flag(server, has_subscribers)
-        let should_stop = stop.with { flag => flag.load(.Acquire) }
+        drain_control_replies(mut server, handles.replies)
+        sync_subscriber_flag(server, handles.has_subscribers)
+        let should_stop = handles.stop.with { flag => flag.load(.Acquire) }
         if should_stop {
             break
         }
@@ -74,7 +141,7 @@ priv fn pump_control_server(
             .Ok(batch) => {
                 // Publish subscriber presence before queueing `.Subscribe` and waking main so
                 // `AppLoop` always sees `has_state_subscribers() == true` when draining it.
-                sync_subscriber_flag(server, has_subscribers)
+                sync_subscriber_flag(server, handles.has_subscribers)
                 if !batch.is_empty() {
                     let pushed = false
                     let cancel_menus = false
@@ -93,7 +160,7 @@ priv fn pump_control_server(
                             id: request_id.raw()
                             command: move item.command
                         }
-                        match requests.send(move routed) {
+                        match handles.requests.send(move routed) {
                             .Ok(()) => {
                                 pushed = true
                                 if is_exit_command {
@@ -107,10 +174,10 @@ priv fn pump_control_server(
                         }
                     }
                     if closed {
-                        sync_subscriber_flag(server, has_subscribers)
+                        sync_subscriber_flag(server, handles.has_subscribers)
                     }
                     if pushed {
-                        ready.with { flag => flag.store(true, .Release) }
+                        handles.ready.with { flag => flag.store(true, .Release) }
                         if cancel_menus {
                             spaceman.macos.Platform.cancel_open_menus()
                         }
@@ -122,12 +189,12 @@ priv fn pump_control_server(
                 }
             }
             .Err(error) => {
-                let stopping = stop.with { flag => flag.load(.Acquire) }
+                let stopping = handles.stop.with { flag => flag.load(.Acquire) }
                 if stopping {
                     break
                 }
                 append_agent_log_line(
-                    log_path,
+                    handles.log_path,
                     "control socket poll paused: ${error.to_str()}",
                 )
                 std.sys.Clock.sleep(spaceman.duration_from_ms(CONTROL_RETRY_SLEEP_MS))
@@ -135,26 +202,19 @@ priv fn pump_control_server(
         }
     }
 
-    drain_control_replies(mut server, replies)
+    drain_control_replies(mut server, handles.replies)
     server.flush_writes(CONTROL_FLUSH_TIMEOUT_MS)
-    has_subscribers.with { flag => flag.store(false, .Release) }
+    handles.has_subscribers.with { flag => flag.store(false, .Release) }
     spaceman.control.Server.into_lock(move server)
 }
 
-/// Runs the control socket poll loop until `stop` is set, then closes and unlinks `control.sock`
-/// while handing the still-held `control.lock` guard back through `lock_handoff` so the main thread
-/// releases it only after the worker and `StateWriter` finish.
-/// All arguments are borrowed so the function can be called directly inside `fork { ... }`.
+/// Runs the control socket poll loop until `pump.stop` is set, then closes and unlinks
+/// `control.sock` while handing the still-held `control.lock` guard back through `lock_handoff` so
+/// the main thread releases it only after the worker and `StateWriter` finish.
+/// Both channels are `Shareable` and borrowed directly inside `fork { ... }`.
 pub fn run_control_task(
-    server_handoff: std.sync.Channel<spaceman.control.Server>,
+    handoff: std.sync.Channel<ControlTaskHandles>,
     lock_handoff: std.sync.Channel<spaceman.control.Server.Lock>,
-    requests: std.sync.Sink<spaceman.runtime.ControlRequest>,
-    replies: std.sync.Channel<ControlReply>,
-    has_subscribers: std.sync.Shared<std.sync.Atomic<bool>>,
-    ready: std.sync.Shared<std.sync.Atomic<bool>>,
-    stop: std.sync.Shared<std.sync.Atomic<bool>>,
-    done: std.sync.Shared<std.sync.Atomic<bool>>,
-    log_path: str,
 ) needs {
     spaceman.macos.Platform,
     std.sys.Fs,
@@ -163,19 +223,11 @@ pub fn run_control_task(
     std.sys.Poll,
     std.sys.Clock,
 } {
-    let received: std.Result<spaceman.control.Server, std.sync.ChannelClosed> =
-        try server_handoff.recv()
+    let received: std.Result<ControlTaskHandles, std.sync.ChannelClosed> = try handoff.recv()
     match move received {
-        .Ok(server) => {
-            let lock = pump_control_server(
-                move server,
-                requests,
-                replies,
-                has_subscribers,
-                ready,
-                stop,
-                log_path,
-            )
+        .Ok(handles) => {
+            let ControlTaskHandles { server, pump, done } = move handles
+            let lock = pump_control_server(move server, pump)
             let sent = lock_handoff.try_send(move lock)
             match move sent {
                 .Ok(()) => {}
@@ -184,13 +236,17 @@ pub fn run_control_task(
                     .Closed { item } => spaceman.control.Server.Lock.release(move item)
                 }
             }
+            lock_handoff.close()
+            pump.requests.close()
+            ControlPumpHandles.release(move pump)
+            done.with { flag =>
+                flag.store(true, .Release)
+            }
+            std.sync.Shared.release_atomic(move done)
+            spaceman.macos.Platform.wake_main()
         }
-        .Err(_) => {}
+        .Err(_) => {
+            lock_handoff.close()
+        }
     }
-    lock_handoff.close()
-    requests.close()
-    done.with { flag =>
-        flag.store(true, .Release)
-    }
-    spaceman.macos.Platform.wake_main()
 }

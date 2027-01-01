@@ -379,18 +379,106 @@ priv fn run_internal_update_check(
     run_internal_update_check_for(move init, options)
 }
 
+@derive(Copy, Eq, Show)
+priv enum HelperMethodPolicy {
+    AnyEnabled
+    DirectOnly
+}
+
+priv struct ResolvedHelperTarget {
+    priv method: Updater.Method
+    priv stamped_channel: Updater.Channel
+    priv config: release.Config
+}
+
+priv struct FetchedUpdateDecision {
+    priv home_channel: str
+    priv decision: release.Decision
+}
+
+/// Validates bundle eligibility and binds requested `--channel` / `--confirm-sha256` against
+/// `init.initial_channel`, returning the resolved `release.Config`.
+priv fn resolve_internal_update_target(
+    init: Updater.Init,
+    policy: HelperMethodPolicy,
+    requested_channel: Option<Updater.Channel>,
+    confirmed_sha256: Option<str>,
+) -> std.Result<ResolvedHelperTarget, str> {
+    let (method, stamped_channel) = match init.eligibility {
+        .Enabled { method, channel } => {
+            if (policy is .DirectOnly) && !(method is .Direct) {
+                return .Err("in-place updates are disabled for this build")
+            }
+            (method, channel)
+        }
+        .Disabled => return .Err(match policy {
+            .AnyEnabled => "updates are disabled for this build"
+            .DirectOnly => "in-place updates are disabled for this build"
+        })
+    }
+    let target_channel = match resolve_helper_target_channel(
+        stamped_channel,
+        init.initial_channel,
+        requested_channel,
+        confirmed_sha256,
+    ) {
+        .Ok(target) => target
+        .Err(message) => return .Err(message)
+    }
+    let config = updater_config(target_channel, init.version)
+    .Ok(ResolvedHelperTarget { method, stamped_channel, config })
+}
+
+priv fn validate_internal_update_inputs(
+    bundle_path: str,
+    exe_path: str,
+    updates_dir: str,
+    confirmed_sha256: Option<str>,
+) -> std.Result<(), str> {
+    if validate_common_update_paths(bundle_path, exe_path, updates_dir) is .Err(msg) {
+        return .Err(msg)
+    }
+    if confirmed_sha256 is .Some(sha) && !release.is_sha256(sha) {
+        return .Err("invalid confirmed switch SHA-256")
+    }
+    .Ok(())
+}
+
+/// Shared fetch prelude for check and stage helpers after `updates_dir` is ensured (and optional
+/// check-time cleanup has run). Callers keep their own exit-code contract on `.Err`.
+priv fn fetch_internal_update_decision(
+    config: release.Config,
+    home: Option<Updater.Channel>,
+    confirmed_sha256: Option<str>,
+    updates_dir: str,
+    exe_path: str,
+) -> std.Result<FetchedUpdateDecision, str> needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let home_channel = match home {
+        .Some(channel) => channel.to_str()
+        .None => config.channel.clone()
+    }
+    if confirmed_sha256.is_some() && home_channel == config.channel {
+        return .Err("channel switch confirmation is only valid for cross-channel updates")
+    }
+    let install = match build_release_install(config, home_channel, updates_dir, exe_path) {
+        .Ok(built) => built
+        .Err(msg) => return .Err(msg)
+    }
+    let decision = match try release.fetch_decision(config, install, updates_dir) {
+        .Ok(found) => found
+        .Err(fault) => return .Err(fault.message())
+    }
+    .Ok(FetchedUpdateDecision { home_channel, decision })
+}
+
 /// Validates `--internal-update-check` options against a resolved `Updater.Init` and runs the check.
 priv fn run_internal_update_check_for(
     move init: Updater.Init,
     options: Updater.CheckOptions,
 ) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio } {
-    let .Enabled { method, channel: stamped_channel } = init.eligibility else {
-        let _ = emit_updater_event(.Error { message: "updates are disabled for this build" })
-        return 1u8
-    }
-    let target_channel = match resolve_helper_target_channel(
-        stamped_channel,
-        init.initial_channel,
+    let resolved = match resolve_internal_update_target(
+        init,
+        .AnyEnabled,
         options.target_channel,
         options.confirmed_sha256,
     ) {
@@ -400,7 +488,7 @@ priv fn run_internal_update_check_for(
             return 1u8
         }
     }
-    let config = updater_config(target_channel, init.version)
+    let ResolvedHelperTarget { method, stamped_channel, config } = move resolved
     let args = Updater.CheckArgs {
         method
         home_channel: .Some(stamped_channel)
@@ -415,16 +503,18 @@ priv fn run_internal_update_check_for(
 }
 
 /// Internal check implementation parameterized by `release.Config` for `updater_tests.blood`.
+/// Emits `ERROR` and returns `0u8` for validation/fetch failures (preserving the check contract).
 priv fn run_internal_update_check_with(
     args: Updater.CheckArgs,
     config: release.Config,
 ) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio } {
-    if validate_common_update_paths(args.bundle_path, args.exe_path, args.updates_dir) is .Err(msg) {
+    if validate_internal_update_inputs(
+        args.bundle_path,
+        args.exe_path,
+        args.updates_dir,
+        args.confirmed_sha256,
+    ) is .Err(msg) {
         let _ = emit_updater_event(.Error { message: msg })
-        return 0u8
-    }
-    if args.confirmed_sha256 is .Some(sha) && !release.is_sha256(sha) {
-        let _ = emit_updater_event(.Error { message: "invalid confirmed switch SHA-256" })
         return 0u8
     }
     if ensure_updates_dir(args.updates_dir) is .Err(msg) {
@@ -437,30 +527,20 @@ priv fn run_internal_update_check_with(
         }
         cleanup_stale_fetches(args.updates_dir)
     }
-    let home_channel = match args.home_channel {
-        .Some(channel) => channel.to_str()
-        .None => config.channel.clone()
-    }
-    if args.confirmed_sha256.is_some() && home_channel == config.channel {
-        let _ = emit_updater_event(.Error {
-            message: "channel switch confirmation is only valid for cross-channel updates"
-        })
-        return 0u8
-    }
-    let install = match build_release_install(config, home_channel, args.updates_dir, args.exe_path) {
-        .Ok(built) => built
+    let fetched = match fetch_internal_update_decision(
+        config,
+        args.home_channel,
+        args.confirmed_sha256,
+        args.updates_dir,
+        args.exe_path,
+    ) {
+        .Ok(found) => found
         .Err(msg) => {
             let _ = emit_updater_event(.Error { message: msg })
             return 0u8
         }
     }
-    let decision = match try release.fetch_decision(config, install, args.updates_dir) {
-        .Ok(found) => found
-        .Err(fault) => {
-            let _ = emit_updater_event(.Error { message: fault.message() })
-            return 0u8
-        }
-    }
+    let FetchedUpdateDecision { home_channel: _, decision } = move fetched
     let event: Updater.Event = match move decision {
         .None | .Notify => .UpToDate
         .Reject { reason } => .Error {
@@ -517,15 +597,9 @@ priv fn run_internal_update_stage_for(
     move init: Updater.Init,
     options: Updater.StageOptions,
 ) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, release.Darwin } {
-    let .Enabled { method: .Direct, channel: stamped_channel } = init.eligibility else {
-        let _ = emit_updater_event(.Error {
-            message: "in-place updates are disabled for this build"
-        })
-        return 1u8
-    }
-    let target_channel = match resolve_helper_target_channel(
-        stamped_channel,
-        init.initial_channel,
+    let resolved = match resolve_internal_update_target(
+        init,
+        .DirectOnly,
         options.target_channel,
         options.confirmed_sha256,
     ) {
@@ -535,7 +609,7 @@ priv fn run_internal_update_stage_for(
             return 1u8
         }
     }
-    let config = updater_config(target_channel, init.version)
+    let ResolvedHelperTarget { method: _, stamped_channel, config } = move resolved
     let args = Updater.StageArgs {
         home_channel: .Some(stamped_channel)
         confirmed_sha256: options.confirmed_sha256.clone()
@@ -548,17 +622,18 @@ priv fn run_internal_update_stage_for(
 }
 
 /// Internal stage-and-apply implementation parameterized by `release.Config` for
-/// `updater_tests.blood`.
+/// `updater_tests.blood`. Emits `ERROR` and returns `1u8` on validation/fetch failures.
 priv fn run_internal_update_stage_with(
     args: Updater.StageArgs,
     config: release.Config,
 ) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, release.Darwin } {
-    if validate_common_update_paths(args.bundle_path, args.exe_path, args.updates_dir) is .Err(msg) {
+    if validate_internal_update_inputs(
+        args.bundle_path,
+        args.exe_path,
+        args.updates_dir,
+        args.confirmed_sha256,
+    ) is .Err(msg) {
         let _ = emit_updater_event(.Error { message: msg })
-        return 1u8
-    }
-    if args.confirmed_sha256 is .Some(sha) && !release.is_sha256(sha) {
-        let _ = emit_updater_event(.Error { message: "invalid confirmed switch SHA-256" })
         return 1u8
     }
     let .Some(host_os) = parse_os_version(args.host_os_version) else {
@@ -569,31 +644,21 @@ priv fn run_internal_update_stage_with(
         let _ = emit_updater_event(.Error { message: msg })
         return 1u8
     }
-    let home_channel = match args.home_channel {
-        .Some(channel) => channel.to_str()
-        .None => config.channel.clone()
-    }
     let leaving_beta = (args.home_channel is .Some(.Beta)) && config.channel != "beta"
-    if args.confirmed_sha256.is_some() && home_channel == config.channel {
-        let _ = emit_updater_event(.Error {
-            message: "channel switch confirmation is only valid for cross-channel updates"
-        })
-        return 1u8
-    }
-    let install = match build_release_install(config, home_channel, args.updates_dir, args.exe_path) {
-        .Ok(built) => built
+    let fetched = match fetch_internal_update_decision(
+        config,
+        args.home_channel,
+        args.confirmed_sha256,
+        args.updates_dir,
+        args.exe_path,
+    ) {
+        .Ok(found) => found
         .Err(msg) => {
             let _ = emit_updater_event(.Error { message: msg })
             return 1u8
         }
     }
-    let decision = match try release.fetch_decision(config, install, args.updates_dir) {
-        .Ok(found) => found
-        .Err(fault) => {
-            let _ = emit_updater_event(.Error { message: fault.message() })
-            return 1u8
-        }
-    }
+    let FetchedUpdateDecision { home_channel, decision } = move fetched
     let (download, is_confirmed_switch) = match move decision {
         .None | .Notify => {
             let _ = emit_updater_event(.UpToDate)

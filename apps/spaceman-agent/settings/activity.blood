@@ -9,7 +9,6 @@ priv struct SettingsActivityCache {
     priv rotated_stamp: Option<SettingsFileStamp>
     priv live_offset: u64
     priv lines: Vec<spaceman.JournalLine>
-    priv skipped: u64
     priv read_error: Option<str>
     priv cached_activity: Option<spaceman.macos.SettingsWindow.Activity>
 }
@@ -21,7 +20,6 @@ priv fn settings_activity_cache_new() -> SettingsActivityCache {
         rotated_stamp: .None
         live_offset: 0u64
         lines: []
-        skipped: 0u64
         read_error: .None
         cached_activity: .None
     }
@@ -225,15 +223,14 @@ priv fn settings_build_activity(
 priv fn settings_activity_read_full(
     rotated_path: str,
     live_path: str,
-) -> (Vec<spaceman.JournalLine>, u64, u64) needs { std.sys.Fs } fails { spaceman.store.Error } {
+) -> (Vec<spaceman.JournalLine>, u64) needs { std.sys.Fs } fails { spaceman.store.Error } {
     let rotated_paths: [str; 1] = [rotated_path.clone()]
     let rotated = spaceman.store.read_journal(rotated_paths)?
     let live = spaceman.store.read_journal_from(live_path, 0u64)?
-    let skipped = std.u64.saturating_add(rotated.skipped, live.skipped)
     let live_offset = live.offset
     let lines = move rotated.lines
     lines.append_move(move live.lines)
-    (move lines, skipped, live_offset)
+    (move lines, live_offset)
 }
 
 priv fn settings_activity_same_file(
@@ -264,6 +261,7 @@ priv fn settings_activity_poll_paths(
 
     if !force
         && cache.loaded
+        && cache.read_error.is_none()
         && cache.live_stamp == live_stamp
         && cache.rotated_stamp == rotated_stamp
     {
@@ -284,7 +282,6 @@ priv fn settings_activity_poll_paths(
                 match try spaceman.store.read_journal_from(live_path, cache.live_offset) {
                     .Ok(tail) => {
                         cache.live_offset = tail.offset
-                        cache.skipped = std.u64.saturating_add(cache.skipped, tail.skipped)
                         cache.lines.append_move(move tail.lines)
                         cache.lines.retain { line => line.t >= cutoff }
                         cache.live_stamp = live_stamp
@@ -304,18 +301,18 @@ priv fn settings_activity_poll_paths(
             cache.live_stamp = live_stamp
             cache.rotated_stamp = rotated_stamp
             match try settings_activity_read_full(rotated_path, live_path) {
-                .Ok((lines, skipped, live_offset)) => {
+                .Ok((lines, live_offset)) => {
                     let kept = move lines
                     kept.retain { line => line.t >= cutoff }
                     cache.read_error = .None
                     cache.lines = move kept
-                    cache.skipped = skipped
                     cache.live_offset = live_offset
                 }
                 .Err(failure) => {
                     cache.read_error = .Some(failure.to_str())
+                    cache.live_stamp = .None
+                    cache.rotated_stamp = .None
                     cache.lines.clear()
-                    cache.skipped = 0u64
                     cache.live_offset = 0u64
                 }
             }

@@ -1,0 +1,226 @@
+/// Pure key-press resolution, conflict mapping, and `OnboardingWindow.Snapshot` projection.
+namespace spaceman_agent
+
+priv fn onboarding_no_layout_key(
+    _chord: spaceman.Chord,
+) -> Option<spaceman.OnboardingDemo.KeyPress> {
+    .None
+}
+
+priv fn onboarding_resolve_presses(
+    chords: [Option<spaceman.Chord>; 4],
+    layout: Option<spaceman.KeyboardLayout>,
+) -> [Option<spaceman.OnboardingDemo.KeyPress>; 4] {
+    let presses = spaceman.OnboardingDemo.presses(chords, onboarding_no_layout_key)
+    let .Some(active_layout) = layout else {
+        return presses
+    }
+    for index in 0u64..4u64 {
+        if presses[index].is_none() {
+            if chords[index] is .Some(chord) {
+                if spaceman.HotkeyPlan.key_press(active_layout, chord)
+                    is .Some((key_code, modifiers))
+                {
+                    presses[index] = .Some(spaceman.OnboardingDemo.KeyPress {
+                        key_code
+                        modifiers
+                    })
+                }
+            }
+        }
+    }
+    presses
+}
+
+priv fn onboarding_conflict_from_window(
+    conflict: spaceman.macos.OnboardingWindow.Conflict,
+) -> spaceman.OnboardingConflict {
+    match conflict {
+        .StageManager => .StageManager
+        .EdgeTiling => .EdgeTiling
+        .WindowManager { pid, bundle_id, name } => .OtherWindowManager {
+            bundle_id: bundle_id.clone()
+            name: name.clone()
+            pid
+        }
+    }
+}
+
+priv fn onboarding_conflict_to_window(
+    conflict: spaceman.OnboardingConflict,
+) -> spaceman.macos.OnboardingWindow.Conflict {
+    match conflict {
+        .StageManager => .StageManager
+        .EdgeTiling => .EdgeTiling
+        .OtherWindowManager { bundle_id, name, pid } => .WindowManager {
+            pid
+            bundle_id: bundle_id.clone()
+            name: name.clone()
+        }
+    }
+}
+
+priv fn onboarding_conflicts_from_window(
+    conflicts: [spaceman.macos.OnboardingWindow.Conflict],
+) -> Vec<spaceman.OnboardingConflict> {
+    let out = Vec.with_capacity<spaceman.OnboardingConflict>(conflicts.len())
+    for conflict in conflicts {
+        out.push(onboarding_conflict_from_window(conflict))
+    }
+    out
+}
+
+priv fn onboarding_demo_desk_to_window(
+    desk: spaceman.OnboardingDemo.Desk,
+) -> spaceman.macos.OnboardingWindow.DemoDesk {
+    let mode: spaceman.macos.OnboardingWindow.DemoMode = match desk.mode {
+        .Tiled => .Tiled
+        .Floated => .Floated
+        .Fullscreen => .Fullscreen
+    }
+    let focus: spaceman.macos.OnboardingWindow.DemoSlot =
+        if desk.focus == 0u64 { .First } else { .Second }
+    spaceman.macos.OnboardingWindow.DemoDesk { mode, focus }
+}
+
+priv fn onboarding_login_status_to_window(
+    status: spaceman.runtime.UiLaunchAtLogin,
+) -> spaceman.macos.OnboardingWindow.LoginStatus {
+    match status {
+        .Off => .Off
+        .On => .On
+        .NeedsApproval => .NeedsApproval
+        .Failed { message } => .Failed { message: message.clone() }
+    }
+}
+
+priv fn onboarding_controller_build_snapshot(
+    controller: OnboardingController,
+    options: OnboardingSnapshotOptions,
+) -> Option<spaceman.macos.OnboardingWindow.Snapshot> {
+    let .Some(tour) = controller.tour else {
+        return .None
+    }
+    let flow_view = tour.flow.snapshot()
+    let step: spaceman.macos.OnboardingWindow.Step = match flow_view.step {
+        .Welcome => .Welcome
+        .Setup => .Setup
+        .Arrange => .Arrange
+        .TryIt => .TryIt
+    }
+    let direction: spaceman.macos.OnboardingWindow.Direction = if flow_view.direction > 0i32 {
+        .Forward
+    } else if flow_view.direction < 0i32 {
+        .Backward
+    } else {
+        .None
+    }
+    let accessibility: spaceman.macos.OnboardingWindow.PermissionState =
+        match flow_view.accessibility {
+            .Allow => .Missing
+            .Waiting => .Waiting
+            .Allowed => .Granted
+        }
+    let conflicts = Vec.with_capacity<spaceman.macos.OnboardingWindow.Conflict>(
+        tour.conflicts.len(),
+    )
+    for conflict in tour.conflicts {
+        conflicts.push(onboarding_conflict_to_window(conflict))
+    }
+    let workspaces = Vec.with_capacity<spaceman.macos.OnboardingWindow.WorkspaceCard>(
+        tour.board.plan.workspaces.len(),
+    )
+    for entry in tour.board.plan.workspaces {
+        workspaces.push(spaceman.macos.OnboardingWindow.WorkspaceCard {
+            workspace: entry.workspace
+            screen: entry.screen
+            label: entry.workspace.to_str()
+            keycaps: spaceman.ShortcutCatalog.workspace_switch_keycaps(
+                options.shortcuts,
+                entry.workspace,
+            )
+            tiles: entry.tiles.clone()
+        })
+    }
+    let chords = spaceman.OnboardingDemo.chords(
+        options.shortcuts,
+        options.named_workspaces.view_of(),
+    )
+    let demo = tour.play.demo
+    let (prompt_kind, prompt_index, prompt_title, prompt_keycaps): (
+        spaceman.macos.OnboardingWindow.PromptKind,
+        u8,
+        str,
+        Vec<spaceman.macos.OnboardingWindow.Keycap>,
+    ) = match tour.play.card() {
+        .Lesson { index, learned } => {
+            let lesson = tour.play.lesson(index)
+            let kind: spaceman.macos.OnboardingWindow.PromptKind =
+                if learned { .LessonLearned } else { .Lesson }
+            let caps: Vec<spaceman.macos.OnboardingWindow.Keycap> =
+                match chords[lesson.action.index()] {
+                    .Some(chord) => {
+                        let held = tour.play.caps(lesson.action, chord)
+                        let mapped = Vec.with_capacity<spaceman.macos.OnboardingWindow.Keycap>(
+                            held.len(),
+                        )
+                        for cap in move held {
+                            mapped.push(spaceman.macos.OnboardingWindow.Keycap {
+                                legend: move cap.legend
+                                down: cap.down
+                            })
+                        }
+                        mapped
+                    }
+                    .None => []
+                }
+            (
+                kind,
+                std.num.min(index, std.u8.MAX.to_u64()).to_u8(),
+                lesson.title.clone(),
+                move caps,
+            )
+        }
+        .Ready => (.Ready, 0u8, "", [])
+    }
+    let try_it = spaceman.macos.OnboardingWindow.TryIt {
+        workspace: if demo.workspace() == 0u64 { .First } else { .Second }
+        first_desk: onboarding_demo_desk_to_window(demo.desk(0u64))
+        second_desk: onboarding_demo_desk_to_window(demo.desk(1u64))
+        learned_count: std.num.min(
+            demo.learned(),
+            spaceman.macos.ONBOARDING_MAX_LESSONS.to_u64(),
+        ).to_u8()
+        lesson_count: spaceman.ONBOARDING_DEMO_LESSONS.len().to_u8()
+        prompt_kind
+        prompt_index
+        prompt_title
+        prompt_keycaps
+        show_modifier_picker: options.shortcuts.defaults
+        shortcut_modifier: options.shortcuts.modifier.source()
+    }
+    .Some(spaceman.macos.OnboardingWindow.Snapshot {
+        appearance: options.appearance
+        step
+        direction
+        step_index: std.num.min(flow_view.index, std.u8.MAX.to_u64()).to_u8()
+        step_count: std.num.min(flow_view.count, std.u8.MAX.to_u64()).to_u8()
+        accessibility
+        reduce_motion: options.reduce_motion
+        ready: flow_view.ready
+        tiling: flow_view.tiling
+        can_go_back: flow_view.can_go_back
+        manual: flow_view.manual
+        launch_at_login: flow_view.launch_at_login
+        float_window: flow_view.step is .TryIt
+        nothing_to_arrange: tour.board.is_nothing_to_arrange()
+        login_status: onboarding_login_status_to_window(controller.login_status)
+        permission_list_name: options.permission_list_name.clone()
+        permission_waiting_hint: options.permission_waiting_hint.clone()
+        undo_notice: tour.undo_notice.clone()
+        conflicts
+        workspaces
+        floating: tour.board.plan.floating.clone()
+        try_it
+    })
+}

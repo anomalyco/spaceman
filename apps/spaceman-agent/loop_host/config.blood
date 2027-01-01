@@ -1,0 +1,118 @@
+/// Locked `config.toml` edits, default-on-missing loading, and `Hud.Config` derivation.
+namespace spaceman_agent
+
+priv const DEFAULT_CONFIG_SOURCE: str = "version = 1\n"
+
+priv fn ensure_config_file_exists(
+    path: str,
+) needs { std.sys.Fs } fails { spaceman.runtime.LoopHost.Error } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => return
+        .Err(error) if error.kind is .NotFound => {}
+        .Err(error) => fail spaceman.runtime.LoopHost.Error {
+            kind: .Persist
+            message: "failed to inspect $path: ${spaceman.store.format_os_error(error)}"
+        }
+    }
+    let lock = try {
+        spaceman.store.ConfigLock.acquire(path)?
+    } catch {
+        error => fail spaceman.runtime.LoopHost.Error {
+            kind: .Persist
+            message: "failed to lock $path: ${spaceman.store.format_config_error(error)}"
+        }
+    }
+    defer spaceman.store.ConfigLock.release(move lock)
+    if (try std.sys.Fs.lstat(path)).is_ok() {
+        return
+    }
+    try {
+        spaceman.store.write_config_atomic(path, std.bytes.of_str(DEFAULT_CONFIG_SOURCE))?
+    } catch {
+        error => fail spaceman.runtime.LoopHost.Error {
+            kind: .Persist
+            message: "failed to create $path: ${spaceman.store.format_config_error(error)}"
+        }
+    }
+}
+
+priv fn rule_action_to_hud_place(
+    action: spaceman.RuleAction,
+) -> spaceman.macos.Hud.Place {
+    match action {
+        .Route { workspace } => .Workspace { workspace }
+        .Float => .Float
+        .Pin => .Pin
+        .Tile => .Tile
+        .Ignore => .Ignore
+    }
+}
+
+priv fn hud_place_to_rule_action(
+    place: spaceman.macos.Hud.Place,
+) -> spaceman.RuleAction {
+    match place {
+        .Workspace { workspace } => .Route { workspace }
+        .Float => .Float
+        .Pin => .Pin
+        .Tile => .Tile
+        .Ignore => .Ignore
+    }
+}
+
+priv fn read_app_place_at(
+    path: str,
+    bundle_id: str,
+) -> Option<spaceman.macos.Hud.Place> needs { std.sys.Fs } {
+    let .Ok(.Some(source)) = try spaceman.store.read_config_source_at(path) else {
+        return .None
+    }
+    match spaceman.config.read_app_wide_rule(source, bundle_id) {
+        .Some(action) => .Some(rule_action_to_hud_place(action))
+        .None => .None
+    }
+}
+
+priv fn save_app_place_at(
+    path: str,
+    bundle_id: str,
+    place: Option<spaceman.macos.Hud.Place>,
+) -> spaceman.config.EditedConfig needs { std.sys.Fs } fails { spaceman.runtime.LoopHost.Error } {
+    let action: Option<spaceman.RuleAction> = match place {
+        .Some(value) => .Some(hud_place_to_rule_action(value))
+        .None => .None
+    }
+    let edit = spaceman.config.Edit.SetAppWideRule {
+        bundle_id: bundle_id.clone()
+        action
+    }
+    match try spaceman.store.apply_config_edit_at(path, edit) {
+        .Ok(edited) => edited
+        .Err(failure) => fail spaceman.runtime.LoopHost.Error {
+            kind: .Persist
+            message: failure.to_str()
+        }
+    }
+}
+
+/// Loads `config.toml` at `path`, returning `Config.default()` when the file is missing (matching
+/// `spaceman.store.load_config`) and failing on unreadable or invalid files.
+priv fn load_config_or_default_at(
+    path: str,
+) -> spaceman.config.Config needs { std.sys.Fs } fails { spaceman.store.Error } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Err(error) if error.kind is .NotFound => spaceman.config.Config.default()
+        .Ok(_) | .Err(_) => spaceman.store.load_config_at(path)?
+    }
+}
+
+/// Single derivation of `Hud.Config` from a parsed `Config` and the live host motion policy.
+priv fn hud_config_from(
+    config: spaceman.config.Config,
+) -> spaceman.macos.Hud.Config needs { spaceman.macos.Host } {
+    spaceman.macos.Hud.Config {
+        style: config.hud_style()
+        position: config.hud_position()
+        motion: spaceman.macos.Host.motion_policy()
+    }
+}

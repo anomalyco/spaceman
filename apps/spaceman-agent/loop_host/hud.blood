@@ -1,0 +1,561 @@
+/// HUD slot assignment, workspace/scrub/toast `Hud.Flow` timers, and HUD interaction events.
+///
+/// Privacy invariant: never reads, logs, or forwards window titles or `AXDocument` values.
+namespace spaceman_agent
+
+priv fn find_or_assign_hud_slot(mut slots: Vec<HudSlot>, display_id: str) -> Option<u64> {
+    for i in 0..slots.len() {
+        if slots[i].display_id == display_id {
+            return .Some(i)
+        }
+    }
+    for i in 0..slots.len() {
+        if slots[i].display_id.is_empty() {
+            slots[i].display_id = display_id.clone()
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn trigger_hud_toast(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    move toast: spaceman.runtime.UiHudEvent.Toast,
+) needs { spaceman.macos.Host, std.sys.Clock } {
+    let now_ms = monotonic_now_ms()
+    let motion = spaceman.macos.Host.motion_policy()
+    let slot: Option<spaceman.runtime.UiHudEvent.Toast> = .Some(move toast)
+    let command: Option<spaceman.macos.Hud.Command> = state.with_mutex { mut s =>
+        s.hud_config.motion = motion
+        match slot.take() {
+            .None => .None
+            .Some(item) => {
+                let transition = s.hud_toast_flow.trigger_toast(move item, now_ms)
+                if transition is .Ignored {
+                    .None
+                } else {
+                    match s.hud_toast_flow.toast_snapshot(motion) {
+                        .Some(snapshot) => {
+                            // Keep workspace slot flows and the dedicated toast panel mutually
+                            // exclusive so stale workspace timers cannot fire behind a toast.
+                            for hud_slot in mut s.hud_slots {
+                                if hud_slot.flow.is_up() {
+                                    hud_slot.flow.dismiss()
+                                }
+                            }
+                            .Some(.Toast {
+                                config: s.hud_config
+                                shown: snapshot.shown
+                                toast: move snapshot.toast
+                            })
+                        }
+                        .None => .None
+                    }
+                }
+            }
+        }
+    }
+    if command is .Some(cmd) {
+        apply_hud_quiet(cmd)
+    }
+}
+
+priv fn set_hud_flows_enabled_in_state(
+    mut s: MainHostState,
+    toggle: spaceman.ToggleState,
+    now_ms: u64,
+    motion: spaceman.macos.MotionPolicy,
+) -> Option<spaceman.macos.Hud.Command> {
+    let next = toggle.is_on()
+    s.hud_config.motion = motion
+    if s.hud_enabled == next {
+        return .None
+    }
+    s.hud_enabled = next
+    let panels: Vec<spaceman.macos.Hud.PanelUpdate> = []
+    for i in 0..s.hud_slots.len() {
+        let changed = s.hud_slots[i].flow.set_enabled(toggle, now_ms)
+        if changed && !next {
+            if s.hud_slots[i].flow.workspace_snapshot(motion) is .Some(snapshot) {
+                panels.push(spaceman.macos.Hud.PanelUpdate.from_snapshot(
+                    i.to_u8(),
+                    .Update,
+                    move snapshot,
+                ))
+            }
+        }
+    }
+    if !panels.is_empty() {
+        .Some(.SyncDisplays { config: s.hud_config, panels: move panels })
+    } else {
+        .None
+    }
+}
+
+priv fn set_hud_flows_enabled(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    toggle: spaceman.ToggleState,
+) needs { spaceman.macos.Host, std.sys.Clock } {
+    let next = toggle.is_on()
+    if (state.with_mutex { s => s.hud_enabled == next }) {
+        return
+    }
+    let now_ms = monotonic_now_ms()
+    let motion = spaceman.macos.Host.motion_policy()
+    let command: Option<spaceman.macos.Hud.Command> = state.with_mutex { mut s =>
+        set_hud_flows_enabled_in_state(mut s, toggle, now_ms, motion)
+    }
+    if command is .Some(cmd) {
+        apply_hud_quiet(cmd)
+    }
+}
+
+priv fn publish_hud_event_in_state(
+    mut s: MainHostState,
+    move ev: spaceman.runtime.UiHudEvent,
+    now_ms: u64,
+    motion: spaceman.macos.MotionPolicy,
+) -> Option<spaceman.macos.Hud.Command> {
+    s.hud_config.motion = motion
+    let slot_count = s.hud_slots.len()
+    let needs_hide = Vec.with_capacity<bool>(slot_count)
+    let shown_or_updated = Vec.with_capacity<bool>(slot_count)
+    // Match oracle `overlay::assign_panels` + `Panels::assign`: keep slots whose display is still
+    // present, dismiss and free omitted slots first, then assign newly seen displays to free slots.
+    for i in 0..slot_count {
+        let is_empty = s.hud_slots[i].display_id.is_empty()
+        let kept = !is_empty && (for row in ev.displays {
+            if row.id == s.hud_slots[i].display_id {
+                break true
+            }
+        } else {
+            false
+        })
+        if !is_empty && !kept {
+            let was_up = s.hud_slots[i].flow.is_up()
+            s.hud_slots[i].flow.dismiss()
+            s.hud_slots[i].display_id = ""
+            needs_hide.push(was_up)
+        } else {
+            needs_hide.push(false)
+        }
+        shown_or_updated.push(false)
+    }
+
+    let panels: Vec<spaceman.macos.Hud.PanelUpdate> = []
+    let any_workspace_shown = false
+    for row in move ev.displays {
+        let .Some(index) = find_or_assign_hud_slot(mut s.hud_slots, row.id) else {
+            continue
+        }
+        let transition = s.hud_slots[index].flow.trigger(move row, now_ms)
+        let action: Option<spaceman.macos.Hud.PanelAction> = match transition {
+            .Ignored => .None
+            .Show => .Some(.Show)
+            .Update => .Some(.Update)
+        }
+        if action is .Some(panel_action) {
+            if s.hud_slots[index].flow.workspace_snapshot(motion) is .Some(snapshot) {
+                shown_or_updated[index] = true
+                any_workspace_shown = true
+                panels.push(spaceman.macos.Hud.PanelUpdate.from_snapshot(
+                    index.to_u8(),
+                    panel_action,
+                    move snapshot,
+                ))
+            }
+        }
+    }
+
+    for i in 0..slot_count {
+        if needs_hide[i] && !shown_or_updated[i] {
+            panels.push(spaceman.macos.Hud.PanelUpdate.hide(i.to_u8(), .HideInstant))
+        }
+    }
+
+    if panels.is_empty() {
+        .None
+    } else {
+        if any_workspace_shown && s.hud_toast_flow.is_up() {
+            s.hud_toast_flow.dismiss()
+        }
+        .Some(.SyncDisplays { config: s.hud_config, panels: move panels })
+    }
+}
+
+priv fn publish_hud_event(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    move event: spaceman.runtime.UiHudEvent,
+) needs { spaceman.macos.Host, std.sys.Clock } {
+    let now_ms = monotonic_now_ms()
+    let motion = spaceman.macos.Host.motion_policy()
+    let slot: Option<spaceman.runtime.UiHudEvent> = .Some(move event)
+    let command: Option<spaceman.macos.Hud.Command> = state.with_mutex { mut s =>
+        match slot.take() {
+            .Some(ev) => publish_hud_event_in_state(mut s, move ev, now_ms, motion)
+            .None => .None
+        }
+    }
+    if command is .Some(cmd) {
+        apply_hud_quiet(cmd)
+    }
+}
+
+priv fn publish_hud_scrub_in_state(
+    mut s: MainHostState,
+    move scrub: spaceman.runtime.UiHudScrub,
+    now_ms: u64,
+    motion: spaceman.macos.MotionPolicy,
+) -> Option<spaceman.macos.Hud.Command> {
+    s.hud_config.motion = motion
+    let panels: Vec<spaceman.macos.Hud.PanelUpdate> = []
+    let any_workspace_shown = false
+    match move scrub {
+        .Active { row, position, selected } => {
+            let slot_count = s.hud_slots.len()
+            let needs_hide = Vec.with_capacity<bool>(slot_count)
+            let shown_or_updated = Vec.with_capacity<bool>(slot_count)
+            for i in 0..slot_count {
+                let is_empty = s.hud_slots[i].display_id.is_empty()
+                if !is_empty && s.hud_slots[i].display_id != row.id {
+                    let was_up = s.hud_slots[i].flow.is_up()
+                    s.hud_slots[i].flow.dismiss()
+                    s.hud_slots[i].display_id = ""
+                    needs_hide.push(was_up)
+                } else {
+                    needs_hide.push(false)
+                }
+                shown_or_updated.push(false)
+            }
+            if find_or_assign_hud_slot(mut s.hud_slots, row.id) is .Some(index) {
+                let transition = s.hud_slots[index].flow.scrub_update(
+                    move row,
+                    position,
+                    selected,
+                    now_ms,
+                )
+                let action: Option<spaceman.macos.Hud.PanelAction> = match transition {
+                    .Ignored => .None
+                    .Show => .Some(.Show)
+                    .Update => .Some(.Update)
+                }
+                if action is .Some(panel_action) {
+                    if s.hud_slots[index].flow.workspace_snapshot(motion) is .Some(snapshot) {
+                        shown_or_updated[index] = true
+                        any_workspace_shown = true
+                        panels.push(spaceman.macos.Hud.PanelUpdate.from_snapshot(
+                            index.to_u8(),
+                            panel_action,
+                            move snapshot,
+                        ))
+                    }
+                }
+            }
+            for i in 0..slot_count {
+                if needs_hide[i] && !shown_or_updated[i] {
+                    panels.push(spaceman.macos.Hud.PanelUpdate.hide(i.to_u8(), .HideInstant))
+                }
+            }
+        }
+        .Commit { display_id, target } => {
+            for i in 0..s.hud_slots.len() {
+                let matches_display = s.hud_slots[i].display_id == display_id
+                if !matches_display && !s.hud_slots[i].flow.is_scrubbing() {
+                    continue
+                }
+                if s.hud_slots[i].flow.scrub_commit(target, now_ms) {
+                    if s.hud_slots[i].flow.workspace_snapshot(motion) is .Some(snapshot) {
+                        panels.push(spaceman.macos.Hud.PanelUpdate.from_snapshot(
+                            i.to_u8(),
+                            .Update,
+                            move snapshot,
+                        ))
+                    }
+                }
+            }
+        }
+        .Cancel { display_id } => {
+            for i in 0..s.hud_slots.len() {
+                let matches_display = s.hud_slots[i].display_id == display_id
+                if !matches_display && !s.hud_slots[i].flow.is_scrubbing() {
+                    continue
+                }
+                if s.hud_slots[i].flow.scrub_cancel(now_ms) {
+                    if s.hud_slots[i].flow.workspace_snapshot(motion) is .Some(snapshot) {
+                        panels.push(spaceman.macos.Hud.PanelUpdate.from_snapshot(
+                            i.to_u8(),
+                            .Update,
+                            move snapshot,
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    if panels.is_empty() {
+        .None
+    } else {
+        if any_workspace_shown && s.hud_toast_flow.is_up() {
+            s.hud_toast_flow.dismiss()
+        }
+        .Some(.SyncDisplays { config: s.hud_config, panels: move panels })
+    }
+}
+
+priv fn publish_hud_scrub_event(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    move scrub: spaceman.runtime.UiHudScrub,
+) needs { spaceman.macos.Host, std.sys.Clock } {
+    let now_ms = monotonic_now_ms()
+    let motion = spaceman.macos.Host.motion_policy()
+    let slot: Option<spaceman.runtime.UiHudScrub> = .Some(move scrub)
+    let command: Option<spaceman.macos.Hud.Command> = state.with_mutex { mut s =>
+        match slot.take() {
+            .Some(item) => publish_hud_scrub_in_state(mut s, move item, now_ms, motion)
+            .None => .None
+        }
+    }
+    if command is .Some(cmd) {
+        apply_hud_quiet(cmd)
+    }
+}
+
+priv fn tick_hud_flows_in_state(
+    mut s: MainHostState,
+    now_ms: u64,
+    motion: spaceman.macos.MotionPolicy,
+) -> (Option<spaceman.macos.Hud.Command>, Option<spaceman.macos.Hud.Command>, Option<u64>) {
+    s.hud_config.motion = motion
+    let panels: Vec<spaceman.macos.Hud.PanelUpdate> = []
+    let next_ms: Option<u64> = .None
+    for i in 0..s.hud_slots.len() {
+        let tick = s.hud_slots[i].flow.tick(now_ms)
+        match tick {
+            .Idle => {}
+            .Arrive | .Leave => {
+                if s.hud_slots[i].flow.workspace_snapshot(motion) is .Some(snapshot) {
+                    panels.push(spaceman.macos.Hud.PanelUpdate.from_snapshot(
+                        i.to_u8(),
+                        .Update,
+                        move snapshot,
+                    ))
+                }
+            }
+            .Gone => {
+                panels.push(spaceman.macos.Hud.PanelUpdate.hide(i.to_u8(), .HideInstant))
+            }
+        }
+        if s.hud_slots[i].flow.remaining_ms(now_ms) is .Some(rem) {
+            next_ms = match next_ms {
+                .Some(best) => .Some(std.num.min(best, rem))
+                .None => .Some(rem)
+            }
+        }
+    }
+    let toast_out: Option<spaceman.macos.Hud.Command> = match s.hud_toast_flow.tick(now_ms) {
+        .Idle => .None
+        .Arrive | .Leave => match s.hud_toast_flow.toast_snapshot(motion) {
+            .Some(snapshot) => .Some(.Toast {
+                config: s.hud_config
+                shown: snapshot.shown
+                toast: move snapshot.toast
+            })
+            .None => .None
+        }
+        .Gone => .Some(.Toast {
+            config: s.hud_config
+            shown: false
+            toast: spaceman.runtime.UiHudEvent.Toast.paused("")
+        })
+    }
+    if s.hud_toast_flow.remaining_ms(now_ms) is .Some(rem) {
+        next_ms = match next_ms {
+            .Some(best) => .Some(std.num.min(best, rem))
+            .None => .Some(rem)
+        }
+    }
+    let sync_out: Option<spaceman.macos.Hud.Command> = if panels.is_empty() {
+        .None
+    } else {
+        .Some(.SyncDisplays { config: s.hud_config, panels: move panels })
+    }
+    (move sync_out, move toast_out, next_ms)
+}
+
+/// Advances all `Hud.Flow` timers and returns the soonest remaining delay in milliseconds.
+priv fn tick_hud_flows(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+) -> Option<u64> needs { spaceman.macos.Host, std.sys.Clock } {
+    let any_up = state.with_mutex { s =>
+        s.hud_toast_flow.is_up() || (s.hud_slots.any { slot => slot.flow.is_up() })
+    }
+    if !any_up {
+        return .None
+    }
+    let now_ms = monotonic_now_ms()
+    let motion = spaceman.macos.Host.motion_policy()
+    let (panels_cmd, toast_cmd, soonest) = state.with_mutex { mut s =>
+        tick_hud_flows_in_state(mut s, now_ms, motion)
+    }
+    if panels_cmd is .Some(cmd) {
+        apply_hud_quiet(cmd)
+    }
+    if toast_cmd is .Some(cmd) {
+        apply_hud_quiet(cmd)
+    }
+    soonest
+}
+
+priv fn hud_slot_update_command(
+    mut state: MainHostState,
+    idx: u64,
+    motion: spaceman.macos.MotionPolicy,
+) -> Option<spaceman.macos.Hud.Command> {
+    state.hud_config.motion = motion
+    if idx >= state.hud_slots.len() {
+        return .None
+    }
+    let .Some(snapshot) = state.hud_slots[idx].flow.workspace_snapshot(motion) else {
+        return .None
+    }
+    let panels: Vec<spaceman.macos.Hud.PanelUpdate> = [
+        spaceman.macos.Hud.PanelUpdate.from_snapshot(idx.to_u8(), .Update, move snapshot),
+    ]
+    .Some(.SyncDisplays { config: state.hud_config, panels: move panels })
+}
+
+priv fn handle_hud_event(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    move event: spaceman.macos.HudEvent,
+) -> bool needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let now_ms = monotonic_now_ms()
+    match move event {
+        .HoverCapsule { slot, hovered } => {
+            let idx = slot.to_u64()
+            let toggle: spaceman.ToggleState = if hovered { .On } else { .Off }
+            let resurrected = state.with_mutex { mut s =>
+                if idx < s.hud_slots.len() {
+                    let was_shown = s.hud_slots[idx].flow.is_shown()
+                    let _ = s.hud_slots[idx].flow.set_hovered(toggle, now_ms)
+                    !was_shown && s.hud_slots[idx].flow.is_shown()
+                } else {
+                    false
+                }
+            }
+            if resurrected {
+                let motion = spaceman.macos.Host.motion_policy()
+                let command = state.with_mutex { mut s =>
+                    hud_slot_update_command(mut s, idx, motion)
+                }
+                if command is .Some(cmd) {
+                    apply_hud_quiet(cmd)
+                }
+            }
+            false
+        }
+        .SwitchWorkspace { workspace, .. } => {
+            push_host_action(state, .Ui { action: .SwitchWorkspace { workspace } })
+            true
+        }
+        .SecondaryClick { slot, workspace, x, y, bundle_id } => {
+            let current = read_app_place_at(paths.config, bundle_id)
+            let default_mode = spaceman.macos.Hud.DefaultPlacement.for_bundle(bundle_id)
+            let app_name = spaceman.macos.Host.app_name(bundle_id)
+            let menu = spaceman.macos.Hud.Menu.build(app_name, workspace, current, default_mode)
+            let idx = slot.to_u64()
+            let motion = spaceman.macos.Host.motion_policy()
+            let (config, sync_command) = state.with_mutex { mut s =>
+                s.hud_config.motion = motion
+                let command: Option<spaceman.macos.Hud.Command> = if idx < s.hud_slots.len() {
+                    let was_shown = s.hud_slots[idx].flow.is_shown()
+                    let _ = s.hud_slots[idx].flow.set_menu_open(.On, now_ms)
+                    if !was_shown && s.hud_slots[idx].flow.is_shown() {
+                        hud_slot_update_command(mut s, idx, motion)
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                (s.hud_config, move command)
+            }
+            if sync_command is .Some(cmd) {
+                apply_hud_quiet(cmd)
+            }
+            apply_hud_quiet(.ShowAppMenu {
+                config
+                slot
+                x
+                y
+                workspace
+                bundle_id: move bundle_id
+                menu: move menu
+            })
+            false
+        }
+        .MenuClosed { slot } => {
+            let idx = slot.to_u64()
+            state.with_mutex { mut s =>
+                if idx < s.hud_slots.len() {
+                    let _ = s.hud_slots[idx].flow.set_menu_open(.Off, now_ms)
+                }
+            }
+            false
+        }
+        .MenuPick { slot, workspace, action, bundle_id } => {
+            let idx = slot.to_u64()
+            state.with_mutex { mut s =>
+                if idx < s.hud_slots.len() {
+                    let _ = s.hud_slots[idx].flow.set_menu_open(.Off, now_ms)
+                }
+            }
+            let current = read_app_place_at(paths.config, bundle_id)
+            let default_mode = spaceman.macos.Hud.DefaultPlacement.for_bundle(bundle_id)
+            let next_place = spaceman.macos.Hud.Menu.resolve(
+                action,
+                workspace,
+                current,
+                default_mode,
+            )
+            match try save_app_place_at(paths.config, bundle_id, next_place) {
+                .Ok(edited) => {
+                    apply_edited_config_to_host(state, paths, edited)
+                    push_settings_update(state, paths, .IfChanged, .IfChanged)
+                    push_host_action(state, .Ui { action: .Retile })
+                    true
+                }
+                .Err(error) => {
+                    append_agent_log_line(
+                        paths.agent_log,
+                        "could not save app rule: ${error.to_str()}",
+                    )
+                    trigger_hud_toast(
+                        state,
+                        spaceman.runtime.UiHudEvent.Toast.paused("Could not save rule"),
+                    )
+                    false
+                }
+            }
+        }
+        .Drawn { slot } => {
+            let idx = slot.to_u64()
+            state.with_mutex { mut s =>
+                if idx < s.hud_slots.len() {
+                    s.hud_slots[idx].flow.mark_drawn()
+                }
+            }
+            false
+        }
+        .DisplayDisconnected { slot } => {
+            let idx = slot.to_u64()
+            state.with_mutex { mut s =>
+                if idx < s.hud_slots.len() {
+                    s.hud_slots[idx].flow.dismiss()
+                    s.hud_slots[idx].display_id = ""
+                }
+            }
+            false
+        }
+    }
+}
