@@ -186,7 +186,7 @@ pub fn LabsDocument.set_retired(
 /// unknown keys or non-boolean values.
 pub fn LabsDocument.from_toml(value: toml.Value) -> LabsDocument fails { Error } {
     let .Table(entries) = value else {
-        let kind = config_toml_kind(value)
+        let kind = toml_value_kind(value)
         fail Error { kind: .Invalid, message: "invalid type for `labs`: expected a table, got $kind" }
     }
     let document = LabsDocument {}

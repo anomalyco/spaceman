@@ -984,23 +984,11 @@ pub fn to_json_pretty(compact: str) -> str fails { Error } {
 // Strict TOML decoding (`deny_unknown_fields`)
 // ---------------------------------------------------------------------------
 
-priv fn document_toml_kind(value: toml.Value) -> str {
-    match value {
-        .Str(_) => "string"
-        .Int(_) => "integer"
-        .Float(_) => "floating point"
-        .Bool(_) => "boolean"
-        .DateTime => "datetime"
-        .Array(_) => "array"
-        .Table(_) => "table"
-    }
-}
-
 priv fn decode_document_bool(value: toml.Value, field: str) -> bool fails { Error } {
     match value {
         .Bool(flag) => flag
         _ => {
-            let kind = document_toml_kind(value)
+            let kind = spaceman.config.toml_value_kind(value)
             fail Error { message: "invalid type for `$field`: expected a boolean, got $kind" }
         }
     }
@@ -1010,7 +998,7 @@ priv fn decode_document_i64(value: toml.Value, field: str) -> i64 fails { Error 
     match value {
         .Int(number) => number
         _ => {
-            let kind = document_toml_kind(value)
+            let kind = spaceman.config.toml_value_kind(value)
             fail Error { message: "invalid type for `$field`: expected an integer, got $kind" }
         }
     }
@@ -1028,7 +1016,7 @@ priv fn decode_document_str(value: toml.Value, field: str) -> str fails { Error 
     match value {
         .Str(text) => text.clone()
         _ => {
-            let kind = document_toml_kind(value)
+            let kind = spaceman.config.toml_value_kind(value)
             fail Error { message: "invalid type for `$field`: expected a string, got $kind" }
         }
     }
@@ -1070,7 +1058,7 @@ priv fn decode_document_workspace_id(
             .Err(error) => fail Error { message: error.to_str() }
         }
         _ => {
-            let kind = document_toml_kind(value)
+            let kind = spaceman.config.toml_value_kind(value)
             fail Error {
                 message: "invalid type for `$field`: expected a workspace number (1-10) or letter (A-Z), got $kind"
             }
@@ -1080,7 +1068,7 @@ priv fn decode_document_workspace_id(
 
 priv fn GapsDocument.from_toml(value: toml.Value, prefix: str) -> GapsDocument fails { Error } {
     let .Table(entries) = value else {
-        let kind = document_toml_kind(value)
+        let kind = spaceman.config.toml_value_kind(value)
         fail Error { message: "invalid type for `$prefix`: expected a table, got $kind" }
     }
     let gaps = GapsDocument {}
@@ -1109,7 +1097,7 @@ priv fn decode_document_display_gaps(
     value: toml.Value,
 ) -> std.BTreeMap<str, GapsDocument> fails { Error } {
     let .Table(entries) = value else {
-        let kind = document_toml_kind(value)
+        let kind = spaceman.config.toml_value_kind(value)
         fail Error { message: "invalid type for `settings.displays`: expected a table, got $kind" }
     }
     let out = std.BTreeMap.new<str, GapsDocument>()
@@ -1119,7 +1107,7 @@ priv fn decode_document_display_gaps(
             fail Error { message: "settings.displays selector cannot be empty" }
         }
         let .Table(fields) = entry.value else {
-            let kind = document_toml_kind(entry.value)
+            let kind = spaceman.config.toml_value_kind(entry.value)
             fail Error {
                 message: "invalid type for `settings.displays.$selector`: expected a table, got $kind"
             }
@@ -1142,7 +1130,7 @@ priv fn decode_document_display_gaps(
 
 priv fn SettingsDocument.from_toml(value: toml.Value) -> SettingsDocument fails { Error } {
     let .Table(entries) = value else {
-        let kind = document_toml_kind(value)
+        let kind = spaceman.config.toml_value_kind(value)
         fail Error { message: "invalid type for `settings`: expected a table, got $kind" }
     }
     let settings = SettingsDocument.default()
@@ -1212,7 +1200,7 @@ priv fn SettingsDocument.from_toml(value: toml.Value) -> SettingsDocument fails 
             settings.single_window_max_height = .Some(decode_document_i64(entry.value, "settings.single_window_max_height")?)
         } else if key == "workspace_order" {
             let .Array(items) = entry.value else {
-                let kind = document_toml_kind(entry.value)
+                let kind = spaceman.config.toml_value_kind(entry.value)
                 fail Error { message: "invalid type for `settings.workspace_order`: expected an array, got $kind" }
             }
             let order = Vec.with_capacity<spaceman.WorkspaceId>(items.len())
@@ -1233,7 +1221,7 @@ priv fn SettingsDocument.from_toml(value: toml.Value) -> SettingsDocument fails 
 
 priv fn RuleDocument.from_toml(value: toml.Value) -> RuleDocument fails { Error } {
     let .Table(entries) = value else {
-        let kind = document_toml_kind(value)
+        let kind = spaceman.config.toml_value_kind(value)
         fail Error { message: "invalid type for `rules` entry: expected a table, got $kind" }
     }
     let bundle_id: Option<str> = .None
@@ -1277,7 +1265,7 @@ priv fn RuleDocument.from_toml(value: toml.Value) -> RuleDocument fails { Error 
 
 priv fn WorkspaceDocument.from_toml(value: toml.Value) -> WorkspaceDocument fails { Error } {
     let .Table(entries) = value else {
-        let kind = document_toml_kind(value)
+        let kind = spaceman.config.toml_value_kind(value)
         fail Error { message: "invalid type for `workspaces` entry: expected a table, got $kind" }
     }
     let workspace: Option<spaceman.WorkspaceId> = .None
@@ -1312,7 +1300,7 @@ priv fn WorkspaceDocument.from_toml(value: toml.Value) -> WorkspaceDocument fail
 
 priv fn ShortcutsDocument.from_toml(value: toml.Value) -> ShortcutsDocument fails { Error } {
     let .Table(entries) = value else {
-        let kind = document_toml_kind(value)
+        let kind = spaceman.config.toml_value_kind(value)
         fail Error { message: "invalid type for `shortcuts`: expected a table, got $kind" }
     }
     let shortcuts = ShortcutsDocument.default()
@@ -1329,7 +1317,7 @@ priv fn ShortcutsDocument.from_toml(value: toml.Value) -> ShortcutsDocument fail
                 .Some(decode_document_bool(entry.value, "shortcuts.option_click_keep_visible")?)
         } else if key == "bindings" {
             let .Table(binding_entries) = entry.value else {
-                let kind = document_toml_kind(entry.value)
+                let kind = spaceman.config.toml_value_kind(entry.value)
                 fail Error { message: "invalid type for `shortcuts.bindings`: expected a table, got $kind" }
             }
             for binding in binding_entries {
@@ -1346,7 +1334,7 @@ priv fn ShortcutsDocument.from_toml(value: toml.Value) -> ShortcutsDocument fail
 
 priv fn ConfigDocument.from_toml(value: toml.Value) -> ConfigDocument fails { Error } {
     let .Table(entries) = value else {
-        let kind = document_toml_kind(value)
+        let kind = spaceman.config.toml_value_kind(value)
         fail Error { message: "invalid type for config root: expected a table, got $kind" }
     }
     let version: Option<u32> = .None
@@ -1370,7 +1358,7 @@ priv fn ConfigDocument.from_toml(value: toml.Value) -> ConfigDocument fails { Er
             labs = .Some(parsed)
         } else if key == "rules" {
             let .Array(items) = entry.value else {
-                let kind = document_toml_kind(entry.value)
+                let kind = spaceman.config.toml_value_kind(entry.value)
                 fail Error { message: "invalid type for `rules`: expected an array, got $kind" }
             }
             for item in items {
@@ -1378,7 +1366,7 @@ priv fn ConfigDocument.from_toml(value: toml.Value) -> ConfigDocument fails { Er
             }
         } else if key == "workspaces" {
             let .Array(items) = entry.value else {
-                let kind = document_toml_kind(entry.value)
+                let kind = spaceman.config.toml_value_kind(entry.value)
                 fail Error { message: "invalid type for `workspaces`: expected an array, got $kind" }
             }
             for item in items {
@@ -1451,7 +1439,8 @@ priv fn upper_hex_digit(nibble: u8) -> u8 {
 
 /// Formats `decoded` as a TOML string value using `toml_writer`'s `TomlStringBuilder::as_default`
 /// selection order: basic-pretty, literal, multi-line basic-pretty, multi-line literal, then
-/// escaped multi-line basic (when containing `\n`) or escaped basic.
+/// escaped multi-line basic (when containing `\n`) or escaped basic. Kept distinct from
+/// `toml.format_toml_string`, which always emits a single-line escaped basic string.
 priv fn format_toml_string(decoded: str) -> str {
     let bytes: [u8] = decoded
     if is_toml_subset(bytes) {

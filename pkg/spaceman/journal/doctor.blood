@@ -268,7 +268,7 @@ priv fn Doctor.summarize_inner(
             out.push_byte('\n')
             Doctor.append_arrangement(mut out, arrangement)
         }
-        return Doctor.trim_end_unicode(out)
+        return trimmed_unicode_end(out)
     }
 
     let first_t = summary.lines[0].t
@@ -361,7 +361,7 @@ priv fn Doctor.summarize_inner(
     if summary.arrangement is .Some(arrangement) {
         Doctor.append_arrangement(mut out, arrangement)
     }
-    Doctor.trim_end_unicode(out)
+    trimmed_unicode_end(out)
 }
 
 priv fn Doctor.append_arrangement(mut out: str, arrangement: Arrangement) {
@@ -424,20 +424,6 @@ priv fn Doctor.pad_end(text: str, width: u64) -> str {
     let out = text.clone()
     out.push(std.text.repeat(" ", width - len))
     out
-}
-
-priv fn Doctor.trim_end_unicode(raw: str) -> str {
-    let end: u64 = raw.len()
-    while end > 0 {
-        let prev = std.text.char_start_before(raw, end)
-        let decoded = std.text.decode_char(raw, prev)
-        if !std.text.is_whitespace(decoded.c) {
-            break
-        }
-        end = prev
-    }
-    let trimmed: view str = raw[0..end]
-    trimmed.to_owned()
 }
 
 @derive(Eq, Show)

@@ -70,13 +70,7 @@ pub fn Engine.accept_space_restore(
     settings: Settings,
     move snapshot: Engine.SpaceSnapshot,
 ) -> Reconciliation fails { StaleCycle } {
-    if engine.pending != .Some(ticket) || observation.cycle != ticket.cycle {
-        fail StaleCycle {
-            ticket
-            current_revision: engine.revision
-        }
-    }
-    engine.pending = .None
+    engine_consume_ticket(mut engine, ticket, observation.cycle)?
     engine.evidence.non_tab_windows.clear()
 
     let Engine.SpaceSnapshot {

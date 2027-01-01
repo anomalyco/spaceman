@@ -477,7 +477,6 @@ priv fn run_retile(
         .Ok(result) => result
         .Err(error) => fail Error { message: "reconciliation rejected stale cycle: $error" }
     }
-    reconciliation.placements = engine.placements(settings)
     let apply_results: Option<Vec<spaceman.runtime.ApplyResult>> = if mode.should_apply() {
         .Some(spaceman.macos.Platform.apply_observed(
             reconciliation.placements.view_of(),

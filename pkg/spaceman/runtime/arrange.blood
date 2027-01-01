@@ -279,7 +279,12 @@ priv fn arrange_windows(
     runtime.arranging.floats.clear()
     let status = match move cycled {
         .Ok(cycle_status) => move cycle_status
-        .Err(error) => fail move error
+        .Err(error) => {
+            if (try persist_workspace_state_if_changed(mut runtime)) is .Err(persist_failure) {
+                Backend.log("arrange: could not persist workspace state: ${persist_failure.to_str()}")
+            }
+            fail move error
+        }
     }
     // A window routed to a workspace on screen joins its tiles now, not a cycle later.
     for resolved in visible_workspaces(runtime, outputs) {

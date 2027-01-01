@@ -63,7 +63,7 @@ pub fn Workspaces.state(ws: Workspaces) -> WorkspaceState {
     let default_layout = LayoutTree.default()
     let workspace_count = WORKSPACE_NUMBERED_COUNT
     for index in WORKSPACE_NUMBERED_COUNT..WORKSPACE_COUNT {
-        if !ws.engines[index].is_empty() || ws.engines[index].layout() != default_layout {
+        if workspace_engine_has_content(ws.engines[index], default_layout) {
             workspace_count = index + 1
         }
     }
@@ -95,8 +95,7 @@ pub fn Workspaces.state(ws: Workspaces) -> WorkspaceState {
     let layouts = Vec.with_capacity<LayoutTree>(workspace_count)
     let slots = Vec.with_capacity<Vec<WorkspaceState.Slot>>(workspace_count)
     for index in 0..workspace_count {
-        let layout = ws.engines[index].layout().to_owned()
-        let saved_slots = [WorkspaceState.Slot.new(slot, layout) for slot in ws.engines[index].slots()]
+        let (layout, saved_slots) = workspace_save_engine(ws.engines[index])
         layouts.push(move layout)
         slots.push(move saved_slots)
     }
@@ -142,18 +141,13 @@ pub fn Workspaces.restore(mut ws: Workspaces, move state: WorkspaceState) {
     } = move state
     let slot_count = std.num.min(slots.len(), WORKSPACE_COUNT)
     for index in 0..slot_count {
-        for saved in slots[index] {
-            let slot = workspace_reset_unresolved_since(saved.slot())
-            ws.engines[index].insert_slot(move slot)
-        }
-        let layout = if index < layouts.len() {
-            layouts[index].clone()
+        let saved_layout: Option<LayoutTree> = if index < layouts.len() {
+            .Some(layouts[index].clone())
         } else {
-            let axis = if index < axes.len() { axes[index] } else { Axis.default() }
-            let weights = [(saved.id, saved.weight) for saved in slots[index]]
-            LayoutTree.weighted_flat(axis, weights)
+            .None
         }
-        ws.engines[index].restore_layout(move layout)
+        let axis = if index < axes.len() { axes[index] } else { Axis.default() }
+        workspace_restore_engine(mut ws.engines[index], slots[index].view_of(), move saved_layout, axis)
     }
     let restored_named_lanes = std.BTreeSet.new<DisplaySelector>()
     let has_pools = !display_pools.is_empty()
@@ -161,9 +155,8 @@ pub fn Workspaces.restore(mut ws: Workspaces, move state: WorkspaceState) {
     for (selector, workspace) in move active {
         if ws.assignments[workspace.index()] == selector {
             if (ws.is_per_display() || has_pools)
-                && selector != .Main
-                && workspace.letter().is_some()
                 && has_fronts
+                && workspace_is_non_main_named_lane(selector, workspace)
                 && !(fronts.any { entry => entry.1 == selector })
             {
                 continue
@@ -180,8 +173,7 @@ pub fn Workspaces.restore(mut ws: Workspaces, move state: WorkspaceState) {
         // mistake them for user-selected named lanes.
         let stale_named: Vec<DisplaySelector> = []
         for (selector, active_ws) in ws.displays.lanes() {
-            if selector != .Main
-                && active_ws.letter().is_some()
+            if workspace_is_non_main_named_lane(selector, active_ws)
                 && !restored_named_lanes.contains(selector)
             {
                 stale_named.push(selector.clone())
@@ -200,27 +192,14 @@ pub fn Workspaces.restore(mut ws: Workspaces, move state: WorkspaceState) {
     }
     for index in 0..WORKSPACE_COUNT {
         let workspace = WorkspaceId.from_index(index)
-        let legacy_maximized: Option<SlotId> = if index < maximized.len() {
-            maximized[index].filter { slot => ws.has_slot(workspace, slot) }
-        } else {
-            .None
-        }
-        let saved_focused: Option<SlotId> = if index < last_focused.len() {
-            last_focused[index].filter { slot => ws.has_slot(workspace, slot) }
-        } else {
-            .None
-        }
-        ws.last_focused[index] = match legacy_maximized {
-            .Some(slot) => .Some(slot)
-            .None => saved_focused
-        }
-        let saved_monocle = if index < fullscreen_layout.len() {
-            fullscreen_layout[index]
-        } else {
-            false
-        }
-        let monocle = saved_monocle || legacy_maximized.is_some()
-        ws.set_deck(workspace, if monocle { .Monocle } else { .Split })
+        workspace_restore_deck_and_focus(
+            mut ws,
+            workspace,
+            index,
+            last_focused.view_of(),
+            fullscreen_layout.view_of(),
+            maximized.view_of(),
+        )
     }
     workspace_restore_display_pools(mut ws, move display_pools, restored_named_lanes)
     // A lane's previous workspace is what its display showed before, which
@@ -656,6 +635,83 @@ priv fn workspace_reset_unresolved_since(move slot: Slot) -> Slot {
     Slot { id, binding: move binding }
 }
 
+priv fn workspace_engine_has_content(engine: Engine, default_layout: LayoutTree) -> bool {
+    !engine.is_empty() || engine.layout() != default_layout
+}
+
+priv fn workspace_save_engine(engine: Engine) -> (LayoutTree, Vec<WorkspaceState.Slot>) {
+    let layout = engine.layout().to_owned()
+    let saved_slots = [WorkspaceState.Slot.new(slot, layout) for slot in engine.slots()]
+    (move layout, move saved_slots)
+}
+
+priv fn workspace_insert_saved_slots(mut engine: Engine, saved_slots: [WorkspaceState.Slot]) {
+    for saved in saved_slots {
+        let slot = workspace_reset_unresolved_since(saved.slot())
+        engine.insert_slot(move slot)
+    }
+}
+
+priv fn workspace_restore_engine(
+    mut engine: Engine,
+    saved_slots: [WorkspaceState.Slot],
+    move saved_layout: Option<LayoutTree>,
+    fallback_axis: Axis,
+) {
+    workspace_insert_saved_slots(mut engine, saved_slots)
+    let layout = match move saved_layout {
+        .Some(tree) => tree
+        .None => {
+            let weights = [(saved.id, saved.weight) for saved in saved_slots]
+            LayoutTree.weighted_flat(fallback_axis, weights)
+        }
+    }
+    engine.restore_layout(move layout)
+}
+
+priv fn workspace_restore_deck_and_focus(
+    mut ws: Workspaces,
+    workspace: WorkspaceId,
+    index: u64,
+    last_focused: [Option<SlotId>],
+    fullscreen_layout: [bool],
+    maximized: [Option<SlotId>],
+) {
+    let legacy_maximized: Option<SlotId> = if index < maximized.len() {
+        maximized[index].filter { slot => ws.has_slot(workspace, slot) }
+    } else {
+        .None
+    }
+    let saved_focused: Option<SlotId> = if index < last_focused.len() {
+        last_focused[index].filter { slot => ws.has_slot(workspace, slot) }
+    } else {
+        .None
+    }
+    ws.last_focused[workspace.index()] = match legacy_maximized {
+        .Some(slot) => .Some(slot)
+        .None => saved_focused
+    }
+    let saved_monocle = if index < fullscreen_layout.len() {
+        fullscreen_layout[index]
+    } else {
+        false
+    }
+    let monocle = saved_monocle || legacy_maximized.is_some()
+    ws.set_deck(workspace, if monocle { .Monocle } else { .Split })
+}
+
+priv fn workspace_is_non_main_named_lane(lane: DisplaySelector, id: WorkspaceId) -> bool {
+    lane != .Main && id.letter().is_some()
+}
+
+priv fn workspace_is_unfronted_named_lane(
+    fronts: [(str, DisplaySelector, u64)],
+    lane: DisplaySelector,
+    id: WorkspaceId,
+) -> bool {
+    workspace_is_non_main_named_lane(lane, id) && !workspace_fronts_contain_lane(fronts, lane)
+}
+
 priv fn workspace_active_keeps(
     pool_mode: WorkspacePoolMode,
     fronts: [(str, DisplaySelector, u64)],
@@ -665,9 +721,7 @@ priv fn workspace_active_keeps(
     id.index() < WORKSPACE_COUNT
         && !(pool_mode is .PerDisplay
             && !fronts.is_empty()
-            && lane != .Main
-            && id.letter().is_some()
-            && !workspace_fronts_contain_lane(fronts, lane))
+            && workspace_is_unfronted_named_lane(fronts, lane, id))
 }
 
 priv fn workspace_trimmed<T>(move items: Vec<T>, keep: T -> bool) -> Vec<T> {

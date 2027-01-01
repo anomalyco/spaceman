@@ -43,9 +43,13 @@ priv fn SizingEdit.apply(
     }
 }
 
-priv fn resize_focused(
+/// Repeats a resize edit when writing it reveals a new window minimum size: relative steps replay
+/// from the `.Fixed` starting layout so untouched seams stay put (#607), while exact targets ask
+/// again from `.Fresh` so the requested size still lands when it fits (#492).
+priv fn resize_focused_with_learning(
     mut runtime: WorkspaceRuntime,
-    direction: spaceman.ResizeDirection,
+    policy: SizingStartPolicy,
+    edit: SizingEdit,
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } fails { Error } {
     let start: Option<(spaceman.WorkspaceId, spaceman.Engine.LayoutSnapshot)> = .None
@@ -58,9 +62,9 @@ priv fn resize_focused(
             mut runtime,
             "resizing",
             outputs,
-            .Fixed,
+            policy,
             mut start,
-            .Step { direction },
+            edit,
         )?
         let .Some((workspace, status)) = move edited else {
             break
@@ -68,9 +72,6 @@ priv fn resize_focused(
         let tiles = runtime.workspaces.engine(workspace).bound_windows().len()
         rounds = std.num.max(rounds, learning_rounds(tiles))
         written = .Some(move status)
-        // A grow or shrink is relative, so when its write reveals a minimum nobody knew, the refit
-        // around it moves seams the edit never touched. Make the same edit again from the same
-        // starting layout, now clamped by what was learned (#607).
         if runtime.minimum_sizes == known || runtime_is_cancelled(runtime) {
             break
         }
@@ -82,44 +83,21 @@ priv fn resize_focused(
     }
 }
 
+priv fn resize_focused(
+    mut runtime: WorkspaceRuntime,
+    direction: spaceman.ResizeDirection,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    resize_focused_with_learning(mut runtime, .Fixed, .Step { direction }, move outputs)?
+}
+
 priv fn resize_focused_to(
     mut runtime: WorkspaceRuntime,
     axis: spaceman.Axis,
     points: i32,
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } fails { Error } {
-    let start: Option<(spaceman.WorkspaceId, spaceman.Engine.LayoutSnapshot)> = .None
-    let written: Option<CycleStatus> = .None
-    let rounds = learning_rounds(0)
-    let round: u64 = 0
-    while round < rounds {
-        let known = runtime.minimum_sizes.clone()
-        let edited = edit_focused_split_from(
-            mut runtime,
-            "resizing",
-            outputs,
-            .Fresh,
-            mut start,
-            .Exact { axis, points },
-        )?
-        let .Some((workspace, status)) = move edited else {
-            break
-        }
-        let tiles = runtime.workspaces.engine(workspace).bound_windows().len()
-        rounds = std.num.max(rounds, learning_rounds(tiles))
-        written = .Some(move status)
-        // Writing the new split can reveal a sibling's minimum, and the refit around it takes space
-        // from the resized tile too. Ask again with what was learned so the request still lands
-        // when it fits (#492).
-        if runtime.minimum_sizes == known || runtime_is_cancelled(runtime) {
-            break
-        }
-        round = round + 1
-    }
-    match move written {
-        .Some(status) => status
-        .None => runtime_status(runtime, 0, outputs)
-    }
+    resize_focused_with_learning(mut runtime, .Fresh, .Exact { axis, points }, move outputs)?
 }
 
 priv fn balance_focused(

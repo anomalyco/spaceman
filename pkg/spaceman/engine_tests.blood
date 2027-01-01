@@ -270,3 +270,21 @@ test "inserting a slot invalidates pending work" {
     assert (try engine.accept(pending, sample_engine_observation(pending.cycle, 1), sample_engine_settings())).is_err()
     assert engine.model().workspace.slots.len() == 1
 }
+
+test "sync_ghost_slots drops non-ghost ids without leaving an empty stage" {
+    let canvas = Rect.new(0, 0, 1200, 800)
+    let engine = Engine.default()
+    engine.insert_slot(sample_engine_slot(1))
+
+    let real_only: [SlotId; 2] = [SlotId.new(1), SlotId.new(2)]
+    let no_claims: [(SlotId, SlotId); 0] = []
+    assert !engine.sync_ghost_slots(real_only, no_claims, .Dwindle, canvas, .None)
+    assert !engine.has_ghost_stage()
+
+    let ghost = ghost_slot_id(7)
+    assert engine.sync_ghost_slots([ghost], no_claims, .Dwindle, canvas, .None)
+    assert engine.has_ghost_stage()
+
+    assert engine.sync_ghost_slots(real_only, no_claims, .Dwindle, canvas, .None)
+    assert !engine.has_ghost_stage()
+}

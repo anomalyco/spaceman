@@ -200,7 +200,11 @@ pub fn read_journal_from(
     }
 
     let remaining = size - offset
-    let buf = std.bytes.Bytes.with_capacity(remaining)
+    if remaining > MAX_STATE_FILE_BYTES {
+        let too_large = std.sys.io(.Other { code: std.os.EFBIG }, path)
+        fail Error { kind: .Read, message: "failed to read $path: ${format_os_error(too_large)}" }
+    }
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(remaining, STATE_READ_INITIAL_CAP))
     let at = offset
     while at < size {
         let want = if size - at > JOURNAL_READ_CHUNK { JOURNAL_READ_CHUNK } else { size - at }
