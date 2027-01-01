@@ -125,19 +125,72 @@ priv fn path_is_missing(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Reads `path` as raw bytes, returning `.None` when the file does not exist.
+/// Hard upper bound on a single persisted state, config, or journal read (16 MiB, 4x
+/// `spaceman.MAX_JOURNAL_BYTES`) so corrupt or runaway files fail with `EFBIG` instead of
+/// exhausting memory or being mistaken for empty.
+priv const MAX_STATE_FILE_BYTES: u64 = 16 * 1024 * 1024
+
+priv const STATE_READ_INITIAL_CAP: u64 = 4 * 1024 * 1024
+priv const STATE_READ_CHUNK_BYTES: u64 = 65_536
+
+/// Reads `path` as raw bytes up to `MAX_STATE_FILE_BYTES`, returning `.None` when the file does
+/// not exist and failing with `EFBIG` when it exceeds the cap.
 priv fn read_optional_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
-    try {
-        .Some(std.sys.Fs.read(path)?)
-    } catch {
-        error => {
-            if error.kind is .NotFound {
-                .None
-            } else {
+    let meta = match try stat_follow(path) {
+        .Ok(found) => found
+        .Err(error) if error.kind is .NotFound => return .None
+        .Err(error) => fail error
+    }
+    if !(meta.kind is .File) {
+        // Preserve exact OS errors (such as `EISDIR`) for non-regular paths.
+        let bytes = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            error => {
+                if error.kind is .NotFound {
+                    return .None
+                }
                 fail error
             }
         }
+        if bytes.len() > MAX_STATE_FILE_BYTES {
+            fail std.sys.io(.Other { code: std.os.EFBIG }, path)
+        }
+        return .Some(move bytes)
     }
+    if meta.len > MAX_STATE_FILE_BYTES {
+        fail std.sys.io(.Other { code: std.os.EFBIG }, path)
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        error => {
+            if error.kind is .NotFound {
+                return .None
+            }
+            fail error
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size > MAX_STATE_FILE_BYTES {
+        fail std.sys.io(.Other { code: std.os.EFBIG }, path)
+    }
+    let buffer = std.bytes.Bytes.with_capacity(std.num.min(size, STATE_READ_INITIAL_CAP))
+    let at: u64 = 0
+    loop {
+        let remaining = MAX_STATE_FILE_BYTES + 1 - at
+        let want = std.num.min(remaining, STATE_READ_CHUNK_BYTES)
+        let read_count = std.sys.Fs.read_at(fd, at, want, mut buffer)?
+        if read_count == 0 {
+            break
+        }
+        at += read_count
+        if at > MAX_STATE_FILE_BYTES {
+            fail std.sys.io(.Other { code: std.os.EFBIG }, path)
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move buffer))
 }
 
 /// Returns `true` when both `Stat` records expose a `FileId` and they match.

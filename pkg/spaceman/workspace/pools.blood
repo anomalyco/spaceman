@@ -41,10 +41,8 @@ pub fn Workspaces.set_pool_mode_with(
             let fronts = ws.displays.fronts()
             let stale_non_main: Vec<DisplaySelector> = []
             for (lane, active) in ws.displays.lanes() {
-                if lane != .Main
-                    && (active.pool() == .Some(0)
-                        || (active.letter().is_some()
-                            && !workspace_fronts_contain_lane(fronts, lane)))
+                if (lane != .Main && active.pool() == .Some(0))
+                    || workspace_is_unfronted_named_lane(fronts, lane, active)
                 {
                     stale_non_main.push(lane.clone())
                 }
@@ -79,11 +77,9 @@ pub fn Workspaces.set_pool_mode_with(
             let fronts = ws.displays.fronts()
             let stale_non_main: Vec<DisplaySelector> = []
             for (selector, active) in ws.displays.lanes() {
-                if selector != .Main
-                    && (!ws.is_enabled(active)
-                        || ws.assignments[active.index()] != selector
-                        || (active.letter().is_some()
-                            && !workspace_fronts_contain_lane(fronts, selector)))
+                if (selector != .Main
+                    && (!ws.is_enabled(active) || ws.assignments[active.index()] != selector))
+                    || workspace_is_unfronted_named_lane(fronts, selector, active)
                 {
                     stale_non_main.push(selector.clone())
                 }
@@ -205,10 +201,7 @@ pub fn Workspaces.prune_unfronted_per_display_named_lanes(mut ws: Workspaces) {
     }
     let abandoned: Vec<DisplaySelector> = []
     for (selector, active) in ws.displays.lanes() {
-        if selector != .Main
-            && active.letter().is_some()
-            && !workspace_fronts_contain_lane(fronts, selector)
-        {
+        if workspace_is_unfronted_named_lane(fronts, selector, active) {
             abandoned.push(selector.clone())
         }
     }
@@ -326,8 +319,7 @@ priv fn workspace_saved_display_pools(ws: Workspaces) -> Vec<WorkspaceState.Disp
             }
         }
         let has_engine_content = ids.any { id =>
-            let index = id.index()
-            !ws.engines[index].is_empty() || ws.engines[index].layout() != default_layout
+            workspace_engine_has_content(ws.engines[id.index()], default_layout)
         }
         let has_float_content = all_floats.any { entry => entry.1.pool() == .Some(pool) }
         let has_content = has_engine_content || has_float_content
@@ -355,8 +347,7 @@ priv fn workspace_saved_display_pools(ws: Workspaces) -> Vec<WorkspaceState.Disp
         let deck_vec = Vec.with_capacity<bool>(ids.len())
         for id in ids {
             let index = id.index()
-            let layout = ws.engines[index].layout().to_owned()
-            let saved_slots = [WorkspaceState.Slot.new(slot, layout) for slot in ws.engines[index].slots()]
+            let (layout, saved_slots) = workspace_save_engine(ws.engines[index])
             layouts.push(move layout)
             slots.push(move saved_slots)
             focused_vec.push(ws.last_focused[index])
@@ -399,10 +390,7 @@ priv fn workspace_restore_display_pools(
             for index in 0..slot_count {
                 let target = WorkspaceId.from_index(index)
                 let target_was_empty = ws.engines[target.index()].is_empty()
-                for saved in saved_pool.slots[index] {
-                    let slot = workspace_reset_unresolved_since(saved.slot())
-                    ws.engines[target.index()].insert_slot(move slot)
-                }
+                workspace_insert_saved_slots(mut ws.engines[target.index()], saved_pool.slots[index].view_of())
                 if target_was_empty {
                     let monocle = if index < saved_pool.fullscreen_layout.len() {
                         saved_pool.fullscreen_layout[index]
@@ -450,18 +438,17 @@ priv fn workspace_restore_display_pools(
             let .Some(workspace) = WorkspaceId.for_pool(pool, (index + 1).to_u8()) else {
                 continue
             }
-            let ws_index = workspace.index()
-            for saved in saved_pool.slots[index] {
-                let slot = workspace_reset_unresolved_since(saved.slot())
-                ws.engines[ws_index].insert_slot(move slot)
-            }
-            let layout = if index < saved_pool.layouts.len() {
-                saved_pool.layouts[index].clone()
+            let saved_layout: Option<LayoutTree> = if index < saved_pool.layouts.len() {
+                .Some(saved_pool.layouts[index].clone())
             } else {
-                let weights = [(saved.id, saved.weight) for saved in saved_pool.slots[index]]
-                LayoutTree.weighted_flat(Axis.default(), weights)
+                .None
             }
-            ws.engines[ws_index].restore_layout(move layout)
+            workspace_restore_engine(
+                mut ws.engines[workspace.index()],
+                saved_pool.slots[index].view_of(),
+                move saved_layout,
+                Axis.default(),
+            )
         }
         if saved_named.is_none() {
             if saved_pool.active.number() is .Some(number) {
@@ -488,23 +475,19 @@ priv fn workspace_restore_display_pools(
                 }
             }
         }
+        let no_maximized: [Option<SlotId>; 0] = []
         for number in 1..=WORKSPACE_NUMBERED_COUNT {
             let .Some(workspace) = WorkspaceId.for_pool(pool, number.to_u8()) else {
                 continue
             }
-            let index = number - 1
-            let focused: Option<SlotId> = if index < saved_pool.last_focused.len() {
-                saved_pool.last_focused[index].filter { slot => ws.has_slot(workspace, slot) }
-            } else {
-                .None
-            }
-            ws.last_focused[workspace.index()] = focused
-            let monocle = if index < saved_pool.fullscreen_layout.len() {
-                saved_pool.fullscreen_layout[index]
-            } else {
-                false
-            }
-            ws.set_deck(workspace, if monocle { .Monocle } else { .Split })
+            workspace_restore_deck_and_focus(
+                mut ws,
+                workspace,
+                number - 1,
+                saved_pool.last_focused.view_of(),
+                saved_pool.fullscreen_layout.view_of(),
+                no_maximized,
+            )
         }
     }
 }

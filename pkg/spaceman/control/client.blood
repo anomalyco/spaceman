@@ -154,49 +154,28 @@ pub fn Subscription.next_line(
         .Some(ms) => .Some(deadline_after_ms(std.sys.Clock.now(), ms))
         .None => .None
     }
-    let context = "failed to read control stream"
-    loop {
-        if take_buffered_line(mut subscription.rx, context)? is .Some(line) {
-            return .Some(move line)
-        }
-        match try std.sys.Net.recv_upto(subscription.fd, mut subscription.rx, CLIENT_READ_CHUNK_BYTES) {
-            .Ok(0) => {
-                if subscription.rx.is_empty() {
-                    return .None
-                }
+    let outcome = read_line_with_poll(
+        subscription.fd,
+        mut subscription.poller,
+        mut subscription.poll_state,
+        mut subscription.sink_fd,
+        mut subscription.rx,
+        deadline_ns,
+        "failed to read control stream",
+        "line",
+    )?
+    match move outcome {
+        .Line(line) => .Some(move line)
+        .SinkClosed => .None
+        .Eof => {
+            if subscription.rx.is_empty() {
+                .None
+            } else {
                 fail Error {
                     kind: .Framing
                     message: "failed to read control stream: unexpected end of stream"
                 }
             }
-            .Ok(_) => {
-                if subscription.rx.len() > MAX_RESPONSE_BYTES {
-                    fail Error {
-                        kind: .Framing
-                        message: "failed to read control stream: line is too large"
-                    }
-                }
-            }
-            .Err(error) if error.is_interrupted() => continue
-            .Err(error) if error.kind is .WouldBlock => {
-                subscription.poll_state = ensure_client_interest(
-                    subscription.fd,
-                    mut subscription.poller,
-                    subscription.poll_state,
-                    .Readable,
-                    context,
-                )?
-                let waited = wait_for_stream(
-                    mut subscription.poller,
-                    mut subscription.sink_fd,
-                    deadline_ns,
-                    context,
-                )?
-                if waited is .SinkClosed {
-                    return .None
-                }
-            }
-            .Err(error) => fail os_error(context, error)
         }
     }
 }
@@ -309,6 +288,84 @@ priv fn wait_for_stream(
     }
 }
 
+@derive(Copy, Eq)
+priv enum RecvOutcome {
+    Data
+    Eof
+    SinkClosed
+}
+
+priv enum LineRead {
+    Line(str)
+    Eof
+    SinkClosed
+}
+
+priv fn recv_chunk_or_wait(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut poll_state: ClientPollState,
+    mut sink_fd: Option<i32>,
+    mut rx: std.bytes.Bytes,
+    deadline_ns: Option<u64>,
+    context: str,
+    too_large_label: str,
+) -> RecvOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut rx, CLIENT_READ_CHUNK_BYTES) {
+            .Ok(0) => return .Eof
+            .Ok(_) => {
+                if rx.len() > MAX_RESPONSE_BYTES {
+                    fail Error {
+                        kind: .Framing
+                        message: "$context: $too_large_label is too large"
+                    }
+                }
+                return .Data
+            }
+            .Err(error) if error.is_interrupted() => continue
+            .Err(error) if error.kind is .WouldBlock => {
+                poll_state = ensure_client_interest(fd, mut poller, poll_state, .Readable, context)?
+                if wait_for_stream(mut poller, mut sink_fd, deadline_ns, context)? is .SinkClosed {
+                    return .SinkClosed
+                }
+            }
+            .Err(error) => fail os_error(context, error)
+        }
+    }
+}
+
+priv fn read_line_with_poll(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut poll_state: ClientPollState,
+    mut sink_fd: Option<i32>,
+    mut rx: std.bytes.Bytes,
+    deadline_ns: Option<u64>,
+    context: str,
+    too_large_label: str,
+) -> LineRead needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        if take_buffered_line(mut rx, context)? is .Some(line) {
+            return .Line(move line)
+        }
+        match recv_chunk_or_wait(
+            fd,
+            mut poller,
+            mut poll_state,
+            mut sink_fd,
+            mut rx,
+            deadline_ns,
+            context,
+            too_large_label,
+        )? {
+            .Data => {}
+            .Eof => return .Eof
+            .SinkClosed => return .SinkClosed
+        }
+    }
+}
+
 priv fn read_subscribe_handshake(
     fd: std.os.Fd,
     mut poller: std.sys.Poller,
@@ -316,32 +373,21 @@ priv fn read_subscribe_handshake(
     mut rx: std.bytes.Bytes,
     deadline_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let context = "failed to read control response"
-    let header = ""
-    loop {
-        if take_buffered_line(mut rx, context)? is .Some(line) {
-            header = move line
-            break
-        }
-        match try std.sys.Net.recv_upto(fd, mut rx, CLIENT_READ_CHUNK_BYTES) {
-            .Ok(0) => fail Error {
-                kind: .Framing
-                message: "Spaceman returned an invalid control response"
-            }
-            .Ok(_) => {
-                if rx.len() > MAX_RESPONSE_BYTES {
-                    fail Error {
-                        kind: .Framing
-                        message: "failed to read control response: response is too large"
-                    }
-                }
-            }
-            .Err(error) if error.is_interrupted() => continue
-            .Err(error) if error.kind is .WouldBlock => {
-                poll_state = ensure_client_interest(fd, mut poller, poll_state, .Readable, context)?
-                wait_until_deadline(mut poller, deadline_ns, context)?
-            }
-            .Err(error) => fail os_error(context, error)
+    let no_sink: Option<i32> = .None
+    let header = match read_line_with_poll(
+        fd,
+        mut poller,
+        mut poll_state,
+        mut no_sink,
+        mut rx,
+        .Some(deadline_ns),
+        "failed to read control response",
+        "response",
+    )? {
+        .Line(line) => line
+        .Eof | .SinkClosed => fail Error {
+            kind: .Framing
+            message: "Spaceman returned an invalid control response"
         }
     }
     if header == "ok" {
@@ -361,38 +407,29 @@ priv fn read_error_line_or_eof(
     mut rx: std.bytes.Bytes,
     deadline_ns: u64,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let context = "failed to read control response"
-    loop {
-        if take_buffered_line(mut rx, context)? is .Some(line) {
-            return move line
-        }
-        match try std.sys.Net.recv_upto(fd, mut rx, CLIENT_READ_CHUNK_BYTES) {
-            .Ok(0) => {
-                let text = try {
-                    std.text.from_utf8_slice(rx.view_of())?
-                } catch {
-                    std.Malformed { .. } => fail Error {
-                        kind: .Framing
-                        message: "failed to read control response: stream did not contain valid UTF-8"
-                    }
-                }
-                rx.clear()
-                return move text
-            }
-            .Ok(_) => {
-                if rx.len() > MAX_RESPONSE_BYTES {
-                    fail Error {
-                        kind: .Framing
-                        message: "failed to read control response: response is too large"
-                    }
+    let no_sink: Option<i32> = .None
+    match read_line_with_poll(
+        fd,
+        mut poller,
+        mut poll_state,
+        mut no_sink,
+        mut rx,
+        .Some(deadline_ns),
+        "failed to read control response",
+        "response",
+    )? {
+        .Line(line) => line
+        .Eof | .SinkClosed => {
+            let text = try {
+                std.text.from_utf8_slice(rx.view_of())?
+            } catch {
+                std.Malformed { .. } => fail Error {
+                    kind: .Framing
+                    message: "failed to read control response: stream did not contain valid UTF-8"
                 }
             }
-            .Err(error) if error.is_interrupted() => continue
-            .Err(error) if error.kind is .WouldBlock => {
-                poll_state = ensure_client_interest(fd, mut poller, poll_state, .Readable, context)?
-                wait_until_deadline(mut poller, deadline_ns, context)?
-            }
-            .Err(error) => fail os_error(context, error)
+            rx.clear()
+            text
         }
     }
 }
@@ -512,31 +549,17 @@ priv fn exchange_command(
 
     let read_deadline = deadline_after_ms(std.sys.Clock.now(), timeout_ms)
     let rx = std.bytes.Bytes.new()
-    loop {
-        match try std.sys.Net.recv_upto(fd, mut rx, CLIENT_READ_CHUNK_BYTES) {
-            .Ok(0) => break
-            .Ok(_) => {
-                if rx.len() > MAX_RESPONSE_BYTES {
-                    fail Error {
-                        kind: .Framing
-                        message: "failed to read control response: response is too large"
-                    }
-                }
-            }
-            .Err(error) if error.is_interrupted() => continue
-            .Err(error) if error.kind is .WouldBlock => {
-                poll_state = ensure_client_interest(
-                    fd,
-                    mut poller,
-                    poll_state,
-                    .Readable,
-                    "failed to read control response",
-                )?
-                wait_until_deadline(mut poller, read_deadline, "failed to read control response")?
-            }
-            .Err(error) => fail os_error("failed to read control response", error)
-        }
-    }
+    let no_sink: Option<i32> = .None
+    while recv_chunk_or_wait(
+        fd,
+        mut poller,
+        mut poll_state,
+        mut no_sink,
+        mut rx,
+        .Some(read_deadline),
+        "failed to read control response",
+        "response",
+    )? is .Data {}
 
     let response = try {
         rx.into_str()?

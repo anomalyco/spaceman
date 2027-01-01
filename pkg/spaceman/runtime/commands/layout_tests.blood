@@ -2166,6 +2166,38 @@ test "layout: the setup inventory carries no titles and counts parked windows" {
     }
 }
 
+test "layout: arrange persists applied floats when the follow-up cycle fails" {
+    provide { Backend.Memory } {
+        let _ = LayoutSuite.seed_first_run()
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let terminal = LayoutSuite.app_window(11, 5)
+        assert runtime.workspaces.workspace_of(terminal) == .Some(one)
+        fake_update_state { mut s => s.workspace_state = .None }
+
+        let arrangement = spaceman.OnboardingPlan.Arrangement {
+            apps: [
+                spaceman.OnboardingPlan.ArrangedApp {
+                    bundle_id: LAYOUT_SUITE_TERMINAL.clone()
+                    slots: [.Float]
+                },
+            ]
+        }
+        Backend.TestControl.set_cancelled_flag(.On)
+        let outcome = try arrange_windows(mut runtime, arrangement, test_outputs())
+        Backend.TestControl.set_cancelled_flag(.Off)
+
+        assert outcome is .Err(.Cancelled)
+        assert runtime.workspaces.floating_workspace_of(terminal) == .Some(one)
+        let .Some(saved) = Backend.TestControl.persisted_workspace_state() else {
+            assert false
+            return
+        }
+        assert saved.floating.any { entry => entry.0 == terminal && entry.1 == one }
+    }
+}
+
 test "layout: toggle float on spacemans own window does nothing" {
     provide { Backend.Memory } {
         let own = LayoutSuite.app_window(Backend.process_id().to_i32(), 1)

@@ -449,11 +449,15 @@ priv fn apply_workspace_monitor(
         .Some(.Array(items)) => find_workspace_entry(items.view_of(), workspace).is_some()
         .Some(_) | .None => false
     }
-    let clear = selector == spaceman.DisplaySelector.default_for(workspace)
-        && (workspace.number().is_some()
-            || routes_to(root, workspace)
-            || has_launch(root, workspace)
-            || (absent_default == .KeepAbsent && !has_entry))
+    let clear = should_clear_workspace_monitor(
+        workspace,
+        selector,
+        WorkspaceMonitorContext {
+            has_route: routes_to(root, workspace)
+            has_launch: has_launch(root, workspace)
+            keep_absent: absent_default == .KeepAbsent && !has_entry
+        },
+    )
     let monitor: Option<str> = if clear { .None } else { .Some(selector.to_str()) }
     set_workspace_monitor_in(source, root, workspace, monitor)?
 }

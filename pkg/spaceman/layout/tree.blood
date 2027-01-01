@@ -325,26 +325,18 @@ pub fn LayoutTree.sync_shown_with_recalled(
     for slot in slots {
         let _ = retained.insert(slot.id)
     }
-    let existing = std.BTreeSet.new<SlotId>()
-    for id in tree.slots() {
-        let _ = existing.insert(id)
-    }
-    if existing == retained && existing.len() == slots.len() {
+    let .Some((existing, initial_shown_use, reorient)) = layout_prepare_sync(
+        mut tree,
+        fallback_axis,
+        retained,
+        slots.len(),
+        mode,
+        output,
+        shown,
+    ) else {
         return false
     }
-    // A tile leaving in this same change reshapes its neighbors, so the
-    // fit on display no longer shows the frame the anchor will have (#599).
-    let shown_use: LayoutShownUse = if shown.is_some() && layout_set_is_subset(existing, retained) {
-        .Use
-    } else {
-        .Ignore
-    }
-    let reorient = layout_reorient_for(mode, output)
-    let root = layout_take_root(mut tree, fallback_axis)
-    layout_set_root(mut tree, layout_retain_root(move root, retained, fallback_axis, output, reorient))
-    if reorient == .Auto {
-        layout_unwrap_single_split_root(mut tree)
-    }
+    let shown_use = initial_shown_use
 
     let live_bundles = std.BTreeMap.new<SlotId, str>()
     if !recalled.is_empty() {

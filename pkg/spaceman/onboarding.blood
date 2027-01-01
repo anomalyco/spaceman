@@ -360,6 +360,8 @@ pub fn OnboardingTour.note_conflict_refresh(
     )
     if still_present {
         tour.recheck_conflicts_at = .Some(now)
+    } else {
+        tour.recheck_conflicts_at = .None
     }
     still_present
 }
@@ -393,6 +395,9 @@ pub fn OnboardingTour.sync_step(
         return .None
     }
     tour.synced = .Some(step)
+    if step != .Setup {
+        tour.advance_at = .None
+    }
     if step != .Arrange {
         tour.undo_notice = .None
     }
@@ -403,9 +408,7 @@ pub fn OnboardingTour.sync_step(
         .Setup | .Arrange => true
         .Welcome | .TryIt => false
     }
-    if refresh_conflicts {
-        tour.recheck_conflicts_at = .None
-    }
+    tour.recheck_conflicts_at = .None
     .Some(OnboardingTour.StepSync {
         step
         refresh_conflicts

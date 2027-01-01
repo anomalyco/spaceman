@@ -402,3 +402,20 @@ test "intersection handles extreme i32 frames without overflow" {
     let far_left = Rect.new(std.i32.MIN, std.i32.MIN, 50, 50)
     assert navigation_intersection(far_left, a).is_none()
 }
+
+test "rescue nearest_by_center handles extreme i32 coordinates without overflow" {
+    // Both tiles sit strictly to the right of `origin`, so rescuing `.Left` falls back to
+    // `nearest_by_center` across distances whose squared doubled-center deltas exceed `i64.MAX`.
+    let origin = Rect.new(std.i32.MIN, std.i32.MIN, 100, 100)
+    let closer = sample_navigation_sized(1, 1, std.i32.MAX - 1_000, std.i32.MAX - 1_000, 100, 100)?
+    let farther = sample_navigation_sized(2, 1, std.i32.MAX - 100, std.i32.MAX - 100, 100, 100)?
+    let tiles: [NavigationTile; 2] = [farther, closer]
+    assert sample_navigation_tile_id(NavigationTile.rescue(tiles, origin, .Left)) == .Some(1u32)
+
+    // Normal coordinates still pick the exact closer center.
+    let normal_origin = Rect.new(0, 0, 100, 100)
+    let near = sample_navigation_sized(3, 1, 200, 0, 100, 100)?
+    let far = sample_navigation_sized(4, 1, 400, 0, 100, 100)?
+    assert sample_navigation_tile_id(NavigationTile.rescue([far, near], normal_origin, .Left))
+        == .Some(3u32)
+}

@@ -540,6 +540,41 @@ test "onboarding tour: 700ms advance beat, 450ms conflict recheck, and step sync
     assert tour.undo_notice == .None
 }
 
+test "onboarding tour clears stale advance and conflict recheck timers" {
+    let chords = OnboardingDemo.chords(Shortcuts.default(), [])
+    let tour = OnboardingTour.from_launch(.Setup, sample_tour_state(.Off, .Off, .Off))
+    assert tour.flow.step() == .Setup
+    let _ = tour.sync_step(chords)
+
+    // Leaving Setup before the 700ms advance beat fires clears `advance_at`.
+    assert tour.flow.apply(.Status { state: sample_tour_state(.On, .Off, .Off) }) == .AdvanceSoon
+    tour.arm_advance(sample_tour_instant(1000))
+    assert tour.next_deadline() == .Some(sample_tour_instant(1700))
+    let _ = tour.flow.apply(.Continue)
+    let _ = tour.sync_step(chords)
+    assert tour.flow.step() == .Arrange
+    assert tour.next_deadline() == .None
+    assert !tour.take_due_advance(sample_tour_instant(2000))
+
+    // Resolving a conflict before its 450ms recheck fires clears `recheck_conflicts_at`.
+    tour.conflicts = [.StageManager]
+    assert tour.note_conflict_refresh("stage-manager", [.StageManager], sample_tour_instant(2000))
+    assert tour.next_deadline() == .Some(sample_tour_instant(2450))
+    assert !tour.note_conflict_refresh("stage-manager", [], sample_tour_instant(2100))
+    assert tour.next_deadline() == .None
+    assert !tour.take_due_conflict_recheck(sample_tour_instant(3000))
+
+    // Entering TryIt (which does not refresh conflicts) still clears an armed recheck timer.
+    tour.conflicts = [.EdgeTiling]
+    assert tour.note_conflict_refresh("edge-tiling", [.EdgeTiling], sample_tour_instant(3000))
+    assert tour.next_deadline() == .Some(sample_tour_instant(3450))
+    let _ = tour.flow.apply(.Continue)
+    let _ = tour.sync_step(chords)
+    assert tour.flow.step() == .TryIt
+    assert tour.next_deadline() == .None
+    assert !tour.take_due_conflict_recheck(sample_tour_instant(4000))
+}
+
 test "onboarding board and arrange_rules: float/tile only, skips existing, never route" {
     let empty = OnboardingBoard.new()
     assert !empty.has_inventory()

@@ -195,7 +195,8 @@ priv struct RawWorkspace {
     priv launch: Option<WorkspaceLaunch> = .None
 }
 
-priv fn config_toml_kind(value: toml.Value) -> str {
+/// Human-readable TOML value kind name used in config decode error messages.
+pub fn toml_value_kind(value: toml.Value) -> str {
     match value {
         .Str(_) => "string"
         .Int(_) => "integer"
@@ -211,7 +212,7 @@ priv fn decode_toml_bool(value: toml.Value, field: str) -> bool fails { Error } 
     match value {
         .Bool(v) => v
         _ => {
-            let kind = config_toml_kind(value)
+            let kind = toml_value_kind(value)
             fail Error { kind: .Invalid, message: "invalid type for `$field`: expected a boolean, got $kind" }
         }
     }
@@ -221,7 +222,7 @@ priv fn decode_toml_i64(value: toml.Value, field: str) -> i64 fails { Error } {
     match value {
         .Int(v) => v
         _ => {
-            let kind = config_toml_kind(value)
+            let kind = toml_value_kind(value)
             fail Error { kind: .Invalid, message: "invalid type for `$field`: expected an integer, got $kind" }
         }
     }
@@ -239,7 +240,7 @@ priv fn decode_toml_str(value: toml.Value, field: str) -> str fails { Error } {
     match value {
         .Str(v) => v.clone()
         _ => {
-            let kind = config_toml_kind(value)
+            let kind = toml_value_kind(value)
             fail Error { kind: .Invalid, message: "invalid type for `$field`: expected a string, got $kind" }
         }
     }
@@ -283,7 +284,7 @@ priv fn decode_toml_workspace_id(
             .Err(error) => fail Error { kind: .Invalid, message: error.to_str() }
         }
         _ => {
-            let kind = config_toml_kind(value)
+            let kind = toml_value_kind(value)
             fail Error {
                 kind: .Invalid
                 message: "invalid type for `$field`: expected a workspace number (1-10) or letter (A-Z), got $kind"
@@ -294,7 +295,7 @@ priv fn decode_toml_workspace_id(
 
 priv fn RawGaps.from_toml(value: toml.Value, prefix: str) -> RawGaps fails { Error } {
     let .Table(entries) = value else {
-        let kind = config_toml_kind(value)
+        let kind = toml_value_kind(value)
         fail Error { kind: .Invalid, message: "invalid type for `$prefix`: expected a table, got $kind" }
     }
     let gaps = RawGaps {}
@@ -321,7 +322,7 @@ priv fn RawGaps.from_toml(value: toml.Value, prefix: str) -> RawGaps fails { Err
 
 priv fn decode_toml_display_gaps(value: toml.Value) -> Vec<(str, RawGaps)> fails { Error } {
     let .Table(entries) = value else {
-        let kind = config_toml_kind(value)
+        let kind = toml_value_kind(value)
         fail Error { kind: .Invalid, message: "invalid type for `settings.displays`: expected a table, got $kind" }
     }
     let out = Vec.with_capacity<(str, RawGaps)>(entries.len())
@@ -331,7 +332,7 @@ priv fn decode_toml_display_gaps(value: toml.Value) -> Vec<(str, RawGaps)> fails
             fail Error { kind: .Invalid, message: "settings.displays selector cannot be empty" }
         }
         let .Table(fields) = entry.value else {
-            let kind = config_toml_kind(entry.value)
+            let kind = toml_value_kind(entry.value)
             fail Error {
                 kind: .Invalid
                 message: "invalid type for `settings.displays.$selector`: expected a table, got $kind"
@@ -353,7 +354,7 @@ priv fn decode_toml_display_gaps(value: toml.Value) -> Vec<(str, RawGaps)> fails
 
 priv fn RawSettings.from_toml(value: toml.Value) -> RawSettings fails { Error } {
     let .Table(entries) = value else {
-        let kind = config_toml_kind(value)
+        let kind = toml_value_kind(value)
         fail Error { kind: .Invalid, message: "invalid type for `settings`: expected a table, got $kind" }
     }
     let settings = RawSettings {}
@@ -432,7 +433,7 @@ priv fn RawSettings.from_toml(value: toml.Value) -> RawSettings fails { Error } 
                 decode_toml_i64(entry.value, "settings.single_window_max_height")?
         } else if key == "workspace_order" {
             let .Array(items) = entry.value else {
-                let kind = config_toml_kind(entry.value)
+                let kind = toml_value_kind(entry.value)
                 fail Error {
                     kind: .Invalid
                     message: "invalid type for `settings.workspace_order`: expected an array, got $kind"
@@ -576,7 +577,7 @@ priv fn RawSettings.swipe_threshold(raw: RawSettings) -> spaceman.Swipe.Threshol
 
 priv fn RawWindowRule.from_toml(value: toml.Value) -> RawWindowRule fails { Error } {
     let .Table(entries) = value else {
-        let kind = config_toml_kind(value)
+        let kind = toml_value_kind(value)
         fail Error { kind: .Invalid, message: "invalid type for `rules` entry: expected a table, got $kind" }
     }
     let bundle_id: Option<str> = .None
@@ -623,7 +624,7 @@ priv fn RawWindowRule.from_toml(value: toml.Value) -> RawWindowRule fails { Erro
 
 priv fn RawWorkspace.from_toml(value: toml.Value) -> RawWorkspace fails { Error } {
     let .Table(entries) = value else {
-        let kind = config_toml_kind(value)
+        let kind = toml_value_kind(value)
         fail Error { kind: .Invalid, message: "invalid type for `workspaces` entry: expected a table, got $kind" }
     }
     let workspace: Option<spaceman.WorkspaceId> = .None
@@ -653,7 +654,7 @@ priv fn RawWorkspace.from_toml(value: toml.Value) -> RawWorkspace fails { Error 
 
 priv fn decode_toml_shortcuts(value: toml.Value) -> spaceman.Shortcuts.Raw fails { Error } {
     let .Table(entries) = value else {
-        let kind = config_toml_kind(value)
+        let kind = toml_value_kind(value)
         fail Error { kind: .Invalid, message: "invalid type for `shortcuts`: expected a table, got $kind" }
     }
     let raw = spaceman.Shortcuts.Raw.default()
@@ -670,7 +671,7 @@ priv fn decode_toml_shortcuts(value: toml.Value) -> spaceman.Shortcuts.Raw fails
                 decode_toml_bool(entry.value, "shortcuts.option_click_keep_visible")?
         } else if key == "bindings" {
             let .Table(binding_entries) = entry.value else {
-                let kind = config_toml_kind(entry.value)
+                let kind = toml_value_kind(entry.value)
                 fail Error {
                     kind: .Invalid
                     message: "invalid type for `shortcuts.bindings`: expected a table, got $kind"
@@ -690,7 +691,7 @@ priv fn decode_toml_shortcuts(value: toml.Value) -> spaceman.Shortcuts.Raw fails
 
 priv fn RawConfig.from_toml(value: toml.Value) -> RawConfig fails { Error } {
     let .Table(entries) = value else {
-        let kind = config_toml_kind(value)
+        let kind = toml_value_kind(value)
         fail Error { kind: .Invalid, message: "invalid type for config root: expected a table, got $kind" }
     }
     let version: Option<u32> = .None
@@ -709,7 +710,7 @@ priv fn RawConfig.from_toml(value: toml.Value) -> RawConfig fails { Error } {
             labs = LabsDocument.from_toml(entry.value)?
         } else if key == "rules" {
             let .Array(items) = entry.value else {
-                let kind = config_toml_kind(entry.value)
+                let kind = toml_value_kind(entry.value)
                 fail Error { kind: .Invalid, message: "invalid type for `rules`: expected an array, got $kind" }
             }
             let decoded = Vec.with_capacity<RawWindowRule>(items.len())
@@ -719,7 +720,7 @@ priv fn RawConfig.from_toml(value: toml.Value) -> RawConfig fails { Error } {
             rules = move decoded
         } else if key == "workspaces" {
             let .Array(items) = entry.value else {
-                let kind = config_toml_kind(entry.value)
+                let kind = toml_value_kind(entry.value)
                 fail Error {
                     kind: .Invalid
                     message: "invalid type for `workspaces`: expected an array, got $kind"
@@ -1265,6 +1266,27 @@ pub fn Config.workspace_launch(config: Config, workspace: spaceman.WorkspaceId) 
     if launches.is_empty() { .None } else { .Some(launches[0].clone()) }
 }
 
+@derive(Copy, Eq)
+priv struct WorkspaceMonitorContext {
+    priv has_route: bool
+    priv has_launch: bool
+    priv keep_absent: bool = false
+}
+
+/// Whether assigning `selector` to `workspace` should drop an explicit `monitor` override instead
+/// of storing the default, keeping unreferenced named workspaces enabled unless `keep_absent`.
+priv fn should_clear_workspace_monitor(
+    workspace: spaceman.WorkspaceId,
+    selector: spaceman.DisplaySelector,
+    context: WorkspaceMonitorContext,
+) -> bool {
+    selector == spaceman.DisplaySelector.default_for(workspace)
+        && (workspace.number().is_some()
+            || context.has_route
+            || context.has_launch
+            || context.keep_absent)
+}
+
 /// Updates or clears `workspace`'s monitor override in memory, keeping named workspaces enabled
 /// when they have no route or launch entry.
 pub fn Config.set_workspace_monitor(
@@ -1272,11 +1294,11 @@ pub fn Config.set_workspace_monitor(
     workspace: spaceman.WorkspaceId,
     selector: spaceman.DisplaySelector,
 ) {
-    let should_clear = selector == spaceman.DisplaySelector.default_for(workspace)
-        && (workspace.number().is_some()
-            || config.has_workspace_route(workspace)
-            || config.workspace_launch(workspace).is_some())
-    if should_clear {
+    let context = WorkspaceMonitorContext {
+        has_route: config.has_workspace_route(workspace)
+        has_launch: config.workspace_launch(workspace).is_some()
+    }
+    if should_clear_workspace_monitor(workspace, selector, context) {
         config.workspace_monitors.retain { entry => entry.0 != workspace }
         return
     }

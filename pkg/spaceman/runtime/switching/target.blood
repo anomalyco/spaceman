@@ -56,14 +56,8 @@ priv fn switch_target(
         .Ok(status) => status
         .Err(error) => {
             runtime.workspaces.restore_focus_intent(workspace, intent)
-            let saved: std.Result<(), Error> = try {
-                persist_workspace_state_if_changed(mut runtime)?
-                .Ok(())
-            } catch {
-                persist_error => .Err(persist_error)
-            }
-            match saved {
-                .Ok(_) | .Err(_) => {}
+            if (try persist_workspace_state_if_changed(mut runtime)) is .Err(persist_failure) {
+                Backend.log("switch-target: could not persist workspace state: ${persist_failure.to_str()}")
             }
             fail error
         }

@@ -98,6 +98,7 @@ pub linear struct Server {
     priv path: str
     priv lock: std.os.Fd
     priv listener: std.os.Fd
+    priv listener_registered: bool
     priv poller: std.sys.Poller
     priv clients: Vec<ClientSlot>
     priv subscribers: Vec<SubscriberSlot>
@@ -213,6 +214,7 @@ pub fn Server.listen_at(
         path: path.clone()
         lock: move lock
         listener: move listener
+        listener_registered: true
         poller: move poller
         clients: Vec.with_capacity<ClientSlot>(MAX_CONCURRENT_CLIENTS)
         subscribers: Vec.with_capacity<SubscriberSlot>(MAX_SUBSCRIBERS)
@@ -228,6 +230,17 @@ pub fn Server.poll_once(
     mut server: Server,
     timeout_ms: Option<u64>,
 ) -> Vec<Server.Request> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !server.listener_registered {
+        match try std.sys.Poll.register_fd(
+            mut server.poller,
+            server.listener.borrow(),
+            LISTENER_TOKEN,
+            std.sys.Interest.of(.Readable),
+        ) {
+            .Ok(()) => server.listener_registered = true
+            .Err(error) => fail os_error("failed to poll control socket", error)
+        }
+    }
     let before_ns = std.sys.Clock.now()
     let wait_ns = Server.compute_wait_ns(server, timeout_ms, before_ns)
     let events = Vec.with_capacity<std.sys.PollEvent>(POLL_EVENT_CAPACITY)
@@ -375,7 +388,10 @@ pub fn Server.flush_writes(
     let deadline_ns = deadline_after_ms(std.sys.Clock.now(), timeout_ms)
     // Temporarily unregister the listener, reading clients, and idle subscribers so level-triggered
     // readable events cannot spin `Poll.wait` while waiting for blocked writers to drain.
-    deregister_fd_quiet(mut server.poller, server.listener)
+    if server.listener_registered {
+        deregister_fd_quiet(mut server.poller, server.listener)
+        server.listener_registered = false
+    }
     let paused = std.mem.replace(
         mut server.clients,
         Vec.with_capacity<ClientSlot>(MAX_CONCURRENT_CLIENTS),
@@ -466,10 +482,13 @@ pub fn Server.flush_writes(
     )
     for slot in move resumed {
         let current = move slot
-        if current.phase is .Reading {
-            let _ = ClientSlot.set_interest(mut current, mut server.poller, .Readable)
+        if current.phase is .Reading
+            && !ClientSlot.set_interest(mut current, mut server.poller, .Readable)
+        {
+            ClientSlot.close(move current, mut server.poller)
+        } else {
+            server.clients.push(move current)
         }
-        server.clients.push(move current)
     }
     let resumed_subs = std.mem.replace(
         mut server.subscribers,
@@ -492,7 +511,8 @@ pub fn Server.flush_writes(
         LISTENER_TOKEN,
         std.sys.Interest.of(.Readable),
     ) {
-        .Ok(()) | .Err(_) => {}
+        .Ok(()) => server.listener_registered = true
+        .Err(_) => server.listener_registered = false
     }
 }
 
@@ -555,7 +575,17 @@ pub fn Server.into_lock(
     move server: Server,
 ) -> Server.Lock needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     match move server {
-        Server { path, lock, listener, poller, clients, subscribers, latest_state: _, next_id: _ } => {
+        Server {
+            path,
+            lock,
+            listener,
+            listener_registered: _,
+            poller,
+            clients,
+            subscribers,
+            latest_state: _,
+            next_id: _,
+        } => {
             let active_poller = move poller
             for slot in move clients {
                 ClientSlot.close(move slot, mut active_poller)

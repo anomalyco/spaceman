@@ -218,10 +218,11 @@ priv fn engine_sync_ghost_slots(
         engine.fit = .None
     }
 
-    if ghost_slots.is_empty() {
+    let filtered = [id for id in ghost_slots if is_ghost_slot(id)]
+    if filtered.is_empty() {
         engine.ghost_stage = .None
     } else {
-        stage.slots = [id for id in ghost_slots if is_ghost_slot(id)]
+        stage.slots = move filtered
         engine.ghost_stage = .Some(move stage)
     }
 

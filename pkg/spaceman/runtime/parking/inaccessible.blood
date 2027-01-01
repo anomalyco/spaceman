@@ -27,6 +27,7 @@ priv fn clear_inaccessible(
     window: spaceman.PhysicalWindowId,
 ) {
     let _ = runtime.inaccessible_since.remove(window)
+    let _ = runtime.inaccessible_checked.remove(window)
     let _ = runtime.inaccessible_restore_failures.remove(window)
 }
 
@@ -155,7 +156,6 @@ priv fn confirm_gone_outcome(
 ) -> GoneCheck needs { Backend } {
     if !Backend.is_process_running(window.app) {
         clear_inaccessible(mut runtime, window)
-        let _ = runtime.inaccessible_checked.remove(window)
         return .Confirmed
     }
     let session_unavailable = Backend.displays_asleep() || Backend.screen_locked()
@@ -180,7 +180,6 @@ priv fn confirm_gone_outcome(
     }
     if missing_from_server {
         clear_inaccessible(mut runtime, window)
-        let _ = runtime.inaccessible_checked.remove(window)
         return .Confirmed
     }
     if park_table_contains(runtime.parked, window) {
@@ -245,6 +244,5 @@ priv fn confirm_gone_outcome(
         "forgetting $window: inaccessible for ${INACCESSIBLE_GRACE_SECS}s although the window server lists it",
     )
     clear_inaccessible(mut runtime, window)
-    let _ = runtime.inaccessible_checked.remove(window)
     .Confirmed
 }

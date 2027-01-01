@@ -1232,6 +1232,42 @@ test "read_journal_from_tails_incrementally_and_keeps_offset_on_truncation" {
     }
 }
 
+test "oversized_state_and_journal_reads_fail_closed_without_wiping_parked_windows" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-store-cap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let parked_path = std.path.join(tmp.path(), "parked-windows.json")
+        std.sys.write_text(parked_path, "[]")?
+        {
+            let fd = std.sys.Fs.open(parked_path, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, MAX_STATE_FILE_BYTES + 1)?
+        }
+        match try load_parked_at(parked_path) {
+            .Err(error) => { assert error.kind == .Read }
+            .Ok(_) => { assert false }
+        }
+        assert std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parked_path))?.len
+            == MAX_STATE_FILE_BYTES + 1
+
+        let journal_path = std.path.join(tmp.path(), spaceman.JOURNAL_FILE)
+        std.sys.write_text(journal_path, "")?
+        {
+            let fd = std.sys.Fs.open(journal_path, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, MAX_STATE_FILE_BYTES + 1)?
+        }
+        match try read_journal_from(journal_path, 0) {
+            .Err(error) => { assert error.kind == .Read }
+            .Ok(_) => { assert false }
+        }
+        let at_end = read_journal_from(journal_path, MAX_STATE_FILE_BYTES + 1)?
+        assert at_end.lines.is_empty()
+        assert at_end.offset == MAX_STATE_FILE_BYTES + 1
+    }
+}
+
 // --- config_io.blood (oracle: config/write.rs & config.rs) ---
 
 test "resolve_write_target_and_write_config_atomic_follow_symlinks_and_reject_loops" {

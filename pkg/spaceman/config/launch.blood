@@ -32,7 +32,7 @@ pub fn WorkspaceLaunch.from_toml(value: toml.Value) -> WorkspaceLaunch fails { E
                 match item {
                     .Str(bundle_id) => bundles.push(bundle_id.clone())
                     _ => {
-                        let kind = config_toml_kind(item)
+                        let kind = toml_value_kind(item)
                         fail Error {
                             kind: .Invalid
                             message: "invalid type for `launch` element: expected a string, got $kind"
@@ -43,7 +43,7 @@ pub fn WorkspaceLaunch.from_toml(value: toml.Value) -> WorkspaceLaunch fails { E
             WorkspaceLaunch { bundle_ids: move bundles }
         }
         _ => {
-            let kind = config_toml_kind(value)
+            let kind = toml_value_kind(value)
             fail Error {
                 kind: .Invalid
                 message: "invalid type for `launch`: expected a bundle identifier string or array of bundle identifiers, got $kind"

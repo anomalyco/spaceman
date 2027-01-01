@@ -63,7 +63,6 @@ priv fn clear_inaccessible_if_reachable(
 ) needs { Backend } {
     if runtime.inaccessible_since.contains(window) && (try Backend.frame(window)) is .Ok(_) {
         clear_inaccessible(mut runtime, window)
-        let _ = runtime.inaccessible_checked.remove(window)
     }
 }
 

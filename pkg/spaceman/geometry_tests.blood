@@ -257,6 +257,46 @@ test "partition weights splits proportionally with exact final edge and zero sum
     assert frame.partition_weights(.Horizontal, [0, 0]).is_empty()
 }
 
+test "partition_weights and trailing handle extreme u32 weights and i32 bounds without overflow" {
+    let wide = Rect.new(0, 0, std.i32.MAX, 100)
+    let halves = wide.partition_weights(.Horizontal, [std.u32.MAX, std.u32.MAX])
+    assert halves.len() == 2
+    assert halves[0] == Rect.new(0, 0, 1_073_741_823, 100)
+    assert halves[1] == Rect.new(1_073_741_823, 0, 1_073_741_824, 100)
+
+    // Four u32.MAX weights make length * cumulative exceed u64.MAX (3 * u32.MAX * i32.MAX > 2^64).
+    let quarters = wide.partition_weights(
+        .Horizontal,
+        [std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX],
+    )
+    assert quarters.len() == 4
+    assert quarters[0].width == 536_870_911
+    assert quarters[1].width == 536_870_912
+    assert quarters[2].width == 536_870_912
+    assert quarters[3].width == 536_870_912
+    let total_width = quarters[0].width.to_i64()
+        + quarters[1].width.to_i64()
+        + quarters[2].width.to_i64()
+        + quarters[3].width.to_i64()
+    assert total_width == std.i32.MAX.to_i64()
+
+    // Non-positive lengths truncate toward zero without overflowing.
+    let zero = Rect.new(5, 5, 0, 10).partition_weights(.Horizontal, [std.u32.MAX, std.u32.MAX])
+    assert zero[0].width == 0 && zero[1].width == 0
+    let negative = Rect.new(0, 0, std.i32.MIN, 10).partition_weights(
+        .Horizontal,
+        [std.u32.MAX, std.u32.MAX],
+    )
+    assert negative[0].width == -1_073_741_824
+    assert negative[1].width == -1_073_741_824
+
+    // Offset and trailing saturate instead of overflowing i32.
+    let shifted = Rect.new(std.i32.MAX - 10, 0, 100, 10)
+    assert shifted.trailing(.Horizontal) == std.i32.MAX
+    let shifted_cells = shifted.partition_weights(.Horizontal, [1, 1])
+    assert shifted_cells[1].x == std.i32.MAX
+}
+
 test "axis round trips string and flip forms" {
     assert Axis.default() == .Horizontal
     assert Axis.Horizontal.to_str() == "horizontal"

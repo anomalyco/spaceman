@@ -219,7 +219,6 @@ priv fn plan_park(
                         return .Err(.Unavailable)
                     }
                     clear_inaccessible(mut runtime, window)
-                    let _ = runtime.inaccessible_checked.remove(window)
                     if keep_owned {
                         Backend.log("park skip: $window already off-screen and unreachable")
                         return .Ok(.None)

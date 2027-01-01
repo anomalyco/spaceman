@@ -263,6 +263,41 @@ pub fn LayoutTree.retained_for(
     result
 }
 
+/// Prunes `tree` down to `retained` when its leaf set changed, returning the previous leaf set,
+/// whether `shown` remains valid for anchoring insertions, and the active reorient policy. Returns
+/// `.None` when `tree` already holds the exact `desired_len` leaves in `retained`.
+priv fn layout_prepare_sync(
+    mut tree: LayoutTree,
+    fallback_axis: Axis,
+    retained: std.BTreeSet<SlotId>,
+    desired_len: u64,
+    mode: LayoutMode,
+    output: Rect,
+    shown: Option<LayoutTree>,
+) -> Option<(std.BTreeSet<SlotId>, LayoutShownUse, LayoutTree.Reorient)> {
+    let existing = std.BTreeSet.new<SlotId>()
+    for id in tree.slots() {
+        let _ = existing.insert(id)
+    }
+    if existing == retained && existing.len() == desired_len {
+        return .None
+    }
+    // A tile leaving in this same change reshapes its neighbors, so the
+    // fit on display no longer shows the frame the anchor will have (#599).
+    let shown_use: LayoutShownUse = if shown.is_some() && layout_set_is_subset(existing, retained) {
+        .Use
+    } else {
+        .Ignore
+    }
+    let reorient = layout_reorient_for(mode, output)
+    let root = layout_take_root(mut tree, fallback_axis)
+    layout_set_root(mut tree, layout_retain_root(move root, retained, fallback_axis, output, reorient))
+    if reorient == .Auto {
+        layout_unwrap_single_split_root(mut tree)
+    }
+    .Some((move existing, shown_use, reorient))
+}
+
 /// Syncs leaves to `ordered_ids` (pruning absent IDs and inserting new ones in order).
 pub fn LayoutTree.sync_ids(
     mut tree: LayoutTree,
@@ -277,24 +312,18 @@ pub fn LayoutTree.sync_ids(
     for id in ordered_ids {
         let _ = retained.insert(id)
     }
-    let existing = std.BTreeSet.new<SlotId>()
-    for id in tree.slots() {
-        let _ = existing.insert(id)
-    }
-    if existing == retained && existing.len() == ordered_ids.len() {
+    let .Some((existing, initial_shown_use, _)) = layout_prepare_sync(
+        mut tree,
+        fallback_axis,
+        retained,
+        ordered_ids.len(),
+        mode,
+        output,
+        shown,
+    ) else {
         return false
     }
-    let shown_use: LayoutShownUse = if shown.is_some() && layout_set_is_subset(existing, retained) {
-        .Use
-    } else {
-        .Ignore
-    }
-    let reorient = layout_reorient_for(mode, output)
-    let root = layout_take_root(mut tree, fallback_axis)
-    layout_set_root(mut tree, layout_retain_root(move root, retained, fallback_axis, output, reorient))
-    if reorient == .Auto {
-        layout_unwrap_single_split_root(mut tree)
-    }
+    let shown_use = initial_shown_use
     let current_anchor = anchor
     for id in ordered_ids {
         if existing.contains(id) {

@@ -93,7 +93,8 @@ priv fn gesture_active_drag_outline(
 
 /// End a gesture that will get no mouse-up commit: write the workspace's saved layout back over its
 /// previewed siblings. With the button still held (pause mid-drag) the dragged window is left to
-/// the user.
+/// the user. When `outputs` is `.None` (displays unavailable during restore/undo), clears the
+/// overlay without writing frames against stale cached display geometry.
 priv fn abandon_gesture(
     mut runtime: WorkspaceRuntime,
     outputs: Option<view DisplayOutputs>,

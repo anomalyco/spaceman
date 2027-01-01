@@ -238,10 +238,17 @@ priv fn NavigationTile.triple_less(a: (i64, i64, i64), b: (i64, i64, i64)) -> bo
     else { a2 < b2 }
 }
 
-priv fn NavigationTile.center_distance(a: Rect, b: Rect) -> i64 {
+/// Exact 128-bit unsigned `(hi, lo)` squared distance between doubled rectangle centers, avoiding
+/// `i64` overflow for extreme `i32` coordinates.
+priv fn NavigationTile.center_distance(a: Rect, b: Rect) -> (u64, u64) {
     let dx = (a.x.to_i64() * 2 + a.width.to_i64()) - (b.x.to_i64() * 2 + b.width.to_i64())
     let dy = (a.y.to_i64() * 2 + a.height.to_i64()) - (b.y.to_i64() * 2 + b.height.to_i64())
-    dx * dx + dy * dy
+    let abs_dx = (if dx < 0 { -dx } else { dx }).to_u64()
+    let abs_dy = (if dy < 0 { -dy } else { dy }).to_u64()
+    let x2 = std.u64.mul_wide(abs_dx, abs_dx)
+    let y2 = std.u64.mul_wide(abs_dy, abs_dy)
+    let (lo, carry) = std.u64.add_carry(x2.lo, y2.lo, 0u64)
+    (x2.hi + y2.hi + carry, lo)
 }
 
 priv fn NavigationTile.nearest_by_center(
@@ -249,10 +256,12 @@ priv fn NavigationTile.nearest_by_center(
     origin: Rect,
 ) -> Option<NavigationTile> {
     let best: Option<NavigationTile> = .None
-    let best_distance: i64 = 0
+    let best_distance: (u64, u64) = (0, 0)
     for tile in tiles {
         let distance = NavigationTile.center_distance(origin, tile.frame)
-        if best.is_none() || distance < best_distance {
+        let closer = distance.0 < best_distance.0
+            || (distance.0 == best_distance.0 && distance.1 < best_distance.1)
+        if best.is_none() || closer {
             best = .Some(tile)
             best_distance = distance
         }

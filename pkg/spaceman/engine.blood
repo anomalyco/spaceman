@@ -307,19 +307,27 @@ pub fn Engine.begin_cycle(mut engine: Engine) -> CycleTicket {
     ticket
 }
 
-pub fn Engine.accept(
+priv fn engine_consume_ticket(
     mut engine: Engine,
     ticket: CycleTicket,
-    observation: NativeObservation,
-    settings: Settings,
-) -> Reconciliation fails { StaleCycle } {
-    if engine.pending != .Some(ticket) || observation.cycle != ticket.cycle {
+    observation_cycle: u64,
+) fails { StaleCycle } {
+    if engine.pending != .Some(ticket) || observation_cycle != ticket.cycle {
         fail StaleCycle {
             ticket
             current_revision: engine.revision
         }
     }
     engine.pending = .None
+}
+
+pub fn Engine.accept(
+    mut engine: Engine,
+    ticket: CycleTicket,
+    observation: NativeObservation,
+    settings: Settings,
+) -> Reconciliation fails { StaleCycle } {
+    engine_consume_ticket(mut engine, ticket, observation.cycle)?
 
     let result = reconcile(engine.model, observation, engine.evidence, settings)
     engine.evidence.non_tab_windows.clear()
@@ -709,6 +717,7 @@ pub fn Engine.preview_placements(engine: Engine, output: Rect) -> Vec<Placement>
     engine_placements_for_display(engine, engine.model, Settings.for_output(output))
 }
 
+/// Real tile frames in `output` (excluding staged ghost slots) for status and menu previews.
 pub fn Engine.preview(engine: Engine, output: Rect) -> Vec<Rect> {
     let pairs = if engine.fit is .Some(fit) {
         match fit.tree {
