@@ -15,6 +15,7 @@ pub struct WorkerInit {
     pub parked: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>
     pub config: spaceman.config.Config
     pub config_stamp: Option<std.time.Timestamp>
+    priv config_file_stamp: Option<SettingsFileStamp> = .None
     pub workspace_state: Option<spaceman.WorkspaceState>
     pub window_memory: spaceman.WindowMemory
     pub initial_outputs: Option<spaceman.runtime.DisplayOutputs>
@@ -110,6 +111,7 @@ priv fn run_worker_loop(
         parked,
         config,
         config_stamp: initial_stamp,
+        config_file_stamp: initial_file_stamp,
         workspace_state,
         window_memory,
         initial_outputs,
@@ -120,6 +122,7 @@ priv fn run_worker_loop(
     let config_path = paths.config.clone()
     let log_path = paths.agent_log.clone()
     let config_stamp = initial_stamp
+    let config_file_stamp = initial_file_stamp
     let restore_on_start = workspace_state.is_none()
 
     let runtime = spaceman.runtime.WorkspaceRuntime.new(
@@ -157,20 +160,25 @@ priv fn run_worker_loop(
         // `LoopHost.send_worker` (for non-`.Stop` commands), so a preemption or pause raised
         // between dispatch and `recv()` returning is never wiped out here.
 
-        if !(command is .NoteSessionLocked) {
-            let stamp = config_modified_at(config_path)
-            if stamp != config_stamp {
-                config_stamp = stamp
-                match try load_config_or_default_at(config_path) {
-                    .Ok(loaded) => {
-                        runtime.replace_config(move loaded)
-                        append_agent_log_line(log_path, "reloaded config")
-                    }
-                    .Err(error) => {
-                        append_agent_log_line(
-                            log_path,
-                            "kept the previous config: ${error.to_str()}",
-                        )
+        if !(command is .NoteSessionLocked) && !(command is .Stop) {
+            let stamp_read = settings_file_stamp(config_path)
+            if !(stamp_read is .Unreadable) {
+                let next_file_stamp = file_stamp_option(stamp_read)
+                let next_mtime = file_stamp_modified(next_file_stamp)
+                if next_file_stamp != config_file_stamp || next_mtime != config_stamp {
+                    config_file_stamp = next_file_stamp
+                    config_stamp = next_mtime
+                    match try load_config_or_default_at(config_path) {
+                        .Ok(loaded) => {
+                            runtime.replace_config(move loaded)
+                            append_agent_log_line(log_path, "reloaded config")
+                        }
+                        .Err(error) => {
+                            append_agent_log_line(
+                                log_path,
+                                "kept the previous config: ${error.to_str()}",
+                            )
+                        }
                     }
                 }
             }

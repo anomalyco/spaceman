@@ -196,7 +196,7 @@ priv fn spawn_check_helper(
     init: Updater.Init,
     options: Updater.CheckOptions,
 ) -> std.Result<std.sys.IoChild, str> needs { std.sys.Process } {
-    let args: Vec<str> = ["--internal-update-check"]
+    let args: Vec<str> = [INTERNAL_UPDATE_CHECK_FLAG]
     if options.cleanup is .Run {
         args.push("--cleanup")
     }
@@ -211,7 +211,7 @@ priv fn spawn_stage_helper(
     init: Updater.Init,
     options: Updater.StageOptions,
 ) -> std.Result<std.sys.IoChild, str> needs { std.sys.Process } {
-    let args: Vec<str> = ["--internal-update-stage"]
+    let args: Vec<str> = [INTERNAL_UPDATE_STAGE_FLAG]
     spawn_updater_helper(init, move args, options.target_channel, options.confirmed_sha256)
 }
 
@@ -811,21 +811,38 @@ priv fn updater_poll_staged(
     }
 }
 
+/// Whether `updater_apply_staged` was triggered by an explicit install or opportunistically on quit.
+@derive(Copy, Eq)
+priv enum Updater.ApplyMode {
+    Install
+    OnQuit
+}
+
+priv fn updater_apply_mode_label(mode: Updater.ApplyMode) -> str {
+    match mode {
+        .Install => "install"
+        .OnQuit => "install on quit"
+    }
+}
+
 /// Shared promotion driver for `Updater.Live.install` and `Updater.Live.install_on_quit`.
-/// Sets `.Failed` before returning `.Err` so `AppLoop` preserves `UPDATE_FAILED_PREFIX`.
+/// Sets `.Failed` before returning `.Err` for `.Install` (including early `"no update is ready"`
+/// exits on a live updater) so `AppLoop` preserves `UPDATE_FAILED_PREFIX`, while leaving `.OnQuit`
+/// quiet when nothing is staged.
 priv fn updater_apply_staged(
     init: Updater.Init,
     core: std.sync.Shared<std.sync.Mutex<Updater.Core>>,
     active_slot: std.sync.Channel<std.sys.IoChild>,
     staged_slot: std.sync.Channel<std.sys.IoChild>,
     timeout_ms: u64,
-    context: str,
+    mode: Updater.ApplyMode,
 ) -> std.Result<str, str> needs {
     spaceman.macos.Platform,
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Process,
 } {
+    let context = updater_apply_mode_label(mode)
     updater_sync_channel(init, core, active_slot, staged_slot)
     let maybe_meta: Option<Updater.StagedMeta> = core.with_mutex { c =>
         if !c.is_live() {
@@ -838,11 +855,25 @@ priv fn updater_apply_staged(
         }
     }
     let .Some(meta) = move maybe_meta else {
+        if mode is .Install {
+            let now = monotonic_now()
+            core.with_mutex { mut c =>
+                if c.is_live() {
+                    c.note_install_failed(now)
+                }
+            }
+        }
         return .Err("no update is ready")
     }
     let taken_staged = take_slot_child(staged_slot)
     let .Some(staged_child) = move taken_staged else {
-        core.with_mutex { mut c => c.note_staged_died() }
+        let now = monotonic_now()
+        core.with_mutex { mut c =>
+            c.note_staged_died()
+            if (mode is .Install) && c.is_live() {
+                c.note_install_failed(now)
+            }
+        }
         return .Err("no update is ready")
     }
     abort_slot_child(active_slot)

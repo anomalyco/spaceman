@@ -56,7 +56,7 @@ priv fn record_results(
             (.Constrained, .Some(actual)) => {
                 let _ = runtime.frame_state[index].applied.remove(result.window)
                 let _ = runtime.frame_state[index].unavailable_retry.remove(result.window)
-                if !AppliedFrame.clamped_to_departed_display(display_frames, result.target, actual) {
+                if !is_clamped_to_departed_display(display_frames, result.target, actual) {
                     runtime.frame_state[index].constrained.insert(
                         result.window,
                         (result.target, actual),
@@ -119,7 +119,7 @@ priv fn record_results(
 /// a taller display keeps the bottom edge of the display it left until the app sees its new screen
 /// (#428). That frame is no refusal by the app, so it is not frozen as one; the next cycle writes
 /// the frame again, within the usual attempt limit.
-priv fn AppliedFrame.clamped_to_departed_display(
+priv fn is_clamped_to_departed_display(
     displays: Option<Vec<spaceman.Rect>>,
     target: spaceman.Rect,
     actual: spaceman.Rect,

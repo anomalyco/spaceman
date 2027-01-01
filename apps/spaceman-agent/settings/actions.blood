@@ -8,7 +8,7 @@ priv fn apply_edited_config_to_host(
     state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
     paths: AgentPaths,
     edited: spaceman.config.EditedConfig,
-) needs { spaceman.macos.Host, std.sys.Fs } {
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
     let stamp = config_modified_at(paths.config)
     let next_hud = hud_config_from(edited.config)
     let snapshot = spaceman.runtime.SettingsSnapshot.from_config(edited.config)
@@ -23,17 +23,20 @@ priv fn apply_edited_config_to_host(
     state.with_mutex { mut s =>
         s.settings.ui_error = .None
         s.settings.config_cache = .None
-        s.last_config_stamp = stamp
+        s.config_edit_generation = std.u64.wrapping_add(s.config_edit_generation, 1u64)
+        s.config_revision += 1u64
+        s.edited_config_stamp = stamp
         if s.hud_config != next_hud {
             s.hud_config = next_hud
             hud_to_apply = .Some(next_hud)
         }
         if probe_slot.take() is .Some(item) {
+            item.config_revision = s.config_revision
             s.probes.push(move item)
         }
     }
     if hud_to_apply is .Some(config) {
-        apply_hud_quiet(.SetConfig { config })
+        apply_hud_quiet(state, paths.agent_log, .SetConfig { config })
     }
 }
 
@@ -219,6 +222,7 @@ priv fn commit_recorded_shortcut(
     command: str,
     chord: Option<spaceman.Chord>,
     move active_named: Vec<spaceman.WorkspaceId>,
+    validate: (spaceman.config.Config) -> std.Result<(), str>,
 ) needs {
     spaceman.macos.Host,
     spaceman.macos.Platform,
@@ -230,7 +234,7 @@ priv fn commit_recorded_shortcut(
         chord
         active_named: move active_named
     }
-    match try spaceman.store.apply_config_edit_at(paths.config, edit) {
+    match try spaceman.store.apply_validated_config_edit_at(paths.config, edit, validate) {
         .Ok(edited) => {
             apply_edited_config_to_host(state, paths, edited)
             state.with_mutex { mut s =>
@@ -288,17 +292,19 @@ priv fn handle_record_shortcut(
             push_settings_update(state, paths, .IfChanged, .Force)
         }
         .Unbind => {
-            commit_recorded_shortcut(state, paths, command, .None, settings_active_named_workspaces(state))
+            commit_recorded_shortcut(
+                state,
+                paths,
+                command,
+                .None,
+                settings_active_named_workspaces(state),
+                { _ => .Ok(()) },
+            )
         }
         .Refused { message } => {
             refuse_shortcut_recording(state, paths, command, message)
         }
         .Chord { chord } => {
-            let loaded = read_settings_config_cached(state, paths.config)
-            if loaded.parse_error is .Some(message) {
-                refuse_shortcut_recording(state, paths, command, message)
-                return
-            }
             let (active_workspaces, shortcut_workspaces): (
                 Vec<spaceman.WorkspaceId>,
                 Option<Vec<spaceman.WorkspaceId>>,
@@ -315,25 +321,37 @@ priv fn handle_record_shortcut(
                 }
                 found
             }
-            let config_named = loaded.config.named_workspaces()
-            let named_workspaces = settings_running_named_workspaces(
-                config_named.view_of(),
+            let active_named = spaceman.ShortcutRecorder.enabled_named_workspaces(
+                [],
                 active_workspaces.view_of(),
-                shortcut_workspaces,
             )
-            let conflict = spaceman.ShortcutRecorder.conflict(
-                loaded.config.shortcuts(),
-                named_workspaces.view_of(),
+            // Validate conflicts against the freshly-read `Config` under `ConfigLock` so a stale
+            // cache or concurrent writer cannot be silently overwritten.
+            commit_recorded_shortcut(
+                state,
+                paths,
                 command,
-                chord,
-                settings_borrow_layout(layout_owned),
+                .Some(chord),
+                move active_named,
+                { locked_config =>
+                    let config_named = locked_config.named_workspaces()
+                    let named_workspaces = settings_running_named_workspaces(
+                        config_named.view_of(),
+                        active_workspaces.view_of(),
+                        shortcut_workspaces,
+                    )
+                    match spaceman.ShortcutRecorder.conflict(
+                        locked_config.shortcuts(),
+                        named_workspaces.view_of(),
+                        command,
+                        chord,
+                        settings_borrow_layout(layout_owned),
+                    ) {
+                        .Some(reason) => .Err(reason)
+                        .None => .Ok(())
+                    }
+                },
             )
-            if conflict is .Some(reason) {
-                refuse_shortcut_recording(state, paths, command, reason)
-            } else {
-                let active_named = spaceman.ShortcutRecorder.enabled_named_workspaces([], active_workspaces.view_of())
-                commit_recorded_shortcut(state, paths, command, .Some(chord), move active_named)
-            }
         }
     }
 }
@@ -686,13 +704,10 @@ priv fn handle_settings_action(
             if !release.is_sha256(sha256) {
                 false
             } else {
-                let sha_slot: Option<str> = .Some(move sha256)
-                state.with_mutex { mut s =>
-                    if sha_slot.take() is .Some(expected) {
-                        s.settings.pending_confirm_switches.push(move expected)
-                        s.actions.push(.Ui { action: .ConfirmUpdateSwitch })
-                    }
-                }
+                push_host_action(
+                    state,
+                    .Ui { action: .ConfirmUpdateSwitch { sha256: move sha256 } },
+                )
                 true
             }
         }

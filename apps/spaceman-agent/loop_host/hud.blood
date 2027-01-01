@@ -20,8 +20,9 @@ priv fn find_or_assign_hud_slot(mut slots: Vec<HudSlot>, display_id: str) -> Opt
 
 priv fn trigger_hud_toast(
     state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
     move toast: spaceman.runtime.UiHudEvent.Toast,
-) needs { spaceman.macos.Host, std.sys.Clock } {
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
     let now_ms = monotonic_now_ms()
     let motion = spaceman.macos.Host.motion_policy()
     let slot: Option<spaceman.runtime.UiHudEvent.Toast> = .Some(move toast)
@@ -56,7 +57,7 @@ priv fn trigger_hud_toast(
         }
     }
     if command is .Some(cmd) {
-        apply_hud_quiet(cmd)
+        apply_hud_quiet(state, log_path, cmd)
     }
 }
 
@@ -94,8 +95,9 @@ priv fn set_hud_flows_enabled_in_state(
 
 priv fn set_hud_flows_enabled(
     state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
     toggle: spaceman.ToggleState,
-) needs { spaceman.macos.Host, std.sys.Clock } {
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
     let next = toggle.is_on()
     if (state.with_mutex { s => s.hud_enabled == next }) {
         return
@@ -106,7 +108,7 @@ priv fn set_hud_flows_enabled(
         set_hud_flows_enabled_in_state(mut s, toggle, now_ms, motion)
     }
     if command is .Some(cmd) {
-        apply_hud_quiet(cmd)
+        apply_hud_quiet(state, log_path, cmd)
     }
 }
 
@@ -185,8 +187,9 @@ priv fn publish_hud_event_in_state(
 
 priv fn publish_hud_event(
     state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
     move event: spaceman.runtime.UiHudEvent,
-) needs { spaceman.macos.Host, std.sys.Clock } {
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
     let now_ms = monotonic_now_ms()
     let motion = spaceman.macos.Host.motion_policy()
     let slot: Option<spaceman.runtime.UiHudEvent> = .Some(move event)
@@ -197,7 +200,7 @@ priv fn publish_hud_event(
         }
     }
     if command is .Some(cmd) {
-        apply_hud_quiet(cmd)
+        apply_hud_quiet(state, log_path, cmd)
     }
 }
 
@@ -304,8 +307,9 @@ priv fn publish_hud_scrub_in_state(
 
 priv fn publish_hud_scrub_event(
     state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
     move scrub: spaceman.runtime.UiHudScrub,
-) needs { spaceman.macos.Host, std.sys.Clock } {
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
     let now_ms = monotonic_now_ms()
     let motion = spaceman.macos.Host.motion_policy()
     let slot: Option<spaceman.runtime.UiHudScrub> = .Some(move scrub)
@@ -316,7 +320,7 @@ priv fn publish_hud_scrub_event(
         }
     }
     if command is .Some(cmd) {
-        apply_hud_quiet(cmd)
+        apply_hud_quiet(state, log_path, cmd)
     }
 }
 
@@ -385,7 +389,8 @@ priv fn tick_hud_flows_in_state(
 /// Advances all `Hud.Flow` timers and returns the soonest remaining delay in milliseconds.
 priv fn tick_hud_flows(
     state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
-) -> Option<u64> needs { spaceman.macos.Host, std.sys.Clock } {
+    log_path: str,
+) -> Option<u64> needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
     let any_up = state.with_mutex { s =>
         s.hud_toast_flow.is_up() || (s.hud_slots.any { slot => slot.flow.is_up() })
     }
@@ -398,10 +403,10 @@ priv fn tick_hud_flows(
         tick_hud_flows_in_state(mut s, now_ms, motion)
     }
     if panels_cmd is .Some(cmd) {
-        apply_hud_quiet(cmd)
+        apply_hud_quiet(state, log_path, cmd)
     }
     if toast_cmd is .Some(cmd) {
-        apply_hud_quiet(cmd)
+        apply_hud_quiet(state, log_path, cmd)
     }
     soonest
 }
@@ -449,7 +454,7 @@ priv fn handle_hud_event(
                     hud_slot_update_command(mut s, idx, motion)
                 }
                 if command is .Some(cmd) {
-                    apply_hud_quiet(cmd)
+                    apply_hud_quiet(state, paths.agent_log, cmd)
                 }
             }
             false
@@ -481,9 +486,9 @@ priv fn handle_hud_event(
                 (s.hud_config, move command)
             }
             if sync_command is .Some(cmd) {
-                apply_hud_quiet(cmd)
+                apply_hud_quiet(state, paths.agent_log, cmd)
             }
-            apply_hud_quiet(.ShowAppMenu {
+            apply_hud_quiet(state, paths.agent_log, .ShowAppMenu {
                 config
                 slot
                 x
@@ -532,6 +537,7 @@ priv fn handle_hud_event(
                     )
                     trigger_hud_toast(
                         state,
+                        paths.agent_log,
                         spaceman.runtime.UiHudEvent.Toast.paused("Could not save rule"),
                     )
                     false

@@ -124,6 +124,15 @@ priv fn worker_dispatch_is_pause_retry_due(dispatch: WorkerDispatch) -> bool {
     dispatch.lifecycle == .RestoreRetryDue { kind: .Restore }
 }
 
+/// True when a restoration in flight has a coalesced `.Undo` waiting behind it that has not
+/// run yet, so exiting immediately on the plain restore's completion would drop the undo.
+priv fn worker_dispatch_has_pending_undo(dispatch: WorkerDispatch) -> bool {
+    match dispatch.lifecycle {
+        .Restoring { again: .Some(.Undo), .. } => true
+        _ => false
+    }
+}
+
 /// A restoration is running, waiting for its retry, or owed.
 priv fn worker_dispatch_is_restoring_or_pending(dispatch: WorkerDispatch) -> bool {
     match dispatch.lifecycle {
@@ -272,7 +281,7 @@ priv fn worker_dispatch_request_restore(
             let _ = WorkerDispatch.send_restore_of(mut dispatch, RestoreKind.combine(owed, kind))
         }
         .CancellingRestore => {
-            dispatch.lifecycle = .Restoring { kind, again: .Some(kind) }
+            dispatch.lifecycle = .Restoring { kind: .Restore, again: .Some(kind) }
         }
     }
 }

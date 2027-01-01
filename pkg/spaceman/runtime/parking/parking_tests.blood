@@ -1912,3 +1912,341 @@ test "parking: recover_unowned_parked skips and throttles AX-blocked orphan whil
         assert park_table_get(runtime.parked, blocked) == .Some(original)
     }
 }
+
+test "parking: retire_laid_out keeps constrained window until window server confirms arrival" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let win = test_window_for(test_app(72), 721)
+        let original = test_frame(100)
+        let parked = test_main_parked_frame(original)
+        let target = test_rect(240, 120, 600, 400)
+        fake_update_state { mut s =>
+            s.frames.insert(win, parked)
+            s.server_frames.insert(win, parked)
+            s.frozen_server_frames = true
+            s.apply_outcomes.push(.Constrained)
+        }
+        let runtime = test_runtime_with_parked([(win, original)])
+        runtime.note_outputs(outputs)
+        let placement = spaceman.Placement {
+            slot: spaceman.SlotId.new(1u64)
+            window: .Some(win)
+            frame: target
+        }
+        let settings = spaceman.Settings.for_output(outputs.main().frame)
+        let results = Backend.apply_managed([placement], settings, .Interruptible)
+        assert results.len() == 1
+        assert results[0].outcome == .Constrained
+
+        retire_laid_out(mut runtime, results.view_of())
+        assert park_table_contains(runtime.parked, win)
+        assert park_table_get(runtime.parked, win) == .Some(target)
+        assert Backend.TestControl.persisted_parked().get_cloned(win) == .Some(target)
+        assert park_table_is_restoring(runtime.parked, win)
+
+        // Once WindowServer reports arrival at `target`, retiring drops the durable record.
+        fake_update_state { mut s =>
+            s.frozen_server_frames = false
+            s.frames.insert(win, target)
+            s.server_frames.insert(win, target)
+        }
+        retire_laid_out(mut runtime, results.view_of())
+        assert !park_table_contains(runtime.parked, win)
+        assert !Backend.TestControl.persisted_parked().contains(win)
+    }
+}
+
+test "parking: retire_laid_out keeps applied window on lagging or missing window server frame" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let win = test_window_for(test_app(73), 731)
+        let unparked = test_window_for(test_app(73), 732)
+        let original = test_frame(100)
+        let parked = test_main_parked_frame(original)
+        let target = test_rect(200, 100, 640, 420)
+        let unparked_target = test_rect(50, 50, 300, 300)
+        fake_update_state { mut s =>
+            s.frames.insert(win, parked)
+            s.server_frames.insert(win, parked)
+            s.frames.insert(unparked, unparked_target)
+            // If `retire_laid_out` queried WindowServer for `unparked`, this sentinel would pop.
+            s.reveal_after_polls.insert(unparked, (1u64, unparked_target))
+            s.frozen_server_frames = true
+        }
+        let runtime = test_runtime_with_parked([(win, original)])
+        runtime.note_outputs(outputs)
+        test_bind(mut runtime, one, win)
+        let placements: Vec<spaceman.Placement> = [
+            spaceman.Placement {
+                slot: spaceman.SlotId.new(1u64)
+                window: .Some(win)
+                frame: target
+            },
+            spaceman.Placement {
+                slot: spaceman.SlotId.new(2u64)
+                window: .Some(unparked)
+                frame: unparked_target
+            },
+        ]
+        let settings = spaceman.Settings.for_output(outputs.main().frame)
+        let results = Backend.apply_managed(placements.view_of(), settings, .Interruptible)
+        assert results.len() == 2
+        assert results[0].outcome == .Applied
+
+        // Lagging WindowServer keeps the record, updates recovery to `target`, and skips unparked.
+        retire_laid_out(mut runtime, results.view_of())
+        assert (fake_inspect_state { s => s.reveal_after_polls.contains(unparked) })
+        assert park_table_get(runtime.parked, win) == .Some(target)
+        assert Backend.TestControl.persisted_parked().get_cloned(win) == .Some(target)
+        assert park_table_is_restoring(runtime.parked, win)
+
+        // An unavailable (`.None`) WindowServer frame also never confirms arrival.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(win)
+            let _ = s.server_frames.remove(win)
+        }
+        retire_laid_out(mut runtime, results.view_of())
+        assert park_table_get(runtime.parked, win) == .Some(target)
+        assert Backend.TestControl.persisted_parked().get_cloned(win) == .Some(target)
+
+        // Once WindowServer reports arrival at `target`, `restore_visible` retires it with zero
+        // redundant `.SetPosition` writes (even past the retry interval).
+        fake_update_state { mut s =>
+            s.frozen_server_frames = false
+            s.frames.insert(win, target)
+            s.server_frames.insert(win, target)
+        }
+        let _ = Backend.TestControl.take_calls()
+        Backend.TestControl.advance(spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS * 2))
+        let visible = visible_workspaces(runtime, outputs)
+        let rescued = std.BTreeSet.new<u32>()
+        let failed: u64 = 0
+        let _ = restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed)
+        assert failed == 0
+        assert !park_table_contains(runtime.parked, win)
+        assert !Backend.TestControl.persisted_parked().contains(win)
+        for call in Backend.TestControl.recorded_calls() {
+            match call {
+                .SetPosition { window, .. } => assert window != win
+                _ => {}
+            }
+        }
+    }
+}
+
+test "parking: unsynced flag forces re-persist after failed commit_unparks or discard" {
+    provide { Backend.Memory } {
+        let win = test_window_for(test_app(74), 741)
+        let other = test_window_for(test_app(74), 742)
+        let original = test_frame(100)
+        let target = test_main_parked_frame(original)
+        fake_update_state { mut s =>
+            s.frames.insert(win, original)
+            s.frames.insert(other, original)
+        }
+        let runtime = test_runtime_with_parked([(win, original)])
+        assert !runtime.parked.unsynced
+
+        // Failed `commit_unparks` rolls back memory and marks `unsynced`.
+        Backend.TestControl.set_persist_parked_fail(.On)
+        let staged = stage_unpark(mut runtime, win)
+        commit_unpark(mut runtime, move staged)
+        assert park_table_get(runtime.parked, win) == .Some(original)
+        assert runtime.parked.unsynced
+
+        // While persistence still fails, neither `repark_permit`, `acquire_repark_permit`, nor
+        // `record_recovery`'s equal-frame fast path may succeed.
+        match repark_permit(runtime.parked, win, target) {
+            .None => {}
+            .Some(permit) => {
+                let _ = Backend.set_parked_position(move permit)
+                assert false
+            }
+        }
+        match acquire_repark_permit(mut runtime, win, target) {
+            .None => {}
+            .Some(permit) => {
+                let _ = Backend.set_parked_position(move permit)
+                assert false
+            }
+        }
+        assert !record_recovery(mut runtime, win, original)
+        assert runtime.parked.unsynced
+
+        // Once persistence recovers, equal-frame `record_recovery` re-persists and clears the flag.
+        Backend.TestControl.set_persist_parked_fail(.Off)
+        let before = fake_inspect_state { s => s.persist_parked_count }
+        assert record_recovery(mut runtime, win, original)
+        assert !runtime.parked.unsynced
+        assert (fake_inspect_state { s => s.persist_parked_count }) == before + 1
+        // Subsequent equal-frame call skips disk again.
+        assert record_recovery(mut runtime, win, original)
+        assert (fake_inspect_state { s => s.persist_parked_count }) == before + 1
+
+        // Failed `discard_unmoved_permits` also marks `unsynced`; `acquire_repark_permit`
+        // re-persists before issuing a permit and clears the flag.
+        let plan = ParkPlan {
+            window: other
+            frame: original
+            was_parked: false
+            original
+            recovery: original
+            target
+        }
+        let .Some(permit) = acquire_park_permit(mut runtime, move plan) else {
+            assert false
+            return
+        }
+        let batch = std.Vec.with_capacity<ParkPermit>(1)
+        batch.push(move permit)
+        Backend.TestControl.set_persist_parked_fail(.On)
+        discard_unmoved_permits(mut runtime, move batch)
+        assert runtime.parked.unsynced
+        assert park_table_contains(runtime.parked, other)
+
+        Backend.TestControl.set_persist_parked_fail(.Off)
+        let before_repark = fake_inspect_state { s => s.persist_parked_count }
+        let .Some(repark) = acquire_repark_permit(mut runtime, win, target) else {
+            assert false
+            return
+        }
+        assert Backend.set_parked_position(move repark) == .Applied
+        assert !runtime.parked.unsynced
+        assert (fake_inspect_state { s => s.persist_parked_count }) == before_repark + 1
+
+        // `follow_displays` re-parks through `acquire_repark_permit`, refusing to move while
+        // persistence fails and re-persisting to clear `unsynced` once it recovers.
+        let outputs = test_single_output()
+        test_bind(mut runtime, test_ws(2), win)
+        fake_update_state { mut s =>
+            s.frames.insert(win, original)
+            s.server_frames.insert(win, original)
+        }
+        runtime.note_outputs(outputs)
+        let _ = park_table_displays_changed(mut runtime.parked)
+        runtime.parked.unsynced = true
+        Backend.TestControl.set_persist_parked_fail(.On)
+        follow_displays(mut runtime, outputs)
+        assert runtime.parked.unsynced
+        assert park_table_awaiting_display(runtime.parked).contains(win)
+        Backend.TestControl.set_persist_parked_fail(.Off)
+        let before_display_repark = fake_inspect_state { s => s.persist_parked_count }
+        follow_displays(mut runtime, outputs)
+        assert !runtime.parked.unsynced
+        assert !park_table_awaiting_display(runtime.parked).contains(win)
+        assert (fake_inspect_state { s => s.persist_parked_count }) == before_display_repark + 1
+    }
+}
+
+test "parking: retire_laid_out accepts on-screen constrained clamp beyond tolerance and rejects parked" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let immediate = test_window_for(test_app(75), 751)
+        let lagging = test_window_for(test_app(75), 752)
+        let still_parked = test_window_for(test_app(75), 753)
+        let off_screen = test_window_for(test_app(75), 754)
+        let original = test_frame(100)
+        let parked = test_main_parked_frame(original)
+        let target = test_rect(100, 100, 600, 400)
+        // Clamped 150 pt (> RESTORE_CONFIRM_TOLERANCE = 64 pt) from `target`, still on main display.
+        let clamped = test_rect(250, 100, 600, 400)
+        let outside = test_rect(-900, 100, 600, 400)
+        fake_update_state { mut s =>
+            s.frames.insert(immediate, clamped)
+            s.server_frames.insert(immediate, clamped)
+            s.frames.insert(lagging, clamped)
+            s.server_frames.insert(lagging, parked)
+            s.frames.insert(still_parked, parked)
+            s.server_frames.insert(still_parked, parked)
+            s.frames.insert(off_screen, outside)
+            s.server_frames.insert(off_screen, outside)
+            s.frozen_server_frames = true
+        }
+        let runtime = test_runtime_with_parked([
+            (immediate, original),
+            (lagging, original),
+            (still_parked, original),
+            (off_screen, original),
+        ])
+        runtime.note_outputs(outputs)
+        test_bind(mut runtime, one, lagging)
+        let results: Vec<ApplyResult> = [
+            ApplyResult { window: immediate, target, actual: .Some(clamped), outcome: .Constrained },
+            ApplyResult { window: lagging, target, actual: .Some(clamped), outcome: .Constrained },
+            ApplyResult { window: still_parked, target, actual: .Some(parked), outcome: .Constrained },
+            ApplyResult { window: off_screen, target, actual: .Some(outside), outcome: .Constrained },
+        ]
+
+        retire_laid_out(mut runtime, results.view_of())
+
+        // Immediate WindowServer match at the clamped on-screen frame retires immediately.
+        assert !park_table_contains(runtime.parked, immediate)
+        assert !Backend.TestControl.persisted_parked().contains(immediate)
+
+        // Lagging WindowServer keeps the record, targeting the clamped on-screen frame.
+        assert park_table_get(runtime.parked, lagging) == .Some(clamped)
+        assert Backend.TestControl.persisted_parked().get_cloned(lagging) == .Some(clamped)
+        assert park_table_is_restoring(runtime.parked, lagging)
+
+        // Parked or off-screen constrained frames stay durably parked targeting `target`.
+        assert park_table_get(runtime.parked, still_parked) == .Some(target)
+        assert Backend.TestControl.persisted_parked().get_cloned(still_parked) == .Some(target)
+        assert park_table_get(runtime.parked, off_screen) == .Some(target)
+        assert Backend.TestControl.persisted_parked().get_cloned(off_screen) == .Some(target)
+
+        // Once the lagging window arrives at `clamped`, `restore_visible` retires it with zero
+        // redundant `.SetPosition` retries against the unreachable `target`.
+        fake_update_state { mut s =>
+            s.frozen_server_frames = false
+            s.server_frames.insert(lagging, clamped)
+        }
+        let _ = Backend.TestControl.take_calls()
+        Backend.TestControl.advance(spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS * 2))
+        let visible = visible_workspaces(runtime, outputs)
+        let rescued = std.BTreeSet.new<u32>()
+        let failed: u64 = 0
+        let _ = restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed)
+        assert failed == 0
+        assert !park_table_contains(runtime.parked, lagging)
+        assert !Backend.TestControl.persisted_parked().contains(lagging)
+        for call in Backend.TestControl.recorded_calls() {
+            match call {
+                .SetPosition { window, .. } => assert window != lagging
+                _ => {}
+            }
+        }
+    }
+}
+
+test "parking: stale_window_ignored returns none when probe is missing and ignore rule may apply" {
+    provide { Backend.Memory } {
+        let frame = test_frame(100)
+        let unknown = test_window_for(test_app(81), 811)
+        let titled = test_window_for(test_app(82), 812)
+        let all_ignored = test_window_for(test_app(83), 813)
+        let plain = test_window_for(test_app(84), 814)
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.App'\ntitle = 'Keep'\naction = 'ignore'\n[[rules]]\nbundle_id = 'com.example.AllIgnored'\naction = 'ignore'\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        memory_seed_app_bundle(mut runtime, titled.app, "com.example.App")
+        memory_seed_app_bundle(mut runtime, all_ignored.app, "com.example.AllIgnored")
+        memory_seed_app_bundle(mut runtime, plain.app, "com.example.Plain")
+
+        // No `rule_probes` configured: `Backend.window_rule_probe` returns `.None`.
+        assert stale_window_ignored(mut runtime, unknown, frame) == .None
+        assert stale_window_ignored(mut runtime, titled, frame) == .None
+        assert stale_window_ignored(mut runtime, all_ignored, frame) == .Some(true)
+        assert stale_window_ignored(mut runtime, plain, frame) == .Some(false)
+
+        // Without any ignore rules, a missing probe resolves to `.Some(false)` even with title
+        // rules or an unknown bundle.
+        runtime.replace_config(test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.App'\ntitle = 'Keep'\naction = 'float'\n",
+        ))
+        assert stale_window_ignored(mut runtime, unknown, frame) == .Some(false)
+        assert stale_window_ignored(mut runtime, titled, frame) == .Some(false)
+    }
+}

@@ -27,8 +27,8 @@ priv fn park_from_recovery(
         screens.view_of(),
         original,
     )
-    let .Some(permit) = repark_permit(runtime.parked, window, target) else {
-        return .Applied
+    let .Some(permit) = acquire_repark_permit(mut runtime, window, target) else {
+        return .Unavailable
     }
     let outcome = Backend.set_parked_position(move permit)
     let _ = runtime.omitted_windows.remove(window)

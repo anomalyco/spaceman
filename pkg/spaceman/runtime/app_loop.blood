@@ -88,6 +88,8 @@ pub struct AppLoop {
     priv next_restore_retry: Option<std.time.Instant>
     /// Next delay for paused retries when only inaccessible parked windows remain (#968).
     priv inaccessible_restore_backoff: std.time.Duration
+    /// True while a due non-exit pause-restore retry is held for display sleep or screen lock.
+    priv restore_deferred_for_sleep: bool = false
     priv active_workspaces: Vec<spaceman.WorkspaceId>
     /// Last non-empty workspace snapshot emitted or compared for distributed notifications (#1076).
     priv last_workspace_snapshot: Option<WorkspaceChange.Snapshot>
@@ -114,6 +116,7 @@ pub struct AppLoop {
     /// Most recent monotonic timestamp observed by `AppLoop`, used by pure `timer_tolerance`.
     priv last_tick_now: std.time.Instant
     priv config_stamp: Option<std.time.Timestamp>
+    priv config_revision: u64 = 0u64
     priv launch_at_login: UiLaunchAtLogin
     priv ui_dirty: bool
     priv mouse_was_down: bool
@@ -290,6 +293,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         pending_quit: .None
         next_restore_retry: .None
         inaccessible_restore_backoff: spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+        restore_deferred_for_sleep: false
         active_workspaces: scope.initial_workspaces()
         last_workspace_snapshot: .None
         last_error: move hotkey_error
@@ -311,6 +315,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         last_ui_refresh: now
         last_tick_now: now
         config_stamp
+        config_revision: 0u64
         launch_at_login: UiLaunchAtLogin.from_result(launch_status)
         ui_dirty: true
         mouse_was_down: LoopHost.mouse_down()
@@ -344,7 +349,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
     } else if start_paused_after_update {
         LoopHost.log("staying paused at startup: paused before update")
     }
-    agent_publish_ui(agent, .Unchanged)
+    agent_publish_ui(agent)
     agent
 }
 
@@ -411,11 +416,11 @@ pub fn AppLoop.tick(mut agent: AppLoop) -> TickOutcome needs { LoopHost, spacema
     }
     let now = LoopHost.now()
     agent.last_tick_now = now
-    agent_check_restart_deadline(mut agent, now)
-    if agent_check_quit_deadline(mut agent, now) is .Some(outcome) {
+    if agent_drain_results(mut agent) is .Some(outcome) {
         return outcome
     }
-    if agent_drain_results(mut agent) is .Some(outcome) {
+    agent_check_restart_deadline(mut agent, now)
+    if agent_check_quit_deadline(mut agent, now) is .Some(outcome) {
         return outcome
     }
 
@@ -441,14 +446,29 @@ pub fn AppLoop.tick(mut agent: AppLoop) -> TickOutcome needs { LoopHost, spacema
         && !worker_dispatch_is_busy(agent.worker)
         && retry_due
     {
-        agent.next_restore_retry = .None
-        if !worker_dispatch_send_restore(mut agent.worker) {
-            if agent.exit_intent.is_some() {
-                agent_cancel_unavailable_exit(mut agent)
-            } else {
-                LoopHost.set_status_text("Paused \u{00b7} worker unavailable")
+        if agent.exit_intent.is_none()
+            && (LoopHost.displays_asleep() || LoopHost.screen_locked())
+        {
+            // Keep `next_restore_retry` due and `inaccessible_restore_backoff` uninflated so the
+            // first awake, unlocked tick retries promptly while sleep pacing stays enabled.
+            agent.restore_deferred_for_sleep = true
+        } else {
+            agent.restore_deferred_for_sleep = false
+            agent.next_restore_retry = .None
+            if !worker_dispatch_send_restore(mut agent.worker) {
+                if agent.exit_intent.is_some() {
+                    agent_cancel_unavailable_exit(mut agent)
+                } else {
+                    LoopHost.set_status_text("Paused \u{00b7} worker unavailable")
+                }
             }
         }
+    } else if !worker_dispatch_is_restoring(agent.worker)
+        || worker_dispatch_is_busy(agent.worker)
+        || agent.exit_intent.is_some()
+        || agent.next_restore_retry.is_none()
+    {
+        agent.restore_deferred_for_sleep = false
     }
 
     agent_send_wanted_inventory(mut agent)
@@ -495,14 +515,6 @@ pub fn AppLoop.is_session_lock_noted(agent: AppLoop) -> bool {
     agent.session_lock_noted
 }
 
-/// Applies a `[shortcuts]` table read from `config.toml`, on a Settings save or a hand edit.
-/// A table that cannot be registered leaves the previous hotkeys working and says why.
-pub fn AppLoop.apply_shortcuts(
-    mut agent: AppLoop,
-    move shortcuts: spaceman.Shortcuts,
-) needs { LoopHost, spaceman.InputPort } {
-    agent_apply_shortcuts(mut agent, move shortcuts)
-}
 
 /// Holds the hotkeys off for this tick, or lets them back.
 pub fn AppLoop.hold_hotkeys(
@@ -872,8 +884,8 @@ priv fn AppLoop.teardown_automatic(
     match cause {
         .Requested => {
             if agent.exit_intent.is_some() {
-                agent_fail_pending_debug(mut agent, "Spaceman agent is stopping")
-                agent_fail_pending_state(mut agent, "Spaceman agent is stopping")
+                agent_fail_pending_debug(mut agent, CONTROL_STOPPING_MESSAGE)
+                agent_fail_pending_state(mut agent, CONTROL_STOPPING_MESSAGE)
             }
         }
         .WorkerDisconnected => {
@@ -919,6 +931,7 @@ priv fn agent_finish_update_without_exit(
     inaccessible: u64,
 ) needs { LoopHost } {
     agent.exit_intent = .None
+    LoopHost.set_control_stopping(.Off)
     agent.pending_restart = .None
     let was_resume = std.mem.replace(mut agent.resume_after_update, false)
     let should_resume = was_resume && (resume is .Resume)

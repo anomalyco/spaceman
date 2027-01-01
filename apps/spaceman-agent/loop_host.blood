@@ -37,7 +37,9 @@ pub struct MainHostState {
     priv swipe_gate: spaceman.macos.SwipeGate
     priv swipe_mode: spaceman.runtime.SwipeMonitorMode
     priv key_tap_installed: bool
-    priv last_config_stamp: Option<std.time.Timestamp>
+    priv config_edit_generation: u64
+    priv config_revision: u64 = 0u64
+    priv edited_config_stamp: Option<std.time.Timestamp>
     priv last_login_status: Option<std.Result<spaceman.runtime.LoginItemStatus, str>>
     priv in_flight_login_requests: u64
     priv update_status: spaceman.runtime.UiUpdateStatus
@@ -62,7 +64,6 @@ priv struct MainHostInit {
     priv hud_state: spaceman.ToggleState
     priv swipe_fingers: spaceman.Fingers
     priv swipe_threshold: spaceman.Swipe.Threshold
-    priv config_stamp: Option<std.time.Timestamp>
     priv launch_status: std.Result<spaceman.runtime.LoginItemStatus, str>
     priv update_status: spaceman.runtime.UiUpdateStatus
     priv build_version: str
@@ -84,7 +85,6 @@ priv fn main_host_state_new(move init: MainHostInit) -> MainHostState {
         hud_state,
         swipe_fingers,
         swipe_threshold,
-        config_stamp,
         launch_status,
         update_status,
         build_version,
@@ -118,7 +118,9 @@ priv fn main_host_state_new(move init: MainHostInit) -> MainHostState {
         swipe_gate: spaceman.macos.SwipeGate.new(swipe_fingers, swipe_threshold)
         swipe_mode: .Off
         key_tap_installed: false
-        last_config_stamp: config_stamp
+        config_edit_generation: 0u64
+        config_revision: 0u64
+        edited_config_stamp: .None
         last_login_status: .Some(launch_status.clone())
         in_flight_login_requests: 0u64
         update_status: move update_status
@@ -138,19 +140,21 @@ priv fn main_host_state_new(move init: MainHostInit) -> MainHostState {
 }
 
 priv fn apply_status_item_quiet(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
     snapshot: spaceman.macos.StatusItem.Snapshot,
-) needs { spaceman.macos.Host } {
-    match try spaceman.macos.Host.apply_status_item(snapshot) {
-        .Ok(()) | .Err(_) => {}
-    }
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let outcome = try spaceman.macos.Host.apply_status_item(snapshot)
+    record_publish_outcome(state, log_path, .StatusItem, outcome)
 }
 
 /// Mutates `MainHostState.status` under the mutex, clones the snapshot only when `edit` reports a
 /// change, and calls `apply_status_item_quiet` outside the lock. Returns whether it changed.
 priv fn update_status_item(
     state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
     edit: (mut spaceman.macos.StatusItem.Snapshot) -> bool,
-) -> bool needs { spaceman.macos.Host } {
+) -> bool needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
     let updated: Option<spaceman.macos.StatusItem.Snapshot> = state.with_mutex { mut s =>
         if edit(mut s.status) {
             .Some(s.status.clone())
@@ -159,17 +163,20 @@ priv fn update_status_item(
         }
     }
     if updated is .Some(snapshot) {
-        apply_status_item_quiet(snapshot)
+        apply_status_item_quiet(state, log_path, snapshot)
         true
     } else {
         false
     }
 }
 
-priv fn apply_hud_quiet(command: spaceman.macos.Hud.Command) needs { spaceman.macos.Host } {
-    match try spaceman.macos.Host.apply_hud(command) {
-        .Ok(()) | .Err(_) => {}
-    }
+priv fn apply_hud_quiet(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    log_path: str,
+    command: spaceman.macos.Hud.Command,
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let outcome = try spaceman.macos.Host.apply_hud(command)
+    record_publish_outcome(state, log_path, .Hud, outcome)
 }
 
 priv fn push_host_action(

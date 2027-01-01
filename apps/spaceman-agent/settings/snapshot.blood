@@ -129,7 +129,13 @@ priv fn read_settings_config_cached(
     state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
     config_path: str,
 ) -> SettingsConfigRead needs { std.sys.Fs } {
-    let stamp = settings_file_stamp(config_path)
+    let stamp_read = settings_file_stamp(config_path)
+    let stamp: Option<SettingsFileStamp> = match stamp_read {
+        .Present { stamp: value } => .Some(value)
+        .Missing => .None
+        // Do not treat a transient stat failure as a missing file or poison `config_cache`.
+        .Unreadable => return read_settings_config_uncached(config_path)
+    }
     let hit: Option<SettingsConfigRead> = state.with_mutex { s =>
         let found: Option<SettingsConfigRead> = match s.settings.config_cache {
             .Some(entry) if entry.stamp == stamp => .Some(entry.data.clone())

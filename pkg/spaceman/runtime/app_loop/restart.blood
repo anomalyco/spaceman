@@ -83,6 +83,7 @@ priv fn agent_check_restart_deadline(mut agent: AppLoop, now: std.time.Instant) 
     let .Some(cancelled) = outcome else {
         return
     }
+    LoopHost.set_control_stopping(.Off)
     let should_resume = cancelled.resume is .Resume
     if should_resume {
         agent.pending_automatic_start = true

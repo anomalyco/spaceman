@@ -50,6 +50,7 @@ pub enum Error.Kind {
     Io
     Busy
     Timeout
+    Remote
 }
 
 /// Error surfaced by `spaceman.control` parsing, framing, server, and client operations.
@@ -339,7 +340,7 @@ pub fn parse_response(response: str) -> str fails { Error } {
         } else if message == READ_TIMEOUT_MESSAGE || message == RESPONSE_TIMEOUT_MESSAGE {
             .Timeout
         } else {
-            .Io
+            .Remote
         }
         fail Error { kind, message }
     }

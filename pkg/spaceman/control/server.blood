@@ -103,6 +103,7 @@ pub linear struct Server {
     priv clients: Vec<ClientSlot>
     priv subscribers: Vec<SubscriberSlot>
     priv latest_state: Option<str>
+    priv stopping_message: Option<str>
     priv next_id: u64
 }
 
@@ -219,6 +220,7 @@ pub fn Server.listen_at(
         clients: Vec.with_capacity<ClientSlot>(MAX_CONCURRENT_CLIENTS)
         subscribers: Vec.with_capacity<SubscriberSlot>(MAX_SUBSCRIBERS)
         latest_state: .None
+        stopping_message: .None
         next_id: 1u64
     }
 }
@@ -327,6 +329,39 @@ pub fn Server.respond(
         .Some(alive) => server.clients.push(move alive)
         .None => {}
     }
+}
+
+/// Replies with `.Err(message)` to every client slot currently in `WaitingReply`, leaving
+/// `Reading` and `Writing` slots untouched. Call on shutdown after draining queued replies and
+/// before [`Server.flush_writes`] so in-flight callers receive a clean error frame instead of EOF.
+pub fn Server.fail_waiting(
+    mut server: Server,
+    message: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let payload = format_response(.Err(message.clone()))
+    let current = std.mem.replace(
+        mut server.clients,
+        Vec.with_capacity<ClientSlot>(MAX_CONCURRENT_CLIENTS),
+    )
+    for slot in move current {
+        if slot.phase is .WaitingReply {
+            let kept = ClientSlot.begin_write(move slot, mut server.poller, payload, now_ns)
+            match move kept {
+                .Some(alive) => server.clients.push(move alive)
+                .None => {}
+            }
+        } else {
+            server.clients.push(move slot)
+        }
+    }
+}
+
+/// Sets or clears the stopping gate for new `subscribe` handshakes. While `.Some(message)` is set,
+/// incoming `subscribe` requests are rejected with `error\n<message>\n` before `ok\n` is written,
+/// even when a cached state snapshot is available. Pass `.None` if a restart or update cancels.
+pub fn Server.set_stopping(mut server: Server, message: Option<str>) {
+    server.stopping_message = message.clone()
 }
 
 /// Publishes a single-line JSON state snapshot to every active subscriber, deduplicating unchanged
@@ -584,6 +619,7 @@ pub fn Server.into_lock(
             clients,
             subscribers,
             latest_state: _,
+            stopping_message: _,
             next_id: _,
         } => {
             let active_poller = move poller
@@ -779,6 +815,15 @@ priv fn Server.promote_subscriber(
     now_ns: u64,
     mut requests: Vec<Server.Request>,
 ) needs { std.sys.Net, std.sys.Poll } {
+    if server.stopping_message is .Some(message) {
+        let payload = format_response(.Err(message.clone()))
+        let kept = ClientSlot.begin_write(move slot, mut server.poller, payload, now_ns)
+        match move kept {
+            .Some(alive) => server.clients.push(move alive)
+            .None => {}
+        }
+        return
+    }
     if server.subscribers.len() >= MAX_SUBSCRIBERS {
         let payload = format_response(.Err(SUBSCRIBERS_FULL_MESSAGE))
         let kept = ClientSlot.begin_write(move slot, mut server.poller, payload, now_ns)

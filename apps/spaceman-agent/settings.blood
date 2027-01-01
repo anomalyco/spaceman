@@ -40,14 +40,39 @@ priv struct SettingsFileStamp {
     priv size: u64
 }
 
-priv fn settings_file_stamp(path: str) -> Option<SettingsFileStamp> needs { std.sys.Fs } {
+/// Outcome of statting a watched file, distinguishing a missing file from a transient stat failure.
+@derive(Copy, Eq)
+priv enum FileStampRead {
+    Present { stamp: SettingsFileStamp }
+    Missing
+    Unreadable
+}
+
+priv fn settings_file_stamp(path: str) -> FileStampRead needs { std.sys.Fs } {
     match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
-        .Ok(meta) => .Some(SettingsFileStamp {
-            file_id: meta.file_id()
-            modified: meta.modified
-            size: meta.len
-        })
-        .Err(_) => .None
+        .Ok(meta) => .Present {
+            stamp: SettingsFileStamp {
+                file_id: meta.file_id()
+                modified: meta.modified
+                size: meta.len
+            }
+        }
+        .Err(error) if error.kind is .NotFound => .Missing
+        .Err(_) => .Unreadable
+    }
+}
+
+priv fn file_stamp_option(read: FileStampRead) -> Option<SettingsFileStamp> {
+    match read {
+        .Present { stamp } => .Some(stamp)
+        .Missing | .Unreadable => .None
+    }
+}
+
+priv fn file_stamp_modified(stamp: Option<SettingsFileStamp>) -> Option<std.time.Timestamp> {
+    match stamp {
+        .Some(value) => .Some(value.modified)
+        .None => .None
     }
 }
 
@@ -100,7 +125,6 @@ priv struct SettingsHostState {
     priv update_channel: Option<spaceman.macos.SettingsWindow.UpdateChannel> = .None
     priv update_rejection: Option<str> = .None
     priv update_switch_sha256: Option<str> = .None
-    priv pending_confirm_switches: Vec<str> = []
 }
 
 priv fn settings_host_state_new(
@@ -140,6 +164,7 @@ priv fn settings_state_close(mut settings: SettingsHostState) {
     settings.open = false
     settings.last_sent = .None
     settings.force_next_update = false
+    settings.config_cache = .None
     settings.activity_cache = settings_activity_cache_new()
     settings.activity_dirty = true
     settings.recorder_state = .Idle

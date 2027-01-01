@@ -522,7 +522,7 @@ test "response_framing_and_paths_match_oracle" {
     assert format_response(.Ok("alive")) == "ok\nalive\n"
     assert format_response(.Err("boom")) == "error\nboom\n"
     assert parse_response("ok\n  keep leading\u{00A0}\n")? == "  keep leading"
-    assert (try parse_response("error\nbad\u{2003}\n")).err() == .Some(Error { kind: .Io, message: "bad" })
+    assert (try parse_response("error\nbad\u{2003}\n")).err() == .Some(Error { kind: .Remote, message: "bad" })
     assert (try parse_response("wat\n")).err()
         == .Some(Error { kind: .Framing, message: "Spaceman returned an invalid control response" })
     assert lock_path_for("/tmp/sm/control.sock") == "/tmp/sm/control.lock"
@@ -1365,7 +1365,7 @@ test "subscribe_at_handles_legacy_error_handshake_and_truncated_eof" {
                 assert false
             }
             .Err(error) => {
-                assert error == Error { kind: .Io, message: "expected status|debug" }
+                assert error == Error { kind: .Remote, message: "expected status|debug" }
             }
         }
 
@@ -1460,5 +1460,258 @@ test "subscribe_watch_sink_exits_on_peer_close_and_ignores_files" {
         let s3 = "{\"version\":1,\"seq\":3}"
         server.publish_state(s3)
         assert Subscription.next_line(mut sub_file, .Some(1_000u64))? == .Some(s3)
+    }
+}
+
+test "client_rejects_embedded_newline_and_oversized_command_before_connect" {
+    let prefix = "move-workspace "
+    let max_arg_len = MAX_REQUEST_BYTES - prefix.len()
+    let oversized_arg = ""
+    for _ in 0..max_arg_len {
+        oversized_arg.push("d")
+    }
+    let exact_arg = ""
+    for _ in 0..(max_arg_len - 1u64) {
+        exact_arg.push("d")
+    }
+    let newline_error = Error {
+        kind: .Framing
+        message: "control command must not contain a newline"
+    }
+    let too_large_error = Error {
+        kind: .Framing
+        message: "control command is too large"
+    }
+
+    // Empty env proves validation rejects before resolving `socket_path()`.
+    provide {
+        std.sys.Env.Empty,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+    } {
+        let restart_args: [str; 1] = ["restart\n--keep-parked"]
+        assert (try send(restart_args)).err() == .Some(newline_error.clone())
+
+        let move_args: [str; 1] = ["move 2\n--follow"]
+        assert (try send(move_args)).err() == .Some(newline_error.clone())
+
+        let oversized_args: [str; 2] = ["move-workspace", oversized_arg.clone()]
+        assert (try send(oversized_args)).err() == .Some(too_large_error.clone())
+    }
+
+    // Missing socket path proves `send_with_timeout_at` rejects before connecting, while
+    // `MAX_REQUEST_BYTES - 1` bytes (+ trailing `\n` == `MAX_REQUEST_BYTES`) passes framing.
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+    } {
+        let tmp = open_socket_temp_dir("sm-vf")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let missing = std.path.join(tmp.path(), SOCKET_FILE)
+
+        let restart_args: [str; 1] = ["restart\n--keep-parked"]
+        assert (try send_with_timeout_at(missing, restart_args, CLIENT_TIMEOUT_MS)).err()
+            == .Some(newline_error)
+
+        let move_args: [str; 1] = ["move 2\n--follow"]
+        assert (try send_with_timeout_at(missing, move_args, CLIENT_TIMEOUT_MS)).err()
+            == .Some(Error { kind: .Framing, message: "control command must not contain a newline" })
+
+        let oversized_args: [str; 2] = ["move-workspace", oversized_arg]
+        assert (try send_with_timeout_at(missing, oversized_args, CLIENT_TIMEOUT_MS)).err()
+            == .Some(too_large_error)
+
+        let exact_args: [str; 2] = ["move-workspace", exact_arg]
+        assert (try send_with_timeout_at(missing, exact_args, CLIENT_TIMEOUT_MS)).err()
+            == .Some(Error { kind: .Io, message: "Spaceman agent is not running" })
+    }
+}
+
+test "server_fail_waiting_replies_error_frame_before_shutdown" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+    } {
+        let tmp = open_socket_temp_dir("sm-fw")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), SOCKET_FILE)
+        let server = Server.listen_at(sock)?
+        defer Server.shutdown(move server)
+
+        let c1 = std.sys.Unix.connect(sock)?
+        defer std.sys.Net.close_quiet(move c1)
+        send_raw_line(c1, "status")?
+        let req1 = poll_for_one_request(mut server, 1_000u64)?
+        assert req1.command == .Status
+
+        let c2 = std.sys.Unix.connect(sock)?
+        defer std.sys.Net.close_quiet(move c2)
+        send_raw_line(c2, "debug")?
+        let req2 = poll_for_one_request(mut server, 1_000u64)?
+        assert req2.command == .Debug
+
+        assert server.active_clients() == 2u64
+        server.fail_waiting("Spaceman agent is stopping")
+        server.flush_writes(250u64)
+
+        assert read_raw_to_eof(c1, 1_000u64)? == "error\nSpaceman agent is stopping\n"
+        assert read_raw_to_eof(c2, 1_000u64)? == "error\nSpaceman agent is stopping\n"
+        assert server.active_clients() == 0u64
+    }
+}
+
+test "server_set_stopping_rejects_subscribe_even_with_cached_state" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = open_socket_temp_dir("sm-ss")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), SOCKET_FILE)
+        let server = Server.listen_at(sock)?
+        defer Server.shutdown(move server)
+
+        let (first, _) = open_subscription_with_server(sock, mut server)?
+        defer Subscription.close(move first)
+        let cached = "{\"version\":1,\"seq\":1}"
+        server.publish_state(cached)
+        assert Subscription.next_line(mut first, .Some(1_000u64))? == .Some(cached.clone())
+
+        // While stopping, a new `subscribe` is rejected before `ok\n` even with `latest_state`.
+        server.set_stopping(.Some("Spaceman agent is stopping"))
+        let rejected = std.sys.Unix.connect(sock)?
+        defer std.sys.Net.close_quiet(move rejected)
+        send_raw_open(rejected, "subscribe\n")?
+        let batch = server.poll_once(.Some(200u64))?
+        assert batch.is_empty()
+        server.flush_writes(250u64)
+        assert read_raw_to_eof(rejected, 1_000u64)? == "error\nSpaceman agent is stopping\n"
+        assert server.active_subscribers() == 1u64
+
+        // Clearing the stopping gate (e.g. cancelled restart) allows new subscribers again.
+        server.set_stopping(.None)
+        let (resumed, _) = open_subscription_with_server(sock, mut server)?
+        defer Subscription.close(move resumed)
+        assert Subscription.next_line(mut resumed, .Some(1_000u64))? == .Some(cached)
+        assert server.active_subscribers() == 2u64
+    }
+}
+
+priv fn close_all_servers(
+    move servers: Vec<Server>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    for server in move servers {
+        Server.shutdown(move server)
+    }
+}
+
+priv fn poll_once_blocking_task(
+    handoff: std.sync.Channel<Server>,
+    entered: std.sync.Channel<bool>,
+    woke: std.sync.Channel<u64>,
+) -> std.Result<u64, str> needs {
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let received: std.Result<Server, std.sync.ChannelClosed> = try handoff.recv()
+    let server = match move received {
+        .Ok(bound) => move bound
+        .Err(_) => return .Err("missing server")
+    }
+    let _ = entered.try_send(true)
+    let outcome: std.Result<u64, str> = match try server.poll_once(.None) {
+        .Ok(batch) => .Ok(batch.len())
+        .Err(error) => .Err(error.to_str())
+    }
+    let count: u64 = match outcome {
+        .Ok(len) => len
+        .Err(_) => 0u64
+    }
+    let _ = woke.try_send(count)
+    Server.shutdown(move server)
+    outcome
+}
+
+test "server_waker_interrupts_blocking_poll_once_across_threads" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = open_socket_temp_dir("sm-wk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), SOCKET_FILE)
+        let server = Server.listen_at(sock)?
+        let waker = match try server.waker() {
+            .Ok(handle) => handle
+            .Err(error) => {
+                Server.shutdown(move server)
+                fail error
+            }
+        }
+        defer std.sys.Waker.release(move waker)
+
+        let handoff = std.sync.Channel.new<Server>(1u64)
+        match handoff.try_send(move server) {
+            .Ok(()) => {}
+            .Err(send_err) => match move send_err {
+                .Full { item } => Server.shutdown(move item)
+                .Closed { item } => Server.shutdown(move item)
+            }
+        }
+        handoff.close()
+        defer close_all_servers(std.sync.Channel.into_vec(move handoff))
+
+        let entered = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release(move entered)
+        let woke = std.sync.Channel.new<u64>(1u64)
+        defer std.sync.Channel.release(move woke)
+
+        let (woke_by_waker, task_result) = scope {
+            let task = fork { poll_once_blocking_task(handoff, entered, woke) }
+            let _ = entered.recv_timeout(2_000u64 * NANOS_PER_MILLI)
+            let deadline_ns = deadline_after_ms(std.sys.Clock.now(), 5_000u64)
+            let signaled = false
+            while !signaled && std.sys.Clock.now() < deadline_ns {
+                waker.wake()
+                if woke.recv_timeout(50u64 * NANOS_PER_MILLI).is_ok() {
+                    signaled = true
+                }
+            }
+            if !signaled {
+                // Unblock the worker task so the test fails cleanly instead of hanging.
+                let probe: std.Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(sock)
+                match move probe {
+                    .Ok(dummy) => std.sys.Net.close_quiet(move dummy)
+                    .Err(_) => {}
+                }
+            }
+            let joined = std.tasks.Task.join_ok(move task)
+            (signaled, joined)
+        }
+        assert woke_by_waker
+        assert task_result == .Ok(0u64)
     }
 }

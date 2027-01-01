@@ -10,7 +10,6 @@ pub service Updater {
     fn revision() -> u64
     fn is_ready() -> bool
     fn check_now()
-    fn confirm_switch()
     fn confirm_switch_for(sha256: str)
     fn open_download()
     fn install() -> spaceman.runtime.InstallOutcome fails { spaceman.runtime.LoopHost.Error }

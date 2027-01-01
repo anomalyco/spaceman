@@ -351,12 +351,12 @@ priv fn ProtocolFuzz.roundtrip_trial(mut tape: std.Tape) -> bool {
         }
     } else {
         let encoded = format_response(.Err(payload))
-        let expected_kind: Error.Kind = if trimmed == BUSY_MESSAGE {
+        let expected_kind: Error.Kind = if trimmed == BUSY_MESSAGE || trimmed == SUBSCRIBERS_FULL_MESSAGE {
             .Busy
         } else if trimmed == READ_TIMEOUT_MESSAGE || trimmed == RESPONSE_TIMEOUT_MESSAGE {
             .Timeout
         } else {
-            .Io
+            .Remote
         }
         let .Err(actual_error) = try parse_response(encoded) else {
             tape.show("failure", "error response parsed as ok")

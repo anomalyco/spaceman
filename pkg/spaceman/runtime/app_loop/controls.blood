@@ -75,6 +75,7 @@ priv struct StateStream {
     priv requests: DebugRequests
     priv in_flight: bool
     priv dirty: bool
+    priv awaiting_outputs: bool = false
     priv force_publish: bool
     priv latest: Option<StateSnapshot>
     priv last_published_json: Option<str>
@@ -86,6 +87,7 @@ priv fn state_stream_default() -> StateStream {
         requests: debug_requests_default()
         in_flight: false
         dirty: false
+        awaiting_outputs: false
         force_publish: false
         latest: .None
         last_published_json: .None
@@ -95,6 +97,7 @@ priv fn state_stream_default() -> StateStream {
 
 priv fn state_stream_clear_subscriber_cache(mut stream: StateStream) {
     stream.dirty = false
+    stream.awaiting_outputs = false
     stream.force_publish = false
     stream.latest = .None
     stream.last_published_json = .None
@@ -169,7 +172,7 @@ priv fn agent_drain_controls(
             }
             .State => {
                 if agent.exit_intent.is_some() {
-                    LoopHost.respond_control(id, .Err("Spaceman agent is stopping"))
+                    LoopHost.respond_control(id, .Err(CONTROL_STOPPING_MESSAGE))
                 } else {
                     debug_requests_push(mut agent.state_stream.requests, id)
                 }
@@ -177,7 +180,7 @@ priv fn agent_drain_controls(
             }
             .Subscribe => {
                 if agent.exit_intent.is_some() {
-                    LoopHost.respond_control(id, .Err("Spaceman agent is stopping"))
+                    LoopHost.respond_control(id, .Err(CONTROL_STOPPING_MESSAGE))
                 } else {
                     agent.state_stream.dirty = true
                     agent.state_stream.force_publish = true
@@ -186,7 +189,7 @@ priv fn agent_drain_controls(
             }
             .Debug => {
                 if agent.exit_intent.is_some() {
-                    LoopHost.respond_control(id, .Err("Spaceman agent is stopping"))
+                    LoopHost.respond_control(id, .Err(CONTROL_STOPPING_MESSAGE))
                 } else {
                     debug_requests_push(mut agent.debug_requests, id)
                 }
@@ -210,7 +213,7 @@ priv fn agent_drain_controls(
                             }
                             LoopHost.respond_control(
                                 trailing.id,
-                                .Err("Spaceman agent is stopping"),
+                                .Err(CONTROL_STOPPING_MESSAGE),
                             )
                         }
                         return .Some(.Quit)
@@ -238,7 +241,7 @@ priv fn agent_drain_controls(
             }
             .Resume => {
                 if agent.exit_intent.is_some() {
-                    .Err("Spaceman agent is stopping")
+                    .Err(CONTROL_STOPPING_MESSAGE)
                 } else if worker_dispatch_blocks_resume(agent.worker) {
                     .Err("windows are still being restored")
                 } else if agent.automatic {
@@ -264,7 +267,7 @@ priv fn agent_restart_keep_parked(
     // Let earlier shortcuts, quits, or AppKit terminations run before committing to handoff.
     agent_drain_actions(mut agent)
     if agent.exit_intent.is_some() {
-        return .Err("Spaceman agent is stopping")
+        return .Err(CONTROL_STOPPING_MESSAGE)
     }
     if worker_dispatch_is_busy(agent.worker)
         || worker_dispatch_is_restoring_or_pending(agent.worker)
@@ -276,6 +279,7 @@ priv fn agent_restart_keep_parked(
     let open_pane = LoopHost.open_settings_pane()
     LoopHost.close_permission_guide()
     agent.exit_intent = .Some(.Restart)
+    LoopHost.set_control_stopping(.On)
     agent.pending_restart = .None
     agent.pending_quit = .None
     agent.next_restore_retry = .None
@@ -301,7 +305,7 @@ priv fn agent_queue_control_input(
     // Input that arrived earlier (shortcuts, the menu) keeps its place ahead.
     agent_drain_actions(mut agent)
     if agent.exit_intent.is_some() {
-        return .Err("Spaceman agent is stopping")
+        return .Err(CONTROL_STOPPING_MESSAGE)
     }
     if !agent.automatic {
         return .Err("automatic tiling is paused")
@@ -320,7 +324,7 @@ priv fn app_loop_queue_action(
     if LoopHost.enqueue_action(move action) {
         .Ok(ack.clone())
     } else {
-        .Err("Spaceman agent is stopping")
+        .Err(CONTROL_STOPPING_MESSAGE)
     }
 }
 
@@ -329,7 +333,7 @@ priv fn agent_dispatch_pending_debug(mut agent: AppLoop) needs { LoopHost } {
         return
     }
     if agent.exit_intent.is_some() {
-        agent_fail_pending_debug(mut agent, "Spaceman agent is stopping")
+        agent_fail_pending_debug(mut agent, CONTROL_STOPPING_MESSAGE)
         return
     }
     let gate = DebugRequestsGate {
@@ -403,7 +407,7 @@ priv fn agent_sync_and_dispatch_state(mut agent: AppLoop) needs { LoopHost } {
 
     if agent.exit_intent.is_some() {
         if !debug_requests_is_empty(agent.state_stream.requests) {
-            agent_fail_pending_state(mut agent, "Spaceman agent is stopping")
+            agent_fail_pending_state(mut agent, CONTROL_STOPPING_MESSAGE)
         }
         return
     }
@@ -423,12 +427,18 @@ priv fn agent_sync_and_dispatch_state(mut agent: AppLoop) needs { LoopHost } {
     }
 
     let outputs = app_loop_outputs_if_available()
+    if outputs.is_some() {
+        agent.state_stream.awaiting_outputs = false
+    } else if agent.state_stream.awaiting_outputs && !has_queued {
+        return
+    }
     if worker_dispatch_send(mut agent.worker, .State { outputs: move outputs }) {
         agent.state_stream.in_flight = true
         agent.state_stream.dirty = false
         debug_requests_mark_dispatched(mut agent.state_stream.requests)
     } else {
         agent.state_stream.dirty = false
+        agent.state_stream.awaiting_outputs = false
         agent_fail_pending_state(mut agent, "Spaceman worker is unavailable")
     }
 }
@@ -443,6 +453,7 @@ priv fn agent_handle_state_result(
     let has_subscribers = LoopHost.has_state_subscribers()
     match move snapshot {
         .Some(snap) => {
+            agent.state_stream.awaiting_outputs = false
             let encoded: Option<str> = if has_waiters || has_subscribers {
                 .Some(snap.to_json_str(mode))
             } else {
@@ -469,6 +480,12 @@ priv fn agent_handle_state_result(
                     .Err("runtime state is not ready"),
                 )
             }
+            if has_subscribers && agent.exit_intent.is_none() {
+                agent.state_stream.dirty = true
+                agent.state_stream.awaiting_outputs = true
+            } else {
+                agent.state_stream.awaiting_outputs = false
+            }
         }
     }
 }
@@ -484,7 +501,7 @@ priv fn app_loop_retry_paused_restore(
     exit_state: ExitState,
 ) -> std.Result<str, str> needs { LoopHost } {
     if exit_state is .Exiting {
-        return .Err("Spaceman agent is stopping")
+        return .Err(CONTROL_STOPPING_MESSAGE)
     }
     next_restore_retry = .None
     worker_dispatch_request_restore(mut worker, .Restore)

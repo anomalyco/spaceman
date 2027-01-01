@@ -1589,3 +1589,61 @@ test "resolve_dev_paths_refuses_symlink_loops_and_allows_dangling_dev_paths" {
         assert dangling.config == dangling_config
     }
 }
+
+test "apply_validated_config_edit_at_rejects_under_lock_without_writing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-validated-edit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        let initial = "version = 1\n[shortcuts.bindings]\n\"ctrl+alt+b\" = \"move-direction left\"\n"
+        write_config_atomic(path, std.bytes.of_str(initial))?
+
+        // Validator observes the freshly-read on-disk config and refuses without modifying it.
+        let refused = try apply_validated_config_edit_at(
+            path,
+            .SetHud { state: .Off },
+            { config =>
+                if config.shortcuts().bindings.len() == 1u64 {
+                    .Err("shortcut already bound")
+                } else {
+                    .Ok(())
+                }
+            },
+        )
+        match refused {
+            .Err(error) => {
+                assert error.kind is .Invalid
+                assert error.message == "shortcut already bound"
+            }
+            .Ok(_) => assert false
+        }
+        assert read_config_source_at(path)? == .Some(initial.clone())
+
+        // Passing validator applies and writes the edit.
+        let applied = apply_validated_config_edit_at(
+            path,
+            .SetHud { state: .Off },
+            { _ => .Ok(()) },
+        )?
+        assert applied.changed
+        assert !applied.config.hud()
+
+        // Invalid existing TOML fails up front before `validate` runs.
+        let broken = "not valid toml [[[\n"
+        write_config_atomic(path, std.bytes.of_str(broken))?
+        let invalid = try apply_validated_config_edit_at(
+            path,
+            .SetHud { state: .On },
+            { _ => .Err("validator should not run") },
+        )
+        match invalid {
+            .Err(error) => {
+                assert error.kind is .Invalid
+                assert error.message != "validator should not run"
+                assert error.message.starts_with("$path:")
+            }
+            .Ok(_) => assert false
+        }
+        assert read_config_source_at(path)? == .Some(broken)
+    }
+}

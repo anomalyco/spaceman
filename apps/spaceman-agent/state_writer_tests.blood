@@ -1,6 +1,13 @@
 /// Linux-runnable tests for `StateWriter` (oracle parity with `src/app/state_writer.rs`).
 namespace spaceman_agent
 
+priv fn StateWriter.flush(
+    writer: StateWriter,
+    timeout: std.time.Duration,
+) -> bool needs { std.sys.Clock } {
+    state_writer_flush_outcome(writer, timeout) is .DoneOk
+}
+
 priv fn test_set_mode(path: str, mode: u32) -> bool needs { std.sys.Fs } {
     let opened: std.Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .Read)
     let fd = match move opened {

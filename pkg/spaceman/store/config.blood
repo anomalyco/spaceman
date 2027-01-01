@@ -229,6 +229,29 @@ pub fn apply_config_edit_at(
     apply_config_edit_with_policy(path, edit, .IfChanged)?
 }
 
+/// Atomically validates the freshly-read `Config` at `path` under an exclusive `ConfigLock` and,
+/// when `validate` returns `.Ok(())`, applies `edit` via `spaceman.config.apply_edit`.
+///
+/// When `validate` returns `.Err(message)`, the file is left untouched and this fails with
+/// `Error { kind: .Invalid, message }`. Invalid existing files are rejected up front with
+/// `<path>: <error>` before `validate` runs; writes happen only when the rendered TOML changes.
+pub fn apply_validated_config_edit_at(
+    path: str,
+    edit: spaceman.config.Edit,
+    validate: (spaceman.config.Config) -> std.Result<(), str>,
+) -> spaceman.config.EditedConfig needs { std.sys.Fs } fails { Error } {
+    edit_config_locked(path, .IfChanged) { source, config =>
+        match validate(config) {
+            .Err(message) => .Err(Error { kind: .Invalid, message })
+            .Ok(()) => try {
+                .Ok(spaceman.config.apply_edit(source, edit)?)
+            } catch {
+                error => .Err(Error { kind: .Invalid, message: error.to_str() })
+            }
+        }
+    }?
+}
+
 priv fn has_bundle_id(bundles: [str], candidate: str) -> bool {
     for existing in bundles {
         if spaceman.same_bundle_id(existing, candidate) {

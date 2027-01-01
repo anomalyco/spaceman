@@ -265,11 +265,22 @@ test "settings_host_state_recording_pane_switch_cancel_and_close" {
         state.recorder_state = .Saved
         state.recorder_message = .Some("Saved")
         state.force_next_update = true
+        state.config_cache = .Some(SettingsConfigCache {
+            stamp: .None
+            data: SettingsConfigRead {
+                config: spaceman.config.Config.default()
+                rules: []
+                has_custom_shortcuts: false
+                revision: spaceman.config.MISSING_CONFIG_REVISION
+                parse_error: .None
+            }
+        })
         state.activity_cache.loaded = true
         state.activity_dirty = false
         settings_state_close(mut state)
         assert !state.open
         assert !state.force_next_update
+        assert state.config_cache.is_none()
         assert !state.recording_active
         assert state.recording_dirty
         assert state.recorder_state is .Idle
@@ -808,7 +819,7 @@ test "settings_activity_poll_paths_retries_after_full_read_failure_without_stamp
             spaceman.JournalLine { t: now_ms - 5_000u64, event: .MarkedWrong },
         )?
         let before_stamp = settings_file_stamp(live)
-        assert before_stamp.is_some()
+        assert (before_stamp is .Present)
 
         // Keep an open descriptor so fchmod can restore 0600 without a path-based chmod(2).
         // Mode changes only touch ctime, leaving the (file_id, modified, size) stamp unchanged.
@@ -838,7 +849,7 @@ test "settings_activity_poll_paths_retries_after_full_read_failure_without_stamp
         // stamps already match (also covers root containers with CAP_DAC_OVERRIDE).
         let stale_cache = settings_activity_cache_new()
         stale_cache.loaded = true
-        stale_cache.live_stamp = before_stamp
+        stale_cache.live_stamp = file_stamp_option(before_stamp)
         stale_cache.rotated_stamp = .None
         stale_cache.read_error = .Some("transient read failure")
         let retried = settings_activity_poll_paths(mut stale_cache, live, rotated, now_ms, .IfChanged)
@@ -1386,6 +1397,43 @@ test "settings_action_shortcut_recording_conflict_commit_unbind_and_cancel" {
                 && s.settings.recorder_seq == 4u32
                 && s.settings.recorder_message.is_none()
         }
+
+        // Locked conflict re-check: even if `config_cache` claims `ctrl+alt+b` is free under the
+        // current file stamp, a concurrent binding on disk is refused without overwriting it.
+        let concurrent = "version = 1\n[shortcuts.bindings]\n\"ctrl+alt+b\" = \"move-direction left\"\n"
+        spaceman.store.write_atomic_owner_only(paths.config, concurrent)?
+        let current_stamp = file_stamp_option(settings_file_stamp(paths.config))
+        shared.with_mutex { mut s =>
+            s.settings.config_cache = .Some(SettingsConfigCache {
+                stamp: current_stamp
+                data: SettingsConfigRead {
+                    config: spaceman.config.Config.default()
+                    rules: []
+                    has_custom_shortcuts: false
+                    revision: 0u64
+                    parse_error: .None
+                }
+            })
+        }
+        provide { Host.FallbackKeyboardLayout } {
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .RecordShortcut {
+                    command: "balance"
+                    key_code: 0x0bu16
+                    modifiers: ctrl_alt
+                    characters: "b"
+                },
+            )
+        }
+        assert shared.with_mutex { s =>
+            s.settings.recording_active
+                && s.settings.recorder_state is .Refused
+                && s.settings.recorder_seq == 5u32
+                && s.settings.recorder_message.is_some()
+        }
+        assert spaceman.store.read_config_source_at(paths.config)?.get()? == concurrent
     }
 }
 
@@ -1462,20 +1510,17 @@ test "settings_action_confirm_update_switch_validates_sha256" {
 
         assert !handle_settings_action(shared, paths, .ConfirmUpdateSwitch { sha256: "short" })
         assert !handle_settings_action(shared, paths, .ConfirmUpdateSwitch { sha256: upper })
-        assert shared.with_mutex { s =>
-            s.settings.pending_confirm_switches.is_empty() && s.actions.is_empty()
-        }
+        assert shared.with_mutex { s => s.actions.is_empty() }
 
         assert handle_settings_action(shared, paths, .ConfirmUpdateSwitch { sha256: valid.clone() })
-        let (pending, actions) = shared.with_mutex { mut s =>
-            (
-                std.mem.replace(mut s.settings.pending_confirm_switches, []),
-                std.mem.replace(mut s.actions, []),
-            )
+        let actions = shared.with_mutex { mut s =>
+            std.mem.replace(mut s.actions, [])
         }
-        assert pending == [valid]
         assert actions.len() == 1u64
-        assert actions[0] is .Ui { action } && action is .ConfirmUpdateSwitch
+        match actions[0] {
+            .Ui { action: .ConfirmUpdateSwitch { sha256 } } => assert sha256 == valid
+            _ => assert false
+        }
     }
 }
 

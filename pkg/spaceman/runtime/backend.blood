@@ -41,7 +41,7 @@ pub fn WindowOwners.empty() -> WindowOwners {
 
 /// Everything `WorkspaceRuntime` reads from or writes to the host OS and durable storage.
 ///
-/// All 59 operations are abstract so `Backend.Memory` drives the entire runtime deterministically
+/// All 60 operations are abstract so `Backend.Memory` drives the entire runtime deterministically
 /// on Linux while `Backend.Live` in `apps/spaceman-agent` wires `spaceman.macos` and
 /// `spaceman.store`.
 pub service Backend {
@@ -156,10 +156,19 @@ pub service Backend {
     fn warp_pointer(point: (i32, i32)) -> bool
 
     // Persistence and journal (startup loading stays in `apps/spaceman-agent`)
+    /// Synchronously and durably writes `parked-windows.json` before any window moves off-screen
+    /// or retires a recovery record.
     fn persist_parked(
         parked: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>,
     ) fails { Backend.Error }
+    /// Advisory persistence for `workspace-state.json`. `Backend.Live` queues this asynchronously
+    /// as a coalesced, latest-wins background write with retry backoff, so returning without
+    /// failing does not guarantee the snapshot has reached disk until `flush_state` finishes.
     fn persist_workspace_state(state: spaceman.WorkspaceState) fails { Backend.Error }
+    /// Advisory persistence for mode-`0600` `window-memory.json`. `Backend.Live` queues this
+    /// asynchronously as a coalesced, latest-wins background write with retry backoff, so
+    /// returning without failing does not guarantee the snapshot has reached disk until
+    /// `flush_state` finishes.
     fn persist_window_memory(memory: spaceman.WindowMemory) fails { Backend.Error }
     fn persist_workspace_monitor(
         workspace: spaceman.WorkspaceId,

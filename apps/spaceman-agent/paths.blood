@@ -231,10 +231,7 @@ pub fn AgentPaths.resolve(
 
 /// Returns `path`'s modification timestamp following symlinks, or `.None` when missing/unreadable.
 priv fn config_modified_at(path: str) -> Option<std.time.Timestamp> needs { std.sys.Fs } {
-    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
-        .Ok(meta) => .Some(meta.modified)
-        .Err(_) => .None
-    }
+    file_stamp_modified(file_stamp_option(settings_file_stamp(path)))
 }
 
 /// Shared monotonic clock reading used by `Backend.Live`, `LoopHost.Live`, and `SpaceTimes`.

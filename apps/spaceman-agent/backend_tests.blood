@@ -2,6 +2,7 @@
 /// streak logging, and `LoopHost` title-refresh coalescing.
 namespace spaceman_agent
 
+
 priv struct PlatformSpyState {
     priv observed_calls: u64
     priv managed_calls: u64
@@ -9,6 +10,11 @@ priv struct PlatformSpyState {
     priv last_output: Option<spaceman.Rect>
     priv last_cancel: Option<spaceman.runtime.CancelPolicy>
     priv space_times: spaceman.macos.SpaceTimes
+    priv frames: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>
+    priv parked_writes: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>
+    priv restore_writes: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>
+    priv observation: Option<spaceman.NativeObservation>
+    priv focused: Option<spaceman.PhysicalWindowId>
 }
 
 priv fn platform_spy_state_new() -> PlatformSpyState {
@@ -19,7 +25,25 @@ priv fn platform_spy_state_new() -> PlatformSpyState {
         last_output: .None
         last_cancel: .None
         space_times: spaceman.macos.SpaceTimes {}
+        frames: std.BTreeMap.new()
+        parked_writes: []
+        restore_writes: []
+        observation: .None
+        focused: .None
     }
+}
+
+priv fn platform_spy_server_frames(
+    state: PlatformSpyState,
+) -> Option<std.BTreeMap<u32, spaceman.Rect>> {
+    if state.frames.is_empty() {
+        return .None
+    }
+    let out = std.BTreeMap.new<u32, spaceman.Rect>()
+    for (window, rect) in state.frames.entries_cloned() {
+        out.insert(window.window_id, rect)
+    }
+    .Some(move out)
 }
 
 priv fn release_platform_spy_state(move state: std.sync.Shared<std.sync.Mutex<PlatformSpyState>>) {
@@ -76,14 +100,22 @@ priv layer Platform.Spy(
         _cycle: u64,
         _outputs: spaceman.runtime.DisplayOutputs,
     ) -> spaceman.NativeObservation fails { spaceman.macos.Error } {
-        fail spaceman.macos.Error.unsupported()
+        let found = state.with_mutex { s => s.observation.clone() }
+        match move found {
+            .Some(obs) => obs
+            .None => fail spaceman.macos.Error.unsupported()
+        }
     }
     fn snapshot_unless_cancelled(
         _cycle: u64,
         _outputs: spaceman.runtime.DisplayOutputs,
         _cancel: spaceman.runtime.CancelPolicy,
     ) -> Option<spaceman.NativeObservation> fails { spaceman.macos.Error } {
-        fail spaceman.macos.Error.unsupported()
+        let found = state.with_mutex { s => s.observation.clone() }
+        match move found {
+            .Some(obs) => .Some(move obs)
+            .None => fail spaceman.macos.Error.unsupported()
+        }
     }
     fn snapshot_in_output(
         _cycle: u64,
@@ -91,7 +123,9 @@ priv layer Platform.Spy(
     ) -> spaceman.NativeObservation fails { spaceman.macos.Error } {
         fail spaceman.macos.Error.unsupported()
     }
-    fn is_process_running(_app: spaceman.AppInstanceId) -> bool { false }
+    fn is_process_running(app: spaceman.AppInstanceId) -> bool {
+        state.with_mutex { s => s.frames.keys_cloned().any { window => window.app == app } }
+    }
     fn app_bundle_id(_app: spaceman.AppInstanceId) -> Option<str> { .None }
     fn confirms_no_windows(_app: spaceman.AppInstanceId) -> bool { false }
     fn confirms_set_aside(_window: spaceman.PhysicalWindowId) -> bool { false }
@@ -99,18 +133,28 @@ priv layer Platform.Spy(
     fn confirms_app_native_fullscreen(_app: spaceman.AppInstanceId) -> bool { false }
     fn is_app_accessibility_blocked(_app: spaceman.AppInstanceId) -> bool { false }
     fn frame(
-        _window: spaceman.PhysicalWindowId,
+        window: spaceman.PhysicalWindowId,
     ) -> spaceman.Rect fails { spaceman.runtime.WindowAccessError } {
-        fail .Gone
+        let found = state.with_mutex { s => s.frames.get_cloned(window) }
+        match found {
+            .Some(rect) => rect
+            .None => fail .Gone
+        }
     }
-    fn window_server_frame(_window: spaceman.PhysicalWindowId) -> Option<spaceman.Rect> { .None }
+    fn window_server_frame(window: spaceman.PhysicalWindowId) -> Option<spaceman.Rect> {
+        state.with_mutex { s => s.frames.get_cloned(window) }
+    }
     fn modal_window_frame(
         _window: spaceman.PhysicalWindowId,
     ) -> Option<(spaceman.Rect, i64)> {
         .None
     }
-    fn window_server_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> { .None }
-    fn onscreen_window_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> { .None }
+    fn window_server_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> {
+        state.with_mutex { s => platform_spy_server_frames(s) }
+    }
+    fn onscreen_window_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> {
+        state.with_mutex { s => platform_spy_server_frames(s) }
+    }
     fn onscreen_window_order() -> Option<Vec<u32>> { .None }
     fn window_owners(
         _window_ids: std.BTreeSet<u32>,
@@ -131,8 +175,17 @@ priv layer Platform.Spy(
     ) -> Option<spaceman.runtime.WindowRuleProbe> {
         .None
     }
-    fn focused_window() -> Option<spaceman.PhysicalWindowId> { .None }
-    fn frontmost_application() -> Option<spaceman.AppInstanceId> { .None }
+    fn focused_window() -> Option<spaceman.PhysicalWindowId> {
+        state.with_mutex { s => s.focused }
+    }
+    fn frontmost_application() -> Option<spaceman.AppInstanceId> {
+        state.with_mutex { s =>
+            match s.focused {
+                .Some(window) => .Some(window.app)
+                .None => .None
+            }
+        }
+    }
     fn frontmost_focus_is_desktop() -> bool { false }
     fn mission_control_active(_outputs: spaceman.runtime.DisplayOutputs) -> bool { false }
     fn pointer_location() -> Option<(i32, i32)> { .None }
@@ -156,10 +209,18 @@ priv layer Platform.Spy(
         .Unavailable
     }
     fn set_restore_frame(
-        _window: spaceman.PhysicalWindowId,
-        _target: spaceman.Rect,
+        window: spaceman.PhysicalWindowId,
+        target: spaceman.Rect,
     ) -> spaceman.runtime.ApplyOutcome {
-        .Unavailable
+        state.with_mutex { mut s =>
+            if s.frames.contains(window) {
+                s.frames.insert(window, target)
+                s.restore_writes.push((window, target))
+                .Applied
+            } else {
+                .Unavailable
+            }
+        }
     }
     fn set_float_frame(
         _window: spaceman.PhysicalWindowId,
@@ -170,8 +231,16 @@ priv layer Platform.Spy(
     fn set_parked_position(
         move permit: spaceman.runtime.ParkPermit,
     ) -> spaceman.runtime.ApplyOutcome {
-        let _ = permit.into_write()
-        .Unavailable
+        let write = permit.into_write()
+        state.with_mutex { mut s =>
+            if s.frames.contains(write.window) {
+                s.frames.insert(write.window, write.target)
+                s.parked_writes.push((write.window, write.target))
+                .Applied
+            } else {
+                .Unavailable
+            }
+        }
     }
     fn apply_observed(
         _placements: [spaceman.Placement],
@@ -206,6 +275,11 @@ priv layer Platform.Spy(
         state.with_mutex { mut s =>
             s.managed_calls += 1u64
             if slot.take() is .Some(items) {
+                for item in items {
+                    if item.window is .Some(window) && s.frames.contains(window) {
+                        s.frames.insert(window, item.frame)
+                    }
+                }
                 s.last_placements = move items
             }
             s.last_output = .Some(output)
@@ -507,7 +581,6 @@ priv fn backend_test_host_state(now: std.time.Instant) -> MainHostState {
         hud_state: .On
         swipe_fingers: spaceman.Fingers.default()
         swipe_threshold: spaceman.Swipe.Threshold.default()
-        config_stamp: .None
         launch_status: .Ok(.Disabled)
         update_status: .SourceBuild
         build_version: VERSION
@@ -752,4 +825,185 @@ test "title_refresh_due_allows_initial_and_exact_interval_boundary" {
     assert title_refresh_due(.None, now)
     assert !title_refresh_due(.Some(now), half)
     assert title_refresh_due(.Some(now), exact)
+}
+
+test "backend_live_flush_state_distinguishes_failed_write_from_timeout" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.Log.Null,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-be-flush-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let blocker = std.path.join(tmp.path(), "sdir")
+        assert test_write_text(blocker, "not-a-dir")
+        let paths = backend_test_paths(tmp.path())
+        paths.workspace_state = std.path.join(blocker, spaceman.store.WORKSPACE_STATE_FILE)
+        let log_path = paths.agent_log.clone()
+        let log_for_layer = log_path.clone()
+        let (writer, runner) = StateWriter.new("")
+        let spy = std.sync.Shared.new_mutex<PlatformSpyState>(platform_spy_state_new())
+
+        scope {
+            let task = fork { run_state_writer(runner) }
+            provide {
+                Platform.Spy(move spy),
+                Log.AgentFile(move log_for_layer),
+                Backend.Live(move paths, move writer),
+            } {
+                assert (try spaceman.runtime.Backend.persist_workspace_state(
+                    spaceman.WorkspaceState.default(),
+                )).is_ok()
+                spaceman.runtime.Backend.flush_state()
+            }
+            std.tasks.Task.join_ok(move task)
+        }
+        StateWriter.release_runner(move runner)
+
+        let logged = test_read_text(log_path) ?? ""
+        assert count_lines_containing(logged, "state writes failed before flush completed") == 1u64
+        assert count_lines_containing(logged, "state writes still pending after 5s") == 0u64
+    }
+}
+
+test "backend_live_runtime_parked_round_trip_and_persist_failure" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-be-park")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let blocker = std.path.join(tmp.path(), "pdir")
+        assert test_write_text(blocker, "not-a-dir")
+        let paths = backend_test_paths(tmp.path())
+        paths.parked_windows = std.path.join(blocker, spaceman.store.PARKED_WINDOWS_FILE)
+        let parked_path = paths.parked_windows.clone()
+        let log_path = paths.agent_log.clone()
+
+        let main_frame = spaceman.Rect { x: 0, y: 30, width: 1440, height: 870 }
+        let initial_frame = spaceman.Rect { x: 100, y: 80, width: 800, height: 600 }
+        let .Ok(outputs) = (try spaceman.runtime.DisplayOutputs.new([
+            spaceman.runtime.DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: main_frame
+                is_main: true
+            },
+        ])) else {
+            assert false
+            return
+        }
+        let app_pid: i32 = if std.sys.Process.pid() == 42u32 { 43 } else { 42 }
+        let window = spaceman.PhysicalWindowId.new(
+            spaceman.AppInstanceId.new(app_pid, 99u64),
+            7u32,
+        )
+        let initial = platform_spy_state_new()
+        initial.frames.insert(window, initial_frame)
+        initial.focused = .Some(window)
+        initial.observation = .Some(spaceman.NativeObservation {
+            cycle: 1u64
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: window.app
+                        bundle_id: "com.example.Test"
+                    }
+                    focused: .Some(window)
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: window
+                            frame: initial_frame
+                            resizable: true
+                            title: .None
+                            document: .None
+                        },
+                    ]
+                },
+            ]
+        })
+
+        let (writer, runner) = StateWriter.new("")
+        defer StateWriter.release_runner(move runner)
+        let spy = std.sync.Shared.new_mutex<PlatformSpyState>(move initial)
+        let spy_for_layer = spy.share()
+        defer release_platform_spy_state(move spy)
+        let ws2 = spaceman.WorkspaceId.two()
+
+        provide {
+            Platform.Spy(move spy_for_layer),
+            Log.AgentFile(move log_path),
+            Backend.Live(move paths, move writer),
+        } {
+            let runtime = spaceman.runtime.WorkspaceRuntime.new(
+                .Both,
+                std.BTreeMap.new(),
+                spaceman.config.Config.default(),
+                .None,
+            )
+            let retiled = runtime.execute(.Action { action: .Retile, outputs: outputs.clone() })
+            assert retiled is .Some(.Status { result: .Ok(_), .. })
+            let on_screen = spy.with_mutex { s => s.frames.get_cloned(window) }
+            let .Some(tiled_frame) = on_screen else {
+                assert false
+                return
+            }
+            assert main_frame.contains_center(tiled_frame)
+
+            // Persist failure (parent path is a regular file): switch fails and window is never
+            // moved off-screen.
+            let blocked_switch = runtime.execute(.Action {
+                action: .SwitchWorkspace(ws2)
+                outputs: outputs.clone()
+            })
+            assert blocked_switch is .Some(.Status { result: .Err(_), .. })
+            assert runtime.parked_len() == 0u64
+            assert (spy.with_mutex { s => s.parked_writes.is_empty() })
+            assert (spy.with_mutex { s => s.frames.get_cloned(window) }) == .Some(tiled_frame)
+
+            // Once the directory is writable, switching persists via `save_parked_at` before
+            // parking off-screen and round-trips through `load_parked_at`.
+            assert test_replace_blocker_with_dir(blocker)
+            let switched = runtime.execute(.Action {
+                action: .SwitchWorkspace(ws2)
+                outputs: outputs.clone()
+            })
+            assert switched is .Some(.Status { result: .Ok(_), .. })
+            assert runtime.parked_len() == 1u64
+            let parked_writes = spy.with_mutex { s => s.parked_writes.clone() }
+            assert parked_writes.len() == 1u64
+            let (parked_window, _) = parked_writes[0]
+            assert parked_window == window
+            let .Ok(loaded) = (try spaceman.store.load_parked_at(parked_path)) else {
+                assert false
+                return
+            }
+            assert loaded.len() == 1u64
+            assert loaded.get_cloned(window) == .Some(tiled_frame)
+
+            // Restoring through a runtime seeded from `load_parked_at` moves the window back and
+            // durably clears `parked-windows.json`.
+            let recovered = spaceman.runtime.WorkspaceRuntime.new(
+                .Both,
+                move loaded,
+                spaceman.config.Config.default(),
+                .None,
+            )
+            recovered.note_outputs(outputs)
+            assert recovered.restore_all() == 0u64
+            assert recovered.parked_len() == 0u64
+            assert (spy.with_mutex { s => s.frames.get_cloned(window) }) == .Some(tiled_frame)
+            let .Ok(after_restore) = (try spaceman.store.load_parked_at(parked_path)) else {
+                assert false
+                return
+            }
+            assert after_restore.is_empty()
+        }
+    }
 }

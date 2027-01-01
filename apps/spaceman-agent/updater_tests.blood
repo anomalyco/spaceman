@@ -2883,7 +2883,7 @@ test "updater_apply_staged_and_poll_staged_lifecycle" {
             c.cleanup_done = true
         }
         put_slot_child(staged_slot, move pre_slow)
-        let pre_res = updater_apply_staged(init, core, active_slot, staged_slot, 100u64, "install")
+        let pre_res = updater_apply_staged(init, core, active_slot, staged_slot, 100u64, .Install)
         assert pre_res == .Err("installing the update timed out")
         assert !is_stage_retained(updates_dir, stage_a)
         assert core.with_mutex { c =>
@@ -2904,7 +2904,7 @@ test "updater_apply_staged_and_poll_staged_lifecycle" {
             c.cleanup_done = true
         }
         put_slot_child(staged_slot, move post_slow)
-        let post_res = updater_apply_staged(init, core, active_slot, staged_slot, 100u64, "install")
+        let post_res = updater_apply_staged(init, core, active_slot, staged_slot, 100u64, .Install)
         assert post_res == .Err("installing the update timed out; retained $stage_b")
         assert is_stage_retained(updates_dir, stage_b)
         assert core.with_mutex { c =>
@@ -2926,7 +2926,7 @@ test "updater_apply_staged_and_poll_staged_lifecycle" {
             c.cleanup_done = true
         }
         put_slot_child(staged_slot, move fail_child)
-        let fail_res = updater_apply_staged(init, core, active_slot, staged_slot, 5_000u64, "install")
+        let fail_res = updater_apply_staged(init, core, active_slot, staged_slot, 5_000u64, .Install)
         assert fail_res == .Err("swap failed")
         assert core.with_mutex { c =>
             c.staged.is_none() && (c.status() == .Failed) && !c.cleanup_done
@@ -2953,7 +2953,7 @@ test "updater_apply_staged_and_poll_staged_lifecycle" {
             active_slot,
             staged_slot,
             5_000u64,
-            "install",
+            .Install,
         )
         assert retained_res == .Err("post-marker failure")
         assert core.with_mutex { c =>
@@ -3084,6 +3084,83 @@ test "updater_live_download_only_and_open_download" {
         let opened = recorded.with_mutex { urls => urls.clone() }
         std.sync.Shared.release_mutex(move recorded)
         assert opened == [url]
+    }
+}
+
+test "updater_live_install_without_staged_marks_failed_and_quit_stays_quiet" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemProcess,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let root = updater_test_scratch("live-no-stage")?
+        defer updater_test_remove_tree(root)
+        let t0 = monotonic_now()
+        let init = Updater.Init {
+            eligibility: .Enabled { method: .DownloadOnly, channel: .Beta }
+            version: "0.4.0-beta.1"
+            bundle_path: "/Applications/Spaceman.app"
+            exe_path: "/bin/false"
+            updates_dir: std.path.join(root, "updates")
+            agent_log: std.path.join(root, "agent.log")
+            host_os: spaceman.macos.OsVersion { major: 15u32, minor: 4u32, patch: 0u32 }
+            started_at: t0
+            has_path_override: true
+        }
+        let coord_init = init.clone()
+        provide { Updater.Live(move init) } {
+            assert Updater.status() == .Idle
+            let rev0 = Updater.revision()
+
+            // Opportunistic install on quit stays quiet when nothing is staged.
+            Updater.install_on_quit()
+            assert Updater.status() == .Idle
+            assert Updater.revision() == rev0
+
+            // Explicit install with nothing staged marks `.Failed` so `AppLoop.tick` keeps
+            // `UPDATE_FAILED_PREFIX`.
+            let err = (try Updater.install()).err()
+            assert err is .Some(failure) && failure.message == "no update is ready"
+            assert Updater.status() == .Failed
+            assert Updater.revision() != rev0
+            Updater.shutdown()
+        }
+
+        // Missing staged helper child on `.Install` also clears `staged` and marks `.Failed`.
+        let active_slot = new_updater_child_slot()
+        defer release_updater_slot(move active_slot)
+        let staged_slot = new_updater_child_slot()
+        defer release_updater_slot(move staged_slot)
+        let core = new_updater_core(coord_init)
+        defer release_updater_core(move core)
+        core.with_mutex { mut c =>
+            c.staged = .Some(Updater.StagedMeta {
+                channel: .Beta
+                version: "0.4.0-beta.2"
+                sha256: TEST_SHA_A
+                exe_sha256: TEST_SHA_B
+                stage_dir: std.path.join(root, "missing-stage")
+            })
+            c.cleanup_done = true
+        }
+        let missing_res = updater_apply_staged(
+            coord_init,
+            core,
+            active_slot,
+            staged_slot,
+            100u64,
+            .Install,
+        )
+        assert missing_res == .Err("no update is ready")
+        assert core.with_mutex { c =>
+            c.staged.is_none() && !c.cleanup_done && (c.status() == .Failed)
+        }
     }
 }
 

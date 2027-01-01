@@ -105,6 +105,14 @@ pub layer LoopHost.Live(
         }
     }
 
+    fn set_control_stopping(state: spaceman.ToggleState) {
+        let reply: ControlReply = .Stopping { state }
+        match init.control_reply_tx.send(move reply) {
+            .Ok(()) => init.control_waker.wake()
+            .Err(_) => {}
+        }
+    }
+
     fn send_worker(move command: spaceman.runtime.WorkerCommand) -> bool {
         match init.worker_tx.send(move command) {
             .Ok(()) => true
@@ -365,13 +373,13 @@ pub layer LoopHost.Live(
     ) -> spaceman.runtime.CommandTabGuardStatus fails { spaceman.runtime.LoopHost.Error } {
         match desired {
             .Disarmed => {
-                init.state.with_mutex { mut s =>
-                    s.command_tab_guard.note_disarmed()
-                }
                 try {
                     spaceman.macos.Host.disarm_command_tab()?
                 } catch {
                     error => fail error.to_loop_host_error(.Input)
+                }
+                init.state.with_mutex { mut s =>
+                    s.command_tab_guard.note_disarmed()
                 }
                 .Disarmed
             }
@@ -535,7 +543,7 @@ pub layer LoopHost.Live(
 
     fn set_status_text(text: str) {
         let next: Option<str> = .Some(text.clone())
-        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+        let _ = update_status_item(init.state, init.paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             if snapshot.status_line == next {
                 false
             } else {
@@ -546,7 +554,7 @@ pub layer LoopHost.Live(
     }
 
     fn clear_status_text() {
-        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+        let _ = update_status_item(init.state, init.paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             if snapshot.status_line.is_none() {
                 false
             } else {
@@ -557,7 +565,7 @@ pub layer LoopHost.Live(
     }
 
     fn set_status_automatic(toggle: spaceman.ToggleState) {
-        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+        let _ = update_status_item(init.state, init.paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             let before = snapshot.clone()
             snapshot.set_automatic(toggle)
             snapshot != before
@@ -566,7 +574,7 @@ pub layer LoopHost.Live(
 
     fn set_status_accessibility(toggle: spaceman.ToggleState) {
         let trusted = toggle.is_on()
-        let changed = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+        let changed = update_status_item(init.state, init.paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             if snapshot.trusted == trusted {
                 false
             } else {
@@ -581,7 +589,7 @@ pub layer LoopHost.Live(
 
     fn set_status_hud(toggle: spaceman.ToggleState) {
         let enabled = toggle.is_on()
-        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+        let _ = update_status_item(init.state, init.paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             if snapshot.hud_enabled == enabled {
                 false
             } else {
@@ -589,12 +597,12 @@ pub layer LoopHost.Live(
                 true
             }
         })
-        set_hud_flows_enabled(init.state, toggle)
+        set_hud_flows_enabled(init.state, init.paths.agent_log, toggle)
     }
 
     fn set_status_visible(toggle: spaceman.ToggleState) {
         let visible = toggle.is_on()
-        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+        let _ = update_status_item(init.state, init.paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             if snapshot.visible == visible {
                 false
             } else {
@@ -605,7 +613,7 @@ pub layer LoopHost.Live(
     }
 
     fn set_status_launch_at_login(status: spaceman.runtime.LoginItemStatus) {
-        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+        let _ = update_status_item(init.state, init.paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             if snapshot.login_status == status {
                 false
             } else {
@@ -617,7 +625,7 @@ pub layer LoopHost.Live(
 
     fn set_status_update(version: Option<str>) {
         let next = version.clone()
-        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+        let _ = update_status_item(init.state, init.paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             if snapshot.update_version == next {
                 false
             } else {
@@ -628,7 +636,7 @@ pub layer LoopHost.Live(
     }
 
     fn set_status_layouts(layouts: [spaceman.runtime.WorkspaceLayout]) {
-        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+        let _ = update_status_item(init.state, init.paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             let before = snapshot.clone()
             snapshot.set_layouts(layouts)
             snapshot != before
@@ -636,7 +644,7 @@ pub layer LoopHost.Live(
     }
 
     fn set_status_menu(menu: [spaceman.runtime.DisplayWorkspaces]) {
-        let _ = update_status_item(init.state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+        let _ = update_status_item(init.state, init.paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             let before = snapshot.clone()
             snapshot.set_menu(menu)
             snapshot != before
@@ -645,28 +653,25 @@ pub layer LoopHost.Live(
 
     // UI publish and host callbacks
 
-    fn publish_snapshot(
-        move snapshot: spaceman.runtime.UiAgentSnapshot,
-        _config_change: spaceman.runtime.ConfigChange,
-    ) {
+    fn publish_snapshot(move snapshot: spaceman.runtime.UiAgentSnapshot) {
         // `drain_host_probes` is the single home for reloading `config.toml` into `Hud.Config`.
         let filtered = filter_onboarding_agent_snapshot(init.state, move snapshot)
         let hud_toggle: spaceman.ToggleState = if filtered.hud { .On } else { .Off }
-        set_hud_flows_enabled(init.state, hud_toggle)
+        set_hud_flows_enabled(init.state, init.paths.agent_log, hud_toggle)
         note_settings_agent_snapshot(init.state, init.paths, move filtered)
         let _ = tick_onboarding_if_open(init.state, init.paths, monotonic_now())
     }
 
     fn publish_hud(move event: spaceman.runtime.UiHudEvent) {
-        publish_hud_event(init.state, move event)
+        publish_hud_event(init.state, init.paths.agent_log, move event)
     }
 
     fn publish_hud_scrub(move scrub: spaceman.runtime.UiHudScrub) {
-        publish_hud_scrub_event(init.state, move scrub)
+        publish_hud_scrub_event(init.state, init.paths.agent_log, move scrub)
     }
 
     fn publish_toast(move toast: spaceman.runtime.UiHudEvent.Toast) {
-        trigger_hud_toast(init.state, move toast)
+        trigger_hud_toast(init.state, init.paths.agent_log, move toast)
     }
 
     fn publish_workspace_change(move change: spaceman.runtime.WorkspaceChange) {
@@ -745,7 +750,7 @@ pub layer LoopHost.Live(
             }
         }
         apply_edited_config_to_host(init.state, init.paths, edited)
-        set_hud_flows_enabled(init.state, toggle)
+        set_hud_flows_enabled(init.state, init.paths.agent_log, toggle)
         push_settings_update(init.state, init.paths, .IfChanged, .IfChanged)
     }
 
@@ -768,18 +773,8 @@ pub layer LoopHost.Live(
         sync_update_rejection(init.state)
     }
 
-    fn updater_confirm_switch() {
-        let expected: Option<str> = init.state.with_mutex { mut s =>
-            if s.settings.pending_confirm_switches.is_empty() {
-                .None
-            } else {
-                (try s.settings.pending_confirm_switches.remove(0u64)).ok()
-            }
-        }
-        match move expected {
-            .Some(sha256) => Updater.confirm_switch_for(sha256)
-            .None => Updater.confirm_switch()
-        }
+    fn updater_confirm_switch(sha256: str) {
+        Updater.confirm_switch_for(sha256)
         sync_update_rejection(init.state)
     }
 
@@ -789,7 +784,12 @@ pub layer LoopHost.Live(
 
     fn updater_install(
     ) -> spaceman.runtime.InstallOutcome fails { spaceman.runtime.LoopHost.Error } {
-        Updater.install()?
+        let outcome = try Updater.install()
+        sync_update_rejection(init.state)
+        match move outcome {
+            .Ok(installed) => installed
+            .Err(failure) => fail failure
+        }
     }
 
     fn updater_install_on_quit() {

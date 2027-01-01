@@ -6,13 +6,13 @@ namespace spaceman_agent
 
 priv const CONTROL_FLUSH_TIMEOUT_MS: u64 = 250
 priv const CONTROL_RETRY_SLEEP_MS: u64 = 50
-priv const CONTROL_STOPPING_MESSAGE: str = "Spaceman agent is stopping"
 
 /// Outbound message sent from the main thread back to `run_control_task`.
 @derive(Eq, Show)
 pub enum ControlReply {
     Response { id: u64, response: std.Result<str, str> }
     State { json: str }
+    Stopping { state: spaceman.ToggleState }
 }
 
 /// Channel and flag handles owned by the control task and borrowed by `pump_control_server`.
@@ -112,6 +112,14 @@ priv fn drain_control_replies(
             .State { json } => {
                 latest_state = .Some(move json)
             }
+            .Stopping { state } => {
+                let message: Option<str> = if state.is_on() {
+                    .Some(spaceman.runtime.CONTROL_STOPPING_MESSAGE)
+                } else {
+                    .None
+                }
+                server.set_stopping(message)
+            }
         }
     }
     if latest_state is .Some(json) {
@@ -149,7 +157,7 @@ priv fn pump_control_server(
                     for item in move batch {
                         let request_id = item.id
                         if closed {
-                            server.respond(request_id, .Err(CONTROL_STOPPING_MESSAGE))
+                            server.respond(request_id, .Err(spaceman.runtime.CONTROL_STOPPING_MESSAGE))
                             continue
                         }
                         let is_exit_command = match item.command {
@@ -169,7 +177,7 @@ priv fn pump_control_server(
                             }
                             .Err(_) => {
                                 closed = true
-                                server.respond(request_id, .Err(CONTROL_STOPPING_MESSAGE))
+                                server.respond(request_id, .Err(spaceman.runtime.CONTROL_STOPPING_MESSAGE))
                             }
                         }
                     }
@@ -203,6 +211,7 @@ priv fn pump_control_server(
     }
 
     drain_control_replies(mut server, handles.replies)
+    server.fail_waiting(spaceman.runtime.CONTROL_STOPPING_MESSAGE)
     server.flush_writes(CONTROL_FLUSH_TIMEOUT_MS)
     handles.has_subscribers.with { flag => flag.store(false, .Release) }
     spaceman.control.Server.into_lock(move server)
