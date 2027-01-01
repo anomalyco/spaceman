@@ -1351,6 +1351,20 @@ static NSBundle *sm_enclosing_bundle(void) {
     return NSBundle.mainBundle;
 }
 
+NSString *sm_enclosing_bundle_id(void) {
+    static dispatch_once_t once;
+    static NSString *cached = nil;
+    dispatch_once(&once, ^{
+        @autoreleasepool {
+            NSString *bid = sm_enclosing_bundle().bundleIdentifier;
+            if (bid.length > 0) {
+                cached = [bid copy];
+            }
+        }
+    });
+    return cached;
+}
+
 int32_t spaceman_mac_bundle_id(uint8_t *out, uint64_t out_cap, uint64_t *out_len) {
     if (!sm_is_main_thread()) {
         return SM_ERR_MAIN_THREAD;

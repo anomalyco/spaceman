@@ -912,6 +912,8 @@ pub struct CycleStatus {
     pub drag_outline: Option<UiDragOutline>
     /// Reserved Ghost Slots on currently visible managed displays.
     pub ghost_displays: Vec<UiGhostDisplay>
+    /// Title-free visible and focused workspace snapshot for distributed notifications (#1076).
+    pub workspace_snapshot: Option<WorkspaceChange.Snapshot>
 }
 
 /// One display's menu-bar status-item layout glyph descriptor.

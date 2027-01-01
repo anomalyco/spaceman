@@ -8,14 +8,14 @@ priv struct HudMenuSection {
     priv workspaces: Vec<MenuWorkspace>
 }
 
-/// Per display (left to right then top to bottom), its visible and occupied workspaces, plus its
-/// first empty enabled workspace when the visible one is already occupied.
-priv fn workspace_menu(
+/// Resolves the currently focused visible workspace from in-memory focus tracking (live shown
+/// focus, including pinned/unmanaged windows, falling back to workspace focus history), with zero
+/// Accessibility IPC. Shared by `workspace_menu` and `runtime_workspace_change_snapshot`.
+priv fn current_focused_visible_workspace(
     runtime: WorkspaceRuntime,
     visible: [ResolvedWorkspace],
     outputs: DisplayOutputs,
-) -> Vec<DisplayWorkspaces> {
-    let per_display = runtime.config.per_display_workspaces()
+) -> Option<spaceman.WorkspaceId> {
     let live_focused: Option<spaceman.WorkspaceId> = match focus_tracker_live_shown_focus(runtime.focus) {
         .Some((window, workspace)) if runtime.focus.empty_choice.is_none()
             && focus_tracker_guarded_window(runtime.focus) != .Some(window)
@@ -33,12 +33,23 @@ priv fn workspace_menu(
         .Some(workspace) => .Some(workspace)
         .None => runtime.focus.history.current
     }
-    let focused: Option<spaceman.WorkspaceId> = match raw_focused {
+    match raw_focused {
         .Some(workspace) => .Some(
             visible_workspace_for_display(runtime, workspace, visible, outputs),
         )
         .None => .None
     }
+}
+
+/// Per display (left to right then top to bottom), its visible and occupied workspaces, plus its
+/// first empty enabled workspace when the visible one is already occupied.
+priv fn workspace_menu(
+    runtime: WorkspaceRuntime,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+) -> Vec<DisplayWorkspaces> {
+    let per_display = runtime.config.per_display_workspaces()
+    let focused = current_focused_visible_workspace(runtime, visible, outputs)
     let ordered = outputs.ordered()
     let sections: Vec<HudMenuSection> = []
     for display in move ordered {

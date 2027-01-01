@@ -1,0 +1,206 @@
+/// Title-free, bundle-ID-free workspace-change snapshot, transition diff, and JSON v1 encoder for
+/// the `anomaly.spaceman.workspace-changed` macOS distributed notification (#1076).
+///
+/// Privacy invariant: carries only schema version, transition reason, workspace IDs, and display
+/// IDs (matching `spaceman ctl state` v1). Never reads, stores, or emits window titles,
+/// `AXDocument` values, window IDs, PIDs, display names, or app bundle IDs. Optional fields are
+/// omitted instead of encoded as `null` so the decoded dictionary is a valid property list for
+/// `NSDistributedNotificationCenter` (which rejects `NSNull`).
+namespace spaceman.runtime
+
+/// Schema version of the `anomaly.spaceman.workspace-changed` notification `userInfo` payload.
+pub const WORKSPACE_CHANGE_VERSION: u64 = 1
+
+/// Why a workspace-change notification was emitted.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum WorkspaceChange.Reason {
+    Initial
+    Switch
+    Focus
+    Displays
+}
+
+/// Stable lowercase wire label for `reason`.
+pub fn WorkspaceChange.Reason.to_str(reason: WorkspaceChange.Reason) -> str {
+    match reason {
+        .Initial => "initial"
+        .Switch => "switch"
+        .Focus => "focus"
+        .Displays => "displays"
+    }
+}
+
+/// One managed display's currently visible workspace ID (matching `ctl state` v1 IDs).
+@derive(Eq, Show)
+pub struct WorkspaceChange.Display {
+    pub id: str
+    pub workspace: str
+}
+
+/// Focused managed `(display, workspace)` pair, unique even when `per_display_workspaces` is on.
+@derive(Eq, Show)
+pub struct WorkspaceChange.Focus {
+    pub display: str
+    pub workspace: str
+}
+
+/// Visible and focused managed workspaces captured at the end of one worker cycle with zero extra
+/// Accessibility IPC.
+@derive(Eq, Show)
+pub struct WorkspaceChange.Snapshot {
+    pub focused: Option<WorkspaceChange.Focus>
+    pub displays: Vec<WorkspaceChange.Display>
+}
+
+/// Payload posted on `anomaly.spaceman.workspace-changed` (or
+/// `anomaly.spaceman.blood-dev.workspace-changed` for dev and unbundled builds).
+@derive(Eq, Show)
+pub struct WorkspaceChange {
+    pub reason: WorkspaceChange.Reason
+    pub focused: Option<WorkspaceChange.Focus>
+    pub previous: Option<WorkspaceChange.Focus>
+    pub displays: Vec<WorkspaceChange.Display>
+}
+
+priv fn WorkspaceChange.workspace_for_display(
+    displays: [WorkspaceChange.Display],
+    display_id: str,
+) -> Option<str> {
+    for entry in displays {
+        if entry.id == display_id {
+            return .Some(entry.workspace.clone())
+        }
+    }
+    .None
+}
+
+/// Computes the notification to emit when moving from `previous` to `current`, or `.None` when
+/// `current` has no managed displays or nothing changed (ignoring display-list reordering alone).
+///
+/// Precedence when multiple things change in one cycle: `.Switch` (any surviving display shows a
+/// different workspace), `.Displays` (the managed display ID set changed), then `.Focus` (the
+/// focused `(display, workspace)` pair changed).
+pub fn WorkspaceChange.from_transition(
+    previous: Option<WorkspaceChange.Snapshot>,
+    current: WorkspaceChange.Snapshot,
+) -> Option<WorkspaceChange> {
+    if current.displays.is_empty() {
+        return .None
+    }
+    let .Some(prior) = previous else {
+        return .Some(WorkspaceChange {
+            reason: .Initial
+            focused: current.focused.clone()
+            previous: .None
+            displays: current.displays.clone()
+        })
+    }
+    let switched = false
+    let topology_changed = prior.displays.len() != current.displays.len()
+    let prior_view = prior.displays.view_of()
+    let current_view = current.displays.view_of()
+    for entry in current_view {
+        match WorkspaceChange.workspace_for_display(prior_view, entry.id) {
+            .Some(old_workspace) => {
+                if old_workspace != entry.workspace {
+                    switched = true
+                }
+            }
+            .None => topology_changed = true
+        }
+    }
+    if !topology_changed {
+        for entry in prior_view {
+            if WorkspaceChange.workspace_for_display(current_view, entry.id).is_none() {
+                topology_changed = true
+                break
+            }
+        }
+    }
+    let reason: WorkspaceChange.Reason = if switched {
+        .Switch
+    } else if topology_changed {
+        .Displays
+    } else if prior.focused != current.focused {
+        .Focus
+    } else {
+        return .None
+    }
+    .Some(WorkspaceChange {
+        reason
+        focused: current.focused.clone()
+        previous: prior.focused.clone()
+        displays: current.displays.clone()
+    })
+}
+
+/// Encodes `change` as a compact JSON v1 object with absent optional fields omitted (never `null`).
+pub fn WorkspaceChange.to_json_str(change: WorkspaceChange) -> str {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_u64("version", WORKSPACE_CHANGE_VERSION)
+        w.field_str("reason", change.reason.to_str())
+        if change.focused is .Some(focused) {
+            w.field_str("workspace", focused.workspace)
+            w.field_str("display", focused.display)
+        }
+        if change.previous is .Some(previous) {
+            w.field_str("previous_workspace", previous.workspace)
+            w.field_str("previous_display", previous.display)
+        }
+        w.field_array("displays") { w =>
+            for display in change.displays {
+                w.object { w =>
+                    w.field_str("id", display.id)
+                    w.field_str("workspace", display.workspace)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Captures the managed displays' visible workspaces and current focused workspace purely from
+/// in-memory runtime state (zero Accessibility IPC).
+priv fn runtime_workspace_change_snapshot(
+    runtime: WorkspaceRuntime,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+) -> WorkspaceChange.Snapshot {
+    let displays: Vec<WorkspaceChange.Display> = []
+    for display in outputs.displays() {
+        for resolved in visible {
+            if resolved.display_id == display.id
+                && runtime.scope.manages_selector(resolved.selector)
+            {
+                displays.push(WorkspaceChange.Display {
+                    id: display.id.clone()
+                    workspace: resolved.workspace.to_str()
+                })
+                break
+            }
+        }
+    }
+    let focused: Option<WorkspaceChange.Focus> =
+        match current_focused_visible_workspace(runtime, visible, outputs) {
+            .Some(workspace) => {
+                for resolved in visible {
+                    if resolved.workspace == workspace
+                        && runtime.scope.manages_selector(resolved.selector)
+                    {
+                        break .Some(WorkspaceChange.Focus {
+                            display: resolved.display_id.clone()
+                            workspace: resolved.workspace.to_str()
+                        })
+                    }
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+    WorkspaceChange.Snapshot {
+        focused
+        displays: move displays
+    }
+}

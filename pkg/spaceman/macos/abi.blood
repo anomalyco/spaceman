@@ -687,6 +687,7 @@ pub extern service MainNative {
     priv fn events_stop() = "spaceman_mac_events_stop"
     priv fn events_refresh_apps() = "spaceman_mac_events_refresh_apps"
     priv fn events_invalidate() = "spaceman_mac_events_invalidate"
+    priv fn post_workspace_changed(json: [u8]) -> i32 = "spaceman_mac_post_workspace_changed"
 
     // 3. Hotkeys, keyboard layout, and input taps
     priv fn hotkeys_replace(

@@ -1066,6 +1066,114 @@ void spaceman_mac_events_invalidate(void) {
     sm_sticky_set(SM_STICKY_AX_DIRTY);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Distributed workspace-change notification (#1076)                         */
+/* ------------------------------------------------------------------------- */
+
+#define SM_WORKSPACE_NOTIFICATION_MAX_BYTES 16384ull
+#define SM_WORKSPACE_NOTIFICATION_MAX_DEPTH 4u
+
+static NSString *sm_workspace_notification_name(NSString *bundle_id) {
+    if (bundle_id != nil && [bundle_id isEqualToString:@"anomaly.spaceman"]) {
+        return @"anomaly.spaceman.workspace-changed";
+    }
+    return @"anomaly.spaceman.blood-dev.workspace-changed";
+}
+
+/* Rejects `NSNull`, non-string dictionary keys, non-finite numbers, and excessive nesting so the
+ * decoded JSON object is always valid for both `NSDistributedNotificationCenter` (binary plist)
+ * and JSON-serializing observers such as SketchyBar's `$INFO`. */
+static bool sm_is_plist_json_value(id value, uint32_t depth) {
+    if (value == nil || depth > SM_WORKSPACE_NOTIFICATION_MAX_DEPTH) {
+        return false;
+    }
+    if ([value isKindOfClass:[NSString class]]) {
+        return true;
+    }
+    if ([value isKindOfClass:[NSNumber class]]) {
+        return isfinite([(NSNumber *)value doubleValue]);
+    }
+    if ([value isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)value) {
+            if (!sm_is_plist_json_value(item, depth + 1u)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)value;
+        for (id key in dict) {
+            if (![key isKindOfClass:[NSString class]]) {
+                return false;
+            }
+            if (!sm_is_plist_json_value(dict[key], depth + 1u)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+static NSDictionary *sm_workspace_notification_user_info(const uint8_t *json, uint64_t json_len) {
+    if (json == NULL || json_len == 0u || json_len > SM_WORKSPACE_NOTIFICATION_MAX_BYTES) {
+        return nil;
+    }
+    NSData *data = [NSData dataWithBytes:json length:(NSUInteger)json_len];
+    NSError *error = nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
+    if (error != nil || ![parsed isKindOfClass:[NSDictionary class]]) {
+        return nil;
+    }
+    NSDictionary *dict = (NSDictionary *)parsed;
+    if (!sm_is_plist_json_value(dict, 0u)) {
+        return nil;
+    }
+    if (![NSPropertyListSerialization propertyList:dict
+                                  isValidForFormat:NSPropertyListBinaryFormat_v1_0]) {
+        return nil;
+    }
+    return dict;
+}
+
+/* Posts inside the current user login session (never `NSNotificationPostToAllSessions`). Keeps
+ * zero ARC-managed locals inside `@try` because `package.blood` compiles with `-fobjc-arc` without
+ * `-fobjc-arc-exceptions`. */
+static bool sm_post_distributed_notification(NSString *name, NSDictionary *user_info) {
+    NSDistributedNotificationCenter *center = NSDistributedNotificationCenter.defaultCenter;
+    if (center == nil || name.length == 0 || user_info == nil) {
+        return false;
+    }
+    @try {
+        [center postNotificationName:name
+                              object:nil
+                            userInfo:user_info
+                  deliverImmediately:YES];
+        return true;
+    } @catch (NSException *exception) {
+        (void)exception;
+        return false;
+    }
+}
+
+int32_t spaceman_mac_post_workspace_changed(const uint8_t *json, uint64_t json_len) {
+    if (!sm_is_main_thread()) {
+        return SM_ERR_MAIN_THREAD;
+    }
+    @autoreleasepool {
+        NSDictionary *user_info = sm_workspace_notification_user_info(json, json_len);
+        if (user_info == nil) {
+            return SM_ERR_INVALID;
+        }
+        NSString *name = sm_workspace_notification_name(sm_enclosing_bundle_id());
+        if (!sm_post_distributed_notification(name, user_info)) {
+            return SM_ERR_FAILED;
+        }
+        return SM_OK;
+    }
+}
+
 typedef struct SmMockSubState {
     int32_t fail_pid;
     int32_t attempts[8];
@@ -1194,4 +1302,131 @@ SM_TEST_HOOK int32_t spaceman_mac_test_event_schedule(
     out_info[10] = (uint64_t)s2.released_count;
     out_info[11] = s2.released_count > 0u ? (uint64_t)(uint32_t)s2.released[0] : 0ull;
     return SM_OK;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_workspace_notification(
+    const uint8_t *full_json,
+    uint64_t full_json_len,
+    const uint8_t *minimal_json,
+    uint64_t minimal_json_len
+) {
+    @autoreleasepool {
+        /* 1. Notification name isolates dev and unbundled binaries from live `anomaly.spaceman`. */
+        if (![sm_workspace_notification_name(@"anomaly.spaceman")
+                isEqualToString:@"anomaly.spaceman.workspace-changed"]) {
+            return 1;
+        }
+        NSString *dev_name = @"anomaly.spaceman.blood-dev.workspace-changed";
+        if (![sm_workspace_notification_name(@"anomaly.spaceman.blood-dev") isEqualToString:dev_name]
+            || ![sm_workspace_notification_name(@"") isEqualToString:dev_name]
+            || ![sm_workspace_notification_name(nil) isEqualToString:dev_name]
+            || ![sm_workspace_notification_name(@"com.example.other") isEqualToString:dev_name]) {
+            return 2;
+        }
+
+        /* 2. Rejects NULL, empty, oversized, malformed, non-object, invalid UTF-8, null, and deep. */
+        const uint8_t sample = '{';
+        if (sm_workspace_notification_user_info(NULL, 4u) != nil
+            || sm_workspace_notification_user_info(&sample, 0u) != nil
+            || sm_workspace_notification_user_info(
+                   &sample, SM_WORKSPACE_NOTIFICATION_MAX_BYTES + 1ull
+               ) != nil) {
+            return 3;
+        }
+        const char *bad_cases[] = {
+            "{not json",
+            "[]",
+            "\"hello\"",
+            "1",
+            "{\"version\":1,\"workspace\":null}",
+            "{\"version\":1,\"displays\":[{\"id\":\"main\",\"workspace\":null}]}",
+            "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":1}}}}}",
+        };
+        for (size_t i = 0u; i < sizeof(bad_cases) / sizeof(bad_cases[0]); i++) {
+            const char *raw = bad_cases[i];
+            if (sm_workspace_notification_user_info((const uint8_t *)raw, strlen(raw)) != nil) {
+                return 4 + (int32_t)i;
+            }
+        }
+        const uint8_t bad_utf8[] = { '{', '"', 'a', '"', ':', '"', 0xffu, '"', '}' };
+        if (sm_workspace_notification_user_info(bad_utf8, sizeof(bad_utf8)) != nil) {
+            return 12;
+        }
+
+        /* 3. Exact Blood-encoded full payload round-trips through binary plist and JSON. */
+        NSDictionary *full = sm_workspace_notification_user_info(full_json, full_json_len);
+        if (full == nil
+            || ![full[@"version"] isEqual:@1]
+            || ![full[@"reason"] isEqualToString:@"switch"]
+            || ![full[@"workspace"] isEqualToString:@"2"]
+            || ![full[@"display"] isEqualToString:@"main"]
+            || ![full[@"previous_workspace"] isEqualToString:@"M"]
+            || ![full[@"previous_display"] isEqualToString:@"secondary"]) {
+            return 13;
+        }
+        NSArray *displays = full[@"displays"];
+        if (![displays isKindOfClass:[NSArray class]] || displays.count != 2u
+            || ![displays[0][@"id"] isEqualToString:@"main"]
+            || ![displays[0][@"workspace"] isEqualToString:@"2"]
+            || ![displays[1][@"id"] isEqualToString:@"secondary"]
+            || ![displays[1][@"workspace"] isEqualToString:@"6"]) {
+            return 14;
+        }
+        NSError *plist_err = nil;
+        NSData *plist_data = [NSPropertyListSerialization
+            dataWithPropertyList:full
+                          format:NSPropertyListBinaryFormat_v1_0
+                         options:0
+                           error:&plist_err];
+        if (plist_data == nil || plist_err != nil) {
+            return 15;
+        }
+        id plist_back = [NSPropertyListSerialization propertyListWithData:plist_data
+                                                                  options:NSPropertyListImmutable
+                                                                   format:NULL
+                                                                    error:&plist_err];
+        if (plist_err != nil || ![plist_back isEqual:full]) {
+            return 16;
+        }
+        NSError *json_err = nil;
+        if (![NSJSONSerialization isValidJSONObject:plist_back]
+            || [NSJSONSerialization dataWithJSONObject:plist_back options:0 error:&json_err] == nil
+            || json_err != nil) {
+            return 17;
+        }
+
+        /* 4. Minimal Blood-encoded payload omits optional keys and serializes as binary plist. */
+        NSDictionary *minimal = sm_workspace_notification_user_info(minimal_json, minimal_json_len);
+        if (minimal == nil || minimal.count != 3u
+            || minimal[@"workspace"] != nil
+            || minimal[@"display"] != nil
+            || minimal[@"previous_workspace"] != nil
+            || minimal[@"previous_display"] != nil
+            || ![minimal[@"reason"] isEqualToString:@"initial"]) {
+            return 18;
+        }
+        if ([NSPropertyListSerialization dataWithPropertyList:minimal
+                                                       format:NSPropertyListBinaryFormat_v1_0
+                                                      options:0
+                                                        error:NULL] == nil) {
+            return 19;
+        }
+
+        /* 5. Entry point enforces main-thread and invalid-payload guards without posting. */
+        if (sm_is_main_thread()
+            && spaceman_mac_post_workspace_changed(NULL, 0u) != SM_ERR_INVALID) {
+            return 20;
+        }
+        __block int32_t bg_rc = SM_OK;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            bg_rc = spaceman_mac_post_workspace_changed(NULL, 0u);
+            dispatch_semaphore_signal(done);
+        });
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        if (bg_rc != SM_ERR_MAIN_THREAD) {
+            return 21;
+        }
+    }
+    return 0;
 }

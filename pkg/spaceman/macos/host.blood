@@ -50,6 +50,7 @@ pub service Host {
     fn events_stop()
     fn events_refresh_apps()
     fn events_invalidate()
+    fn post_workspace_changed(change: spaceman.runtime.WorkspaceChange) fails { Error }
 
     // Hotkeys, keyboard layout, and input taps
     fn register_hotkeys(
@@ -376,6 +377,13 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
     fn events_invalidate() {
         if !(std.os.target() is .MacOs) { return }
         MainNative.events_invalidate()
+    }
+
+    fn post_workspace_changed(change: spaceman.runtime.WorkspaceChange) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let payload = change.to_json_str()
+        let rc = MainNative.post_workspace_changed(payload)
+        if rc != SM_OK { fail error_from_status(rc, "post_workspace_changed") }
     }
 
     fn register_hotkeys(

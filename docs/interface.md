@@ -254,6 +254,13 @@ Rendered via `spaceman_mac_render_preview_png` (`mac/preview.m`, `scripts/build-
   bounded pool of up to 16 `ctl subscribe` streaming subscribers with coalesced latest-state
   writes. Direct socket subscribers must keep their write side open after `subscribe\n`;
   half-closing (`SHUT_WR`) or sending extra bytes closes the stream.
+- **Distributed workspace-change notification (`pkg/spaceman/macos/mac/events.m`):**
+  `Host.post_workspace_changed` posts a plist-safe, title-free, bundle-ID-free `WorkspaceChange` v1
+  dictionary (`<= 16 KiB`, depth `<= 4`, no `NSNull`) on `NSDistributedNotificationCenter` with
+  `deliverImmediately:YES` in the current user session only. The notification name is derived from
+  the enclosing bundle ID (`anomaly.spaceman.workspace-changed` only for `anomaly.spaceman`,
+  otherwise `anomaly.spaceman.blood-dev.workspace-changed`) so dev and unbundled runs never trigger
+  a live listener.
 
 ## Module Overview
 

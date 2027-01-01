@@ -253,6 +253,13 @@ SM_TEST_HOOK int32_t spaceman_mac_test_display_logic(
 SM_TEST_HOOK int32_t spaceman_mac_test_event_schedule(
     uint64_t *out_info, uint64_t out_info_cap
 );
+/* Pure workspace-change distributed-notification name/payload validation and binary-plist/JSON
+ * round-trip hook (`events.m`, #1076). Never posts to `NSDistributedNotificationCenter`.
+ * Returns 0 on success or a positive failing check index. */
+SM_TEST_HOOK int32_t spaceman_mac_test_workspace_notification(
+    const uint8_t *full_json, uint64_t full_json_len,
+    const uint8_t *minimal_json, uint64_t minimal_json_len
+);
 /* Pure key-modifier and secure-input app-name hook (`input.m`); zero HID/CGEventTap/IOKit IPC.
  *   mode 0: sm_carbon_modifiers((CGEventFlags)a) -> *out_val, returns SM_OK.
  *   mode 1: sm_flags_changed((u32)a, (u32)b) -> *out_val = opt_down | (cmd_up << 1)

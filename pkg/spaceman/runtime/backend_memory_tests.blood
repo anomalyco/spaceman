@@ -1988,6 +1988,7 @@ priv fn test_empty_status() -> CycleStatus {
         window_overlay: .None
         drag_outline: .None
         ghost_displays: []
+        workspace_snapshot: .None
     }
 }
 

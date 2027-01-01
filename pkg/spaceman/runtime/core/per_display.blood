@@ -569,8 +569,7 @@ priv fn move_per_display_workspace(
     let had_choice = focus_tracker_empty_choice(runtime.focus).is_some()
     note_workspace_choice(mut runtime, target_workspace, outputs, .None)
     if focus_tracker_empty_choice(runtime.focus).is_some() != had_choice {
-        let updated_visible = visible_workspaces(runtime, outputs)
-        status.menu = workspace_menu(runtime, updated_visible.view_of(), outputs)
+        refresh_status_focus(mut status, runtime, outputs)
     }
     .Some(move status)
 }
