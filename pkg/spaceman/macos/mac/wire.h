@@ -427,6 +427,15 @@ static inline uint8_t sm_read_u8_ok(SmReader *r, bool *ok) {
     return v;
 }
 
+static inline bool sm_read_bool_ok(SmReader *r, bool *ok) {
+    uint8_t v = sm_read_u8_ok(r, ok);
+    if (*ok && v > 1u) {
+        *ok = false;
+        return false;
+    }
+    return *ok && v == 1u;
+}
+
 static inline uint16_t sm_read_u16_ok(SmReader *r, bool *ok) {
     uint16_t v = 0;
     if (!*ok || !sm_read_u16(r, &v)) {

@@ -405,8 +405,6 @@ typedef struct SmSwitcherDrawState {
 /* `switcher_draw.m` functions                                               */
 /* ------------------------------------------------------------------------- */
 
-CGFloat sm_switcher_pill_scale(SmSwitcherPillLayout pill);
-CGFloat sm_switcher_pill_radius(SmSwitcherPillLayout pill);
 CGFloat sm_switcher_pill_select_radius(SmSwitcherPillLayout pill);
 CGFloat sm_switcher_pill_cell_x(SmSwitcherPillLayout pill, NSUInteger index);
 CGRect sm_switcher_pill_square(SmSwitcherPillLayout pill, NSUInteger index);
@@ -414,8 +412,6 @@ CGRect sm_switcher_pill_square(SmSwitcherPillLayout pill, NSUInteger index);
 NSInteger sm_switcher_selected_app_index(
     SmSwitcherModel *model, BOOL hasSelected, SmSwitcherSelection selected
 );
-NSString *sm_switcher_app_display_name(NSString *bundleId);
-NSString *sm_switcher_drag_label(SmSwitcherModel *model, SmSwitcherDragState *drag);
 SmSwitcherTileBox *sm_switcher_hero_chip(
     SmSwitcherCardLayout *card, BOOL hasSelected, SmSwitcherSelection selected
 );

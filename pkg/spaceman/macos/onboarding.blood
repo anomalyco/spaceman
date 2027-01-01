@@ -328,6 +328,13 @@ priv fn onboarding_screen_to_wire(screen: spaceman.OnboardingPlan.Screen) -> u8 
     }
 }
 
+priv fn onboarding_conflict_is_encodable(conflict: OnboardingWindow.Conflict) -> bool {
+    match conflict {
+        .StageManager | .EdgeTiling => true
+        .WindowManager { pid, bundle_id: _, name } => pid > 1i32 && !name.is_empty()
+    }
+}
+
 priv fn onboarding_write_conflict(mut out: Vec<u8>, conflict: OnboardingWindow.Conflict) {
     match conflict {
         .StageManager => {
@@ -344,7 +351,7 @@ priv fn onboarding_write_conflict(mut out: Vec<u8>, conflict: OnboardingWindow.C
         }
         .WindowManager { pid, bundle_id, name } => {
             wire_write_u8(mut out, ONBOARDING_CONFLICT_WINDOW_MANAGER)
-            wire_write_i32(mut out, if pid < 0i32 { 0i32 } else { pid })
+            wire_write_i32(mut out, pid)
             wire_write_str(mut out, bundle_id)
             wire_write_str(mut out, name)
         }
@@ -411,10 +418,25 @@ priv fn onboarding_write_snapshot(
     wire_write_str(mut out, snapshot.permission_waiting_hint)
     wire_write_optional_str(mut out, snapshot.undo_notice)
 
-    let conflict_count = std.num.min(snapshot.conflicts.len(), ONBOARDING_MAX_CONFLICTS)
+    let conflict_count: u64 = 0u64
+    for i in 0..snapshot.conflicts.len() {
+        if conflict_count >= ONBOARDING_MAX_CONFLICTS {
+            break
+        }
+        if onboarding_conflict_is_encodable(snapshot.conflicts[i]) {
+            conflict_count = conflict_count + 1u64
+        }
+    }
     wire_write_u16(mut out, conflict_count.to_u16())
-    for i in 0..conflict_count {
-        onboarding_write_conflict(mut out, snapshot.conflicts[i])
+    let written_conflicts: u64 = 0u64
+    for i in 0..snapshot.conflicts.len() {
+        if written_conflicts >= conflict_count {
+            break
+        }
+        if onboarding_conflict_is_encodable(snapshot.conflicts[i]) {
+            onboarding_write_conflict(mut out, snapshot.conflicts[i])
+            written_conflicts = written_conflicts + 1u64
+        }
     }
 
     let workspace_count = std.num.min(snapshot.workspaces.len(), ONBOARDING_MAX_WORKSPACES)
@@ -513,16 +535,16 @@ priv fn onboarding_decode_conflicts(
     if flags > ONBOARDING_CONFLICT_FLAG_ALL {
         fail Error.wire("invalid onboarding conflict flags $flags")
     }
-    let count = wire_read_u16(data, mut cursor)?.to_u64()
-    if count > ONBOARDING_MAX_CONFLICTS {
-        fail Error.wire("onboarding conflict count $count exceeds cap")
-    }
     let found: Vec<OnboardingWindow.Conflict> = []
     if (flags & ONBOARDING_CONFLICT_FLAG_STAGE_MANAGER) != 0u8 {
         found.push(.StageManager)
     }
     if (flags & ONBOARDING_CONFLICT_FLAG_EDGE_TILING) != 0u8 {
         found.push(.EdgeTiling)
+    }
+    let count = wire_read_u16(data, mut cursor)?.to_u64()
+    if count > ONBOARDING_MAX_CONFLICTS - found.len() {
+        fail Error.wire("onboarding conflict count $count exceeds cap")
     }
     for _ in 0..count {
         let pid = wire_read_i32(data, mut cursor)?
@@ -563,7 +585,7 @@ priv fn onboarding_read_conflict(
         }
         .EdgeTiling
     } else if kind == ONBOARDING_CONFLICT_WINDOW_MANAGER {
-        if pid < 0i32 || name.is_empty() {
+        if pid <= 1i32 || name.is_empty() {
             fail Error.wire("invalid window manager conflict action")
         }
         .WindowManager { pid, bundle_id, name }

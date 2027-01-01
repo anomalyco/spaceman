@@ -62,6 +62,32 @@ BOOL sm_appearance_is_dark(NSAppearance *appearance) {
     return match == nil || [match isEqualToString:NSAppearanceNameDarkAqua];
 }
 
+NSDictionary<NSString *, id<CAAction>> *sm_overlay_no_actions(void) {
+    static NSDictionary<NSString *, id<CAAction>> *actions = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        id none = NSNull.null;
+        actions = @{
+            @"position": none,
+            @"bounds": none,
+            @"frame": none,
+            @"transform": none,
+            @"opacity": none,
+            @"hidden": none,
+            @"cornerRadius": none,
+            @"backgroundColor": none,
+            @"borderColor": none,
+            @"borderWidth": none,
+            @"colors": none,
+            @"contents": none,
+            @"contentsCenter": none,
+            @"contentsScale": none,
+            @"path": none,
+        };
+    });
+    return actions;
+}
+
 /* Retained solely for `hud.m`; other overlays use `sm_overlay_screen_watch_update` (#1007). */
 void sm_overlay_disconnect_watch_update(NSTimer * __strong *timer_slot, BOOL active, void (^on_check)(void)) {
     if (timer_slot == NULL) {

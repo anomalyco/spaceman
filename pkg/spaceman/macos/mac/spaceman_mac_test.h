@@ -84,7 +84,8 @@ SM_TEST_HOOK int32_t spaceman_mac_test_settings_decode(
  *   bit  2:    drifted
  *   bit  3:    arrived_short
  *   bits 4..7: frame_outcome (SM_OUTCOME_*)
- *   bit  8:    position_matches(actual, target) */
+ *   bit  8:    position_matches(actual, target)
+ *   bit  9:    parked_at(actual, target) (SM_FRAME_MODE_PARKED, tolerance 64) */
 SM_TEST_HOOK uint32_t spaceman_mac_test_frame_logic(
     const SmRect *before, const SmRect *target, const SmRect *actual,
     const SmRect *output, int32_t tolerance, uint8_t flags
@@ -407,6 +408,259 @@ SM_TEST_HOOK int32_t spaceman_mac_test_command_tab_key(
 SM_TEST_HOOK int32_t spaceman_mac_test_command_tab_marker(
     const uint8_t *json, uint64_t json_len,
     uint32_t *out_agent_pid, uint32_t *out_watchdog_pid
+);
+/* Pure SM_WIRE_STATUS_ITEM decode hook (`status_item.m`; zero NSStatusItem, windows, or NSApp).
+ * Requires out_cap >= 9 when out_counts != NULL. On SM_OK writes:
+ *   [0]=flags (bit 0=visible, 1=automatic, 2=hudEnabled, 3=trusted,
+ *              4=has statusLine, 5=has secureInputLine, 6=has updateVersion),
+ *   [1]=loginStatus, [2]=effective contentKind (PAUSED when !automatic),
+ *   [3]=numbers, [4]=layouts, [5]=total_tiles,
+ *   [6]=sections (0 when !automatic), [7]=total_rows, [8]=total_pids.
+ * Returns SM_ERR_INVALID on malformed, truncated, invalid-UTF-8, non-0/1 bool,
+ * over-cap, or trailing bytes, and SM_ERR_BUFFER_TOO_SMALL when out_cap < 9. */
+SM_TEST_HOOK int32_t spaceman_mac_test_status_decode(
+    const uint8_t *payload, uint64_t payload_len,
+    uint32_t *out_counts, uint64_t out_cap
+);
+/* Pure SM_WIRE_SWITCHER decode hook (`switcher.m`; zero windows, zero NSApp).
+ * Requires out_cap >= 8 when out_counts != NULL. On SM_OK writes:
+ *   [0]=op, [1]=flags (bit 0=reduceMotion, 1=currentOnly, 2=inDesks,
+ *                      3=hasSelected, 4=has previewDrag),
+ *   [2]=apps, [3]=total_app_windows, [4]=displays,
+ *   [5]=total_workspaces, [6]=total_tiles, [7]=total_floating.
+ * Returns SM_ERR_INVALID on malformed, truncated, over-cap, or trailing bytes,
+ * and SM_ERR_BUFFER_TOO_SMALL when out_cap < 8. */
+SM_TEST_HOOK int32_t spaceman_mac_test_switcher_decode(
+    const uint8_t *payload, uint64_t payload_len,
+    uint32_t *out_counts, uint64_t out_cap
+);
+/* Pure Desk Switcher layout, stage-fit, and transform-inversion hook (`switcher.m`;
+ * zero windows, zero NSApp). Checks FullscreenDeck chip bounds/hit-testing for
+ * 2/4/10/32 tiles in landscape and portrait, 3x36 and 8x36 multi-display stage fit
+ * below 0.4, and mid-spring viewRectFromStageRect <-> stagePointFromViewPoint round-trip.
+ * Returns 0 on success or a positive failing check index (1..8). */
+SM_TEST_HOOK int32_t spaceman_mac_test_switcher_layout(void);
+/* Pure SM_WIRE_ONBOARDING decode hook (`onboarding.m`; zero windows, zero NSApp).
+ * Requires out_cap >= 8 when out_counts != NULL. On SM_OK writes:
+ *   [0]=op, [1]=step, [2]=conflicts, [3]=workspaces, [4]=total_tiles,
+ *   [5]=floating, [6]=prompt_keycaps,
+ *   [7]=flags0 | (flags1 << 8) | (accessibility << 16) | (loginStatus << 24).
+ * Returns SM_ERR_INVALID on malformed, truncated, over-cap, or trailing bytes,
+ * and SM_ERR_BUFFER_TOO_SMALL when out_cap < 8. */
+SM_TEST_HOOK int32_t spaceman_mac_test_onboarding_decode(
+    const uint8_t *payload, uint64_t payload_len,
+    uint32_t *out_counts, uint64_t out_cap
+);
+/* Pure onboarding conflict parity hook (`onboarding.m`; zero CFPreferences/NSWorkspace/NSApp).
+ * Little-endian payloads (no SMW1 header, no trailing bytes; `str` = u32 len + UTF-8,
+ * `opt_str` = u8 tag 0/1 + str). Does not use the TLS pending slot; sets *out_len on
+ * SM_OK and SM_ERR_BUFFER_TOO_SMALL.
+ *   mode 0: empty payload -> u32 count, count x { str bundle_id, str name } (kSmKnownWms).
+ *   mode 1: opt_str bundle_id, opt_str executable -> opt_str matched_name.
+ *   mode 2: u8 kind (0..2), str name -> str label, str action_label.
+ *   mode 3: i64 macos_major, u8 stage (0=unset,1=false,2=true), u8 edge[3] (0..2)
+ *           -> u8 flags (bit 0=stage_manager, bit 1=edge_tiling), i64 since_major (9 bytes).
+ *   mode 4: str a, str b -> u8 order (0=less, 1=equal, 2=greater) via UTF-8 byte order. */
+SM_TEST_HOOK int32_t spaceman_mac_test_onboarding_conflicts(
+    uint8_t mode,
+    const uint8_t *payload, uint64_t payload_len,
+    uint8_t *out, uint64_t out_cap,
+    uint64_t *out_len
+);
+/* Pure onboarding Try-it stage parity hook (`onboarding_stage.m`; zero windows, zero NSApp).
+ * Does not use the TLS pending slot; sets *out_len on SM_OK and SM_ERR_BUFFER_TOO_SMALL.
+ *   mode 0: a=desk.mode (0..2), b=desk.focus (0..1)
+ *           -> 2 x { f64 x, f64 y, f64 w, f64 h, u8 pose } (66 LE bytes; 0=Tiled,1=Lifted,2=Behind).
+ *   mode 1: a=workspace (0..1), b=slot (0..1) -> raw UTF-8 bundle ID (no length prefix). */
+SM_TEST_HOOK int32_t spaceman_mac_test_onboarding_stage(
+    uint8_t mode, uint8_t a, uint8_t b,
+    uint8_t *out, uint64_t out_cap,
+    uint64_t *out_len
+);
+/* Pure `sm_restore_command_tab_with` hook (`input.m`; zero SkyLight IPC, zero globals).
+ * `fail_mask`: bit 0 = hotkey 1 fails with `fail_code_1` (must be non-zero),
+ *   bit 1 = hotkey 2 fails with `fail_code_2` (must be non-zero),
+ *   bit 2 = simulate missing SkyLight (calls `sm_restore_command_tab_with(NULL, NULL, ...)`).
+ *   Bits 3..7 must be 0.
+ * `readback_mask`: bit 0 = hotkey 1 reads back enabled, bit 1 = hotkey 2 reads back enabled.
+ *   Bits 2..7 must be 0.
+ * Writes `*out_call_mask`: bit 0 = set(1,true), bit 1 = set(2,true), bit 2 = is(1), bit 3 = is(2).
+ * Returns `SM_OK`, `SM_RESTORE_READBACK_OFF`, `SM_ERR_UNAVAILABLE`, `SM_ERR_FAILED`, or
+ * `SM_ERR_INVALID`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_restore_command_tab(
+    uint8_t fail_mask,
+    int32_t fail_code_1,
+    int32_t fail_code_2,
+    uint8_t readback_mask,
+    uint8_t *out_call_mask,
+    uint32_t *out_hotkey,
+    int32_t *out_cg_error
+);
+/* Pure `sm_write_key_table` + `sm_utf16_one_scalar` hook (`input.m`; zero TIS/UCKeyTranslate IPC,
+ * does not use the TLS pending slot). Little-endian payload (no SMW1 header, no trailing bytes):
+ *   u32 held_state, u32 entry_count (<= 1024),
+ *   entry_count x { u16 key_code (< 128), u32 modifier_state,
+ *     u8 flags (bit 0 = fail no-dead call, bit 1 = fail dead-state probe; bits 2..7 = 0),
+ *     u32 dead_state, u8 utf16_len (0..16), u16[utf16_len] utf16 }.
+ * First matching `(key_code, modifier_state)` wins; unmatched pairs emit no scalar.
+ * Writes `u16 count, count x { u16 key_code, u8 flags, u32 scalar }` into `out` and sets
+ * `*out_len` on `SM_OK` and `SM_ERR_BUFFER_TOO_SMALL`. Returns `SM_ERR_FAILED` when translation
+ * fails (including lone UTF-16 surrogates) or `SM_ERR_INVALID` on malformed input. */
+SM_TEST_HOOK int32_t spaceman_mac_test_write_key_table(
+    const uint8_t *payload,
+    uint64_t payload_len,
+    uint8_t *out,
+    uint64_t out_cap,
+    uint64_t *out_len
+);
+/* Pure `sm_ct_resolve_char_key` hook (`command_tab.m`; zero TIS IPC, does not use TLS slot).
+ * Little-endian payload (no SMW1 header, no trailing bytes):
+ *   u32 primary_count (<= 512), primary_count x { u16 key_code, u8 flags, u32 scalar },
+ *   u32 ascii_count (<= 512),   ascii_count   x { u16 key_code, u8 flags, u32 scalar },
+ *   u32 query_count (<= 256),   query_count   x u32 scalar.
+ * `flags` allows only `SM_KEY_FLAG_SHIFT` (bit 0) and `SM_KEY_FLAG_DEAD` (bit 1).
+ * Writes `query_count` LE `u16` key codes (`0xFFFF` when unresolved) into `out` and sets
+ * `*out_len = query_count * 2` on `SM_OK` and `SM_ERR_BUFFER_TOO_SMALL`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_command_tab_resolve_keys(
+    const uint8_t *payload,
+    uint64_t payload_len,
+    uint8_t *out,
+    uint64_t out_cap,
+    uint64_t *out_len
+);
+/* Pure `SmTouchFilter` sequence hook (`swipes.m`; parity with `TouchFilter`).
+ * LE payload (no header, no trailing bytes): u32 op_count, then ops by `u8 tag`:
+ *   0: reset()
+ *   1: accept(f64 at, u8 count (0..16), u8 began, u8 lifted (0/1), f64 stale_limit,
+ *             u8 id_count (0..16), u64[id_count] ids) -> writes 0=skip, 1=accept, 2=restart
+ *   2: are_all_new(u8 id_count (0..16), u64[id_count] ids) -> writes 0/1
+ * Returns bytes written (>= 0), or negative `SM_ERR_*`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_touch_filter(
+    const uint8_t *payload, uint64_t payload_len,
+    uint8_t *out, uint64_t out_cap
+);
+/* Pure `SmFireTracker` sequence hook (`swipes.m`; parity with `Swipe.Tracker`).
+ * LE payload (no header, no trailing bytes): f64 initial_threshold (finite, > 0), u32 op_count,
+ * then ops by `u8 tag`:
+ *   0: reset()
+ *   1: set_threshold(f64 threshold) (finite, > 0)
+ *   2: hold(f64 at)
+ *   3: frame(f64 at, u8 count (0..16), count x { f64 x, f64 y }) -> writes 0, 3, or 4
+ * Returns bytes written (>= 0), or negative `SM_ERR_*`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_fire_tracker(
+    const uint8_t *payload, uint64_t payload_len,
+    uint8_t *out, uint64_t out_cap
+);
+/* Pure `SmSpaceSlide` sequence hook (`swipes.m`; parity with `SpaceSlide`).
+ * LE payload (no header, no trailing bytes): u32 op_count, then ops by `u8 tag`:
+ *   0: reset()
+ *   1: frame(u8 count (0..16), count x { f64 x, f64 y }) -> writes 0/1
+ * Returns bytes written (>= 0), or negative `SM_ERR_*`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_space_slide(
+    const uint8_t *payload, uint64_t payload_len,
+    uint8_t *out, uint64_t out_cap
+);
+/* Pure `SmScrubTracker` sequence hook (`swipes.m`; parity with `ScrubTracker`).
+ * LE payload (no header, no trailing bytes): u8 initial_fingers (3 or 4), u32 op_count,
+ * then ops by `u8 tag`:
+ *   0: reset()
+ *   1: cancel()
+ *   2: hold(f64 at)
+ *   3: set_fingers(u8 fingers) (3 or 4; resets tracker only when changed)
+ *   4: frame(f64 at, u8 lifted (0/1), u8 count (0..16), count x { f64 x, f64 y })
+ *      -> writes bitmask: bit 0 = active, bit 1 = released, bit 2 = cancelled
+ *   5: is_active() -> writes 0/1
+ * Returns bytes written (>= 0), or negative `SM_ERR_*`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_scrub_tracker(
+    const uint8_t *payload, uint64_t payload_len,
+    uint8_t *out, uint64_t out_cap
+);
+/* Event-ring and TLS sensitive pending-buffer hook (`runtime.m`; zero windows, zero NSApp).
+ * Snapshots and restores `g_ring_*` under `g_ring_mutex` (calling `sm_event_push_locked` so
+ * normal/priority pushes do not call `sm_wake_main`, plus `sm_event_push` for the oversized
+ * and NULL-payload rejections) and checks: normal fill + fast-path FIFO eviction, 32 KiB
+ * priority reserve (normal blocked when priority fills normal limit; priority overflow when
+ * full), wrapped-head slow-path compaction, oversized-event `g_ring_dropped`, and `memset_s`
+ * zeroing of the calling thread's TLS sensitive pending buffer on `copy_pending`,
+ * `discard_pending`, `sm_pending_begin` overwrite, and direct-fit `sm_pending_finish`.
+ * Returns 0 on success or a positive failing check index (1..27). */
+SM_TEST_HOOK int32_t spaceman_mac_test_runtime_ring_and_pending(void);
+/* Pure SM_WIRE_WINDOW_OVERLAY decode hook (`window_overlay.m`; zero windows, zero NSApp).
+ * Requires out_cap >= 6 when out_counts != NULL. On SM_OK writes:
+ *   [0]=op, [1]=reduced (0/1), [2]=displays, [3]=total_workspaces,
+ *   [4]=total_apps, [5]=total_windows.
+ * Returns SM_ERR_INVALID on malformed, truncated, over-cap, invalid-UTF-8, or trailing bytes,
+ * and SM_ERR_BUFFER_TOO_SMALL when out_cap < 6. */
+SM_TEST_HOOK int32_t spaceman_mac_test_wo_decode(
+    const uint8_t *payload, uint64_t payload_len,
+    uint32_t *out_counts, uint64_t out_cap
+);
+/* Pure Window Overlay card-plan and placement hook (`window_overlay.m`; zero windows, zero NSApp).
+ * Checks wide single-row, narrow wrapping, floating-mode, multi-display grouping, centered/clamped/
+ * secondary-display placement, overlapping-cover shift, full-cover clamp, and WO_MAX_COVERS cap.
+ * Returns 0 on success or a positive failing check index (1..8). */
+SM_TEST_HOOK int32_t spaceman_mac_test_wo_layout(void);
+/* Pure SM_WIRE_SETTINGS lossless round-trip decode hook (`settings.m`; zero windows, zero NSApp).
+ * Decodes via `sm_settings_decode` and re-serializes every decoded `SmSettingsModel` scalar, flag,
+ * enum, bool, string, and nested collection/activity field back into canonical SM_WIRE_SETTINGS
+ * bytes (including the SMW1 header). Sets *out_len on SM_OK and SM_ERR_BUFFER_TOO_SMALL. */
+SM_TEST_HOOK int32_t spaceman_mac_test_settings_decode_fields(
+    const uint8_t *payload, uint64_t payload_len,
+    uint8_t *out, uint64_t out_cap,
+    uint64_t *out_len
+);
+/* Pure SM_EVENT_SETTINGS_ACTION emitter hook (`settings.m`; never pushes to the live event ring).
+ * Invokes the shared `sm_settings_build_*` helpers for `cmd` (1..42) using LE `args` (no header,
+ * no trailing bytes), or `cmd == 255` (empty `args`) to probe unpaired UTF-16 surrogate rejection
+ * (returns SM_ERR_FAILED). Enforces `1 <= len <= SM_EVENT_MAX_PAYLOAD` (else SM_ERR_FAILED).
+ * Sets *out_len on SM_OK and SM_ERR_BUFFER_TOO_SMALL. */
+SM_TEST_HOOK int32_t spaceman_mac_test_settings_emit_action(
+    uint8_t cmd,
+    const uint8_t *args, uint64_t args_len,
+    uint8_t *out, uint64_t out_cap,
+    uint64_t *out_len
+);
+/* Pure Settings search-ranking hook (`settings.m`; zero windows, zero NSApp).
+ * LE payload (no header, no trailing bytes):
+ *   str query, u16 lab_count (<= SM_SETTINGS_MAX_LABS),
+ *   lab_count x { str key, str slug, str group, str title, str subtitle }.
+ * Writes LE output: u32 count, count x { u8 pane, str slug, str title }.
+ * Sets *out_len on SM_OK and SM_ERR_BUFFER_TOO_SMALL. */
+SM_TEST_HOOK int32_t spaceman_mac_test_settings_search(
+    const uint8_t *payload, uint64_t payload_len,
+    uint8_t *out, uint64_t out_cap,
+    uint64_t *out_len
+);
+/* Pure Settings rules helper hook (`settings/rules.m`; zero windows, never pushes to live ring).
+ * LE payload (no header, no trailing bytes); `rule` =
+ *   u32 index, opt_str bundle_id, opt_str exact_title, opt_str title_contains, u8 action, u8 ws.
+ *   mode 0 (duplicate): u16 count (<= SM_SETTINGS_MAX_RULES), count x rule,
+ *     u8 has_editing (0/1), [u32 editing_index], opt_str bundle_id, str value.
+ *     Returns 1 (duplicate) or 0 (not duplicate); *out_len = 0.
+ *   mode 1 (commit_filter): u64 revision, u8 has_rule (0/1), [rule], str value.
+ *     Returns 0 (no-op, *out_len = 0) or 1 (writes UPDATE_RULE payload to `out`).
+ *   mode 2 (add_filtered): str bundle_id, str value, u8 action, u8 workspace.
+ *     Returns 0 (rejected empty bundle_id, *out_len = 0) or 1 (writes ADD_RULE payload to `out`).
+ * Returns negative SM_ERR_* on invalid input, SM_ERR_BUFFER_TOO_SMALL (with *out_len set), or
+ * SM_ERR_FAILED on OOM / payload > SM_EVENT_MAX_PAYLOAD. */
+SM_TEST_HOOK int32_t spaceman_mac_test_settings_rules(
+    uint8_t mode,
+    const uint8_t *payload, uint64_t payload_len,
+    uint8_t *out, uint64_t out_cap,
+    uint64_t *out_len
+);
+/* Pure Settings shortcut-modifier parser hook (`settings/rules.m`).
+ * Returns SM_ERR_INVALID on NULL non-empty or invalid UTF-8; otherwise packed bits:
+ *   bit 0=control, bit 1=option, bit 2=shift, bit 3=command, bit 4=unknown,
+ *   bits 5..7=(choice + 1) where 0=custom(-1), 1=alt(0), 2=ctrl+alt(1), 3=ctrl+alt+cmd(2). */
+SM_TEST_HOOK int32_t spaceman_mac_test_settings_parse_modifier(
+    const uint8_t *utf8, uint64_t len
+);
+/* Pure Settings slider-snap hook (`settings/controls.m`).
+ * `format`: 0 = SmSettingsSliderPoints, 1 = SmSettingsSliderPointsOrOff (other -> 0).
+ * Returns the snapped int32_t value from `sm_slider_snap`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_settings_slider_snap(
+    double raw, int32_t min_value, int32_t max_value, int32_t step, uint8_t format
 );
 
 #ifdef __cplusplus

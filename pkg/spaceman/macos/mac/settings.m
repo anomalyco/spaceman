@@ -101,11 +101,7 @@ static bool g_sm_settings_preview_emit_suppressed = false;
 /* ------------------------------------------------------------------------- */
 
 static BOOL sm_settings_read_bool(SmReader *r, bool *ok) {
-    uint8_t v = sm_read_u8_ok(r, ok);
-    if (v > 1u) {
-        *ok = false;
-    }
-    return v == 1u;
+    return sm_read_bool_ok(r, ok) ? YES : NO;
 }
 
 static uint8_t sm_settings_read_ws(SmReader *r, bool *ok) {
@@ -261,9 +257,19 @@ static SmSettingsModel *sm_settings_decode(const uint8_t *payload, size_t len) {
 
     uint16_t wsCount = sm_settings_read_count(&r, &ok, (uint16_t)SM_SETTINGS_MAX_WORKSPACES);
     NSMutableArray<SmSettingsWorkspace *> *workspaces = [[NSMutableArray alloc] initWithCapacity:wsCount];
+    bool seen_ws[SM_WORKSPACE_MAX + 1u];
+    memset(seen_ws, 0, sizeof(seen_ws));
     for (uint16_t i = 0; ok && i < wsCount; i++) {
         SmSettingsWorkspace *ws = [[SmSettingsWorkspace alloc] init];
-        ws.raw = sm_settings_read_ws(&r, &ok);
+        uint8_t raw = sm_settings_read_ws(&r, &ok);
+        ws.raw = raw;
+        if (ok && raw <= SM_WORKSPACE_MAX) {
+            if (seen_ws[raw]) {
+                ok = false;
+            } else {
+                seen_ws[raw] = true;
+            }
+        }
         ws.label = sm_read_nsstring_ok(&r, &ok);
         ws.isNamed = sm_settings_read_bool(&r, &ok);
         ws.isActive = sm_settings_read_bool(&r, &ok);
@@ -283,9 +289,18 @@ static SmSettingsModel *sm_settings_decode(const uint8_t *payload, size_t len) {
 
     uint16_t ruleCount = sm_settings_read_count(&r, &ok, (uint16_t)SM_SETTINGS_MAX_RULES);
     NSMutableArray<SmSettingsRule *> *rules = [[NSMutableArray alloc] initWithCapacity:ruleCount];
+    NSMutableSet<NSNumber *> *seenRules = [[NSMutableSet alloc] initWithCapacity:ruleCount];
     for (uint16_t i = 0; ok && i < ruleCount; i++) {
         SmSettingsRule *rule = [[SmSettingsRule alloc] init];
         rule.index = sm_read_u32_ok(&r, &ok);
+        if (ok) {
+            NSNumber *key = @(rule.index);
+            if ([seenRules containsObject:key]) {
+                ok = false;
+            } else {
+                [seenRules addObject:key];
+            }
+        }
         rule.bundleId = sm_read_opt_nsstring_ok(&r, &ok);
         rule.exactTitle = sm_read_opt_nsstring_ok(&r, &ok);
         rule.titleContains = sm_read_opt_nsstring_ok(&r, &ok);
@@ -448,6 +463,87 @@ void sm_settings_buf_put_opt_nsstring(SmBuf *b, NSString *s) {
     sm_settings_buf_put_nsstring(b, s);
 }
 
+void sm_settings_build_u8(SmBuf *b, uint8_t cmd, uint8_t value) {
+    sm_settings_buf_begin(b, cmd);
+    sm_buf_put_u8(b, value);
+}
+
+void sm_settings_build_str(SmBuf *b, uint8_t cmd, NSString *value) {
+    sm_settings_buf_begin(b, cmd);
+    sm_settings_buf_put_nsstring(b, value);
+}
+
+void sm_settings_build_u8_str(SmBuf *b, uint8_t cmd, uint8_t tag, NSString *value) {
+    sm_settings_buf_begin(b, cmd);
+    sm_buf_put_u8(b, tag);
+    sm_settings_buf_put_nsstring(b, value);
+}
+
+void sm_settings_build_str_u8(SmBuf *b, uint8_t cmd, NSString *value, uint8_t tag) {
+    sm_settings_buf_begin(b, cmd);
+    sm_settings_buf_put_nsstring(b, value);
+    sm_buf_put_u8(b, tag);
+}
+
+void sm_settings_build_toggle_ws_launch(SmBuf *b, uint8_t ws, NSString *bundle_id) {
+    sm_settings_buf_begin(b, (uint8_t)SM_SETTINGS_CMD_TOGGLE_WS_LAUNCH);
+    sm_buf_put_u8(b, ws);
+    sm_settings_buf_put_opt_nsstring(b, bundle_id);
+}
+
+void sm_settings_build_spacing(
+    SmBuf *b, int32_t inner, int32_t top, int32_t bottom, int32_t left, int32_t right,
+    int32_t max_w, int32_t max_h
+) {
+    sm_settings_buf_begin(b, (uint8_t)SM_SETTINGS_CMD_SET_SPACING);
+    sm_buf_put_i32(b, inner);
+    sm_buf_put_i32(b, top);
+    sm_buf_put_i32(b, bottom);
+    sm_buf_put_i32(b, left);
+    sm_buf_put_i32(b, right);
+    sm_buf_put_i32(b, max_w);
+    sm_buf_put_i32(b, max_h);
+}
+
+void sm_settings_build_record_shortcut(
+    SmBuf *b, NSString *command, uint16_t key_code, uint8_t mods, NSString *chars
+) {
+    sm_settings_buf_begin(b, (uint8_t)SM_SETTINGS_CMD_RECORD_SHORTCUT);
+    sm_settings_buf_put_nsstring(b, command);
+    sm_buf_put_u16(b, key_code);
+    sm_buf_put_u8(b, (uint8_t)(mods & SM_SETTINGS_MOD_ALL));
+    sm_settings_buf_put_nsstring(b, chars != nil ? chars : @"");
+}
+
+void sm_settings_build_add_rule(
+    SmBuf *b, NSString *bundle, NSString *title_contains, uint8_t action, uint8_t ws
+) {
+    sm_settings_buf_begin(b, (uint8_t)SM_SETTINGS_CMD_ADD_RULE);
+    sm_settings_buf_put_nsstring(b, bundle);
+    sm_settings_buf_put_opt_nsstring(b, title_contains);
+    sm_buf_put_u8(b, action);
+    sm_buf_put_u8(b, action == SM_SETTINGS_RULE_ROUTE ? ws : 0u);
+}
+
+void sm_settings_build_update_rule(
+    SmBuf *b, uint32_t index, uint64_t revision, NSString *title_contains,
+    uint8_t action, uint8_t ws, uint8_t keep_title
+) {
+    sm_settings_buf_begin(b, (uint8_t)SM_SETTINGS_CMD_UPDATE_RULE);
+    sm_buf_put_u32(b, index);
+    sm_buf_put_u64(b, revision);
+    sm_settings_buf_put_opt_nsstring(b, title_contains);
+    sm_buf_put_u8(b, action);
+    sm_buf_put_u8(b, action == SM_SETTINGS_RULE_ROUTE ? ws : 0u);
+    sm_buf_put_u8(b, keep_title);
+}
+
+void sm_settings_build_remove_rule(SmBuf *b, uint32_t index, uint64_t revision) {
+    sm_settings_buf_begin(b, (uint8_t)SM_SETTINGS_CMD_REMOVE_RULE);
+    sm_buf_put_u32(b, index);
+    sm_buf_put_u64(b, revision);
+}
+
 bool sm_settings_buf_send(SmBuf *b) {
     bool sent = false;
     if (g_sm_settings_preview_emit_suppressed) {
@@ -469,9 +565,381 @@ bool sm_settings_emit(uint8_t cmd) {
 
 bool sm_settings_emit_u8(uint8_t cmd, uint8_t value) {
     SmBuf b;
-    sm_settings_buf_begin(&b, cmd);
-    sm_buf_put_u8(&b, value);
+    sm_settings_build_u8(&b, cmd, value);
     return sm_settings_buf_send(&b);
+}
+
+static int32_t sm_settings_test_copy_buf(
+    SmBuf *b, bool enforce_event_limit, uint8_t *out, uint64_t out_cap, uint64_t *out_len
+) {
+    if (b->oom || (enforce_event_limit && (b->len == 0u || b->len > SM_EVENT_MAX_PAYLOAD))) {
+        sm_buf_free(b);
+        return SM_ERR_FAILED;
+    }
+    if (out_len != NULL) {
+        *out_len = (uint64_t)b->len;
+    }
+    if (b->len > 0u && (out == NULL || out_cap < (uint64_t)b->len)) {
+        sm_buf_free(b);
+        return SM_ERR_BUFFER_TOO_SMALL;
+    }
+    if (b->data != NULL && b->len > 0u) {
+        memcpy(out, b->data, b->len);
+    }
+    sm_buf_free(b);
+    return SM_OK;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_settings_decode_fields(
+    const uint8_t *payload, uint64_t payload_len,
+    uint8_t *out, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    if (payload == NULL && payload_len > 0u) {
+        return SM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        SmSettingsModel *m = sm_settings_decode(payload, (size_t)payload_len);
+        if (m == nil) {
+            return SM_ERR_INVALID;
+        }
+        SmBuf b;
+        sm_buf_init(&b, false);
+        sm_buf_put_header(&b, (uint16_t)SM_WIRE_SETTINGS);
+        sm_buf_put_u8(&b, m.op);
+        if (m.op == SM_SETTINGS_OP_CLOSE) {
+            return sm_settings_test_copy_buf(&b, false, out, out_cap, out_len);
+        }
+        sm_buf_put_u8(&b, m.pane);
+        sm_buf_put_u8(&b, m.appearance);
+        sm_buf_put_u8(&b, m.flags0);
+        sm_buf_put_u8(&b, m.flags1);
+        sm_buf_put_u8(&b, m.previewOverlay);
+        sm_settings_buf_put_opt_nsstring(&b, m.highlightSlug);
+        sm_settings_buf_put_nsstring(&b, m.version);
+        sm_settings_buf_put_nsstring(&b, m.configPath);
+        sm_settings_buf_put_nsstring(&b, m.configDisplayPath);
+        sm_settings_buf_put_nsstring(&b, m.journalDisplayPath);
+        sm_settings_buf_put_nsstring(&b, m.permissionListName);
+        sm_buf_put_u8(&b, m.errorKind);
+        sm_settings_buf_put_opt_nsstring(&b, m.errorBanner);
+        sm_buf_put_u8(&b, m.loginStatus);
+        sm_settings_buf_put_opt_nsstring(&b, m.loginError);
+        sm_buf_put_u8(&b, m.hudStyle);
+        sm_buf_put_u8(&b, m.hudPosition);
+        sm_buf_put_u8(&b, m.menuBarIcon);
+        sm_buf_put_u8(&b, m.mouseFollows);
+        sm_buf_put_u8(&b, m.layoutMode);
+        sm_buf_put_u8(&b, m.swipeFingers);
+        sm_buf_put_u8(&b, m.swipeThreshold);
+        sm_buf_put_u8(&b, m.updateStatus);
+        sm_buf_put_u8(&b, m.updateChannel);
+        sm_buf_put_u8(&b, m.stampedChannel);
+        sm_settings_buf_put_opt_nsstring(&b, m.updateVersion);
+        sm_settings_buf_put_opt_nsstring(&b, m.updateDetail);
+        if (m.updateStatus == SM_SETTINGS_UPDATE_SWITCH) {
+            sm_settings_buf_put_opt_nsstring(&b, m.updateSwitchSha256);
+        }
+        sm_buf_put_i32(&b, m.gapInner);
+        sm_buf_put_i32(&b, m.gapTop);
+        sm_buf_put_i32(&b, m.gapBottom);
+        sm_buf_put_i32(&b, m.gapLeft);
+        sm_buf_put_i32(&b, m.gapRight);
+        sm_buf_put_i32(&b, m.maxWidth);
+        sm_buf_put_i32(&b, m.maxHeight);
+        sm_buf_put_u64(&b, m.rulesRevision);
+        sm_settings_buf_put_nsstring(&b, m.shortcutModifier);
+        sm_buf_put_u8(&b, m.shortcutOptionKey);
+        sm_settings_buf_put_opt_nsstring(&b, m.runningModifier);
+        sm_settings_buf_put_opt_nsstring(&b, m.secureInputLabel);
+        sm_buf_put_u8(&b, m.secureInputPauses ? 1u : 0u);
+        sm_buf_put_u8(&b, m.recorderState);
+        sm_buf_put_u32(&b, m.recorderSeq);
+        sm_settings_buf_put_opt_nsstring(&b, m.recorderCommand);
+        sm_settings_buf_put_opt_nsstring(&b, m.recorderMessage);
+
+        sm_buf_put_u16(&b, (uint16_t)m.activeWorkspaces.count);
+        for (NSNumber *raw in m.activeWorkspaces) {
+            sm_buf_put_u8(&b, raw.unsignedCharValue);
+        }
+
+        sm_buf_put_u16(&b, (uint16_t)m.displays.count);
+        for (SmSettingsDisplay *d in m.displays) {
+            sm_settings_buf_put_nsstring(&b, d.selector);
+            sm_settings_buf_put_nsstring(&b, d.label);
+            sm_settings_buf_put_nsstring(&b, d.title);
+            sm_settings_buf_put_nsstring(&b, d.caption);
+            sm_buf_put_u8(&b, d.isBuiltin ? 1u : 0u);
+            sm_buf_put_u8(&b, d.connected ? 1u : 0u);
+            sm_buf_put_i32(&b, d.width);
+            sm_buf_put_i32(&b, d.height);
+        }
+
+        sm_buf_put_u16(&b, (uint16_t)m.workspaces.count);
+        for (SmSettingsWorkspace *ws in m.workspaces) {
+            sm_buf_put_u8(&b, ws.raw);
+            sm_settings_buf_put_nsstring(&b, ws.label);
+            sm_buf_put_u8(&b, ws.isNamed ? 1u : 0u);
+            sm_buf_put_u8(&b, ws.isActive ? 1u : 0u);
+            sm_settings_buf_put_nsstring(&b, ws.assignedSelector);
+            sm_settings_buf_put_nsstring(&b, ws.defaultSelector);
+            sm_buf_put_u8(&b, ws.assignedConnected ? 1u : 0u);
+            sm_settings_buf_put_opt_nsstring(&b, ws.switchHint);
+            sm_buf_put_u16(&b, (uint16_t)ws.launches.count);
+            for (NSString *bid in ws.launches) {
+                sm_settings_buf_put_nsstring(&b, bid);
+            }
+        }
+
+        sm_buf_put_u16(&b, (uint16_t)m.rules.count);
+        for (SmSettingsRule *rule in m.rules) {
+            sm_buf_put_u32(&b, rule.index);
+            sm_settings_buf_put_opt_nsstring(&b, rule.bundleId);
+            sm_settings_buf_put_opt_nsstring(&b, rule.exactTitle);
+            sm_settings_buf_put_opt_nsstring(&b, rule.titleContains);
+            sm_buf_put_u8(&b, rule.action);
+            sm_buf_put_u8(&b, rule.workspace);
+            sm_buf_put_u8(&b, rule.everyWindow ? 1u : 0u);
+        }
+
+        sm_buf_put_u16(&b, (uint16_t)m.defaultFloats.count);
+        for (SmSettingsDefaultFloat *f in m.defaultFloats) {
+            sm_settings_buf_put_nsstring(&b, f.bundleId);
+            sm_buf_put_u8(&b, f.overrideMode);
+        }
+
+        sm_buf_put_u16(&b, (uint16_t)m.shortcuts.count);
+        for (SmSettingsShortcut *sc in m.shortcuts) {
+            sm_buf_put_u8(&b, sc.section);
+            sm_buf_put_u8(&b, sc.recordable ? 1u : 0u);
+            sm_buf_put_u8(&b, sc.isCustom ? 1u : 0u);
+            sm_buf_put_u8(&b, sc.isPausedSecure ? 1u : 0u);
+            sm_settings_buf_put_nsstring(&b, sc.command);
+            sm_settings_buf_put_nsstring(&b, sc.title);
+            sm_settings_buf_put_opt_nsstring(&b, sc.subtitle);
+            sm_buf_put_u8(&b, (uint8_t)sc.keycaps.count);
+            for (NSString *cap in sc.keycaps) {
+                sm_settings_buf_put_nsstring(&b, cap);
+            }
+        }
+
+        sm_buf_put_u16(&b, (uint16_t)m.labs.count);
+        for (SmSettingsLab *lab in m.labs) {
+            sm_settings_buf_put_nsstring(&b, lab.key);
+            sm_settings_buf_put_nsstring(&b, lab.slug);
+            sm_settings_buf_put_nsstring(&b, lab.group);
+            sm_settings_buf_put_nsstring(&b, lab.title);
+            sm_settings_buf_put_nsstring(&b, lab.subtitle);
+            sm_buf_put_u8(&b, lab.enabled ? 1u : 0u);
+            sm_buf_put_u8(&b, lab.supported ? 1u : 0u);
+        }
+
+        if ((m.flags1 & SM_SETTINGS_F1_ACTIVITY_LOADED) != 0 && m.activity != nil) {
+            SmSettingsActivity *a = m.activity;
+            sm_settings_buf_put_opt_nsstring(&b, a.readError);
+            sm_buf_put_u64(&b, a.totalEvents);
+            sm_buf_put_u64(&b, a.starts);
+            sm_buf_put_u64(&b, a.restores);
+            sm_buf_put_u64(&b, a.restoreFailures);
+            sm_buf_put_u64(&b, a.recalled);
+            sm_buf_put_u64(&b, a.wrongPlacements);
+            sm_buf_put_u64(&b, a.anomalyCount);
+            sm_buf_put_u64(&b, a.openAnomalies);
+            sm_settings_buf_put_opt_nsstring(&b, a.topAnomalyLabel);
+            sm_buf_put_u64(&b, a.topAnomalyCount);
+            sm_settings_buf_put_opt_nsstring(&b, a.lastSnapshotAge);
+            sm_buf_put_u64(&b, a.previewRssBytes);
+            sm_buf_put_u32(&b, a.previewFdCount);
+            sm_buf_put_u16(&b, (uint16_t)a.recent.count);
+            for (SmSettingsActivityItem *item in a.recent) {
+                sm_buf_put_u8(&b, item.tone);
+                sm_settings_buf_put_nsstring(&b, item.title);
+                sm_settings_buf_put_nsstring(&b, item.detail);
+                sm_settings_buf_put_nsstring(&b, item.age);
+            }
+        }
+        return sm_settings_test_copy_buf(&b, false, out, out_cap, out_len);
+    }
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_settings_emit_action(
+    uint8_t cmd,
+    const uint8_t *args, uint64_t args_len,
+    uint8_t *out, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    if (args == NULL && args_len > 0u) {
+        return SM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        SmReader r;
+        sm_reader_init(&r, args, (size_t)args_len);
+        bool ok = true;
+        SmBuf b;
+        memset(&b, 0, sizeof(b));
+        bool built = false;
+        switch (cmd) {
+            case SM_SETTINGS_CMD_CLOSED:
+            case SM_SETTINGS_CMD_TOGGLE_AUTOMATIC:
+            case SM_SETTINGS_CMD_OPEN_ACCESSIBILITY:
+            case SM_SETTINGS_CMD_TOGGLE_LAUNCH_AT_LOGIN:
+            case SM_SETTINGS_CMD_OPEN_LOGIN_ITEMS:
+            case SM_SETTINGS_CMD_OPEN_CONFIG:
+            case SM_SETTINGS_CMD_REVEAL_CONFIG:
+            case SM_SETTINGS_CMD_QUIT:
+            case SM_SETTINGS_CMD_RESET_SHORTCUTS:
+            case SM_SETTINGS_CMD_SAVE_SNAPSHOT:
+            case SM_SETTINGS_CMD_REVEAL_JOURNAL:
+            case SM_SETTINGS_CMD_REFRESH_ACTIVITY:
+            case SM_SETTINGS_CMD_DISMISS_ERROR:
+            case SM_SETTINGS_CMD_CHECK_UPDATES:
+            case SM_SETTINGS_CMD_INSTALL_UPDATE:
+            case SM_SETTINGS_CMD_DOWNLOAD_UPDATE:
+            case SM_SETTINGS_CMD_RUN_SETUP:
+                if (sm_reader_remaining(&r) == 0u) {
+                    sm_settings_buf_begin(&b, cmd);
+                    built = true;
+                }
+                break;
+            case SM_SETTINGS_CMD_SELECT_PANE:
+            case SM_SETTINGS_CMD_SET_PAUSE_ON_BUILTIN:
+            case SM_SETTINGS_CMD_SET_HUD_MODE:
+            case SM_SETTINGS_CMD_SET_HUD_POSITION:
+            case SM_SETTINGS_CMD_SET_MENU_BAR_ICON:
+            case SM_SETTINGS_CMD_SET_MOUSE_FOLLOWS:
+            case SM_SETTINGS_CMD_SET_LAYOUT:
+            case SM_SETTINGS_CMD_SET_PER_DISPLAY_WS:
+            case SM_SETTINGS_CMD_SET_SWIPE_MODE:
+            case SM_SETTINGS_CMD_SET_SWIPE_THRESHOLD:
+            case SM_SETTINGS_CMD_SET_UPDATE_CHANNEL:
+            case SM_SETTINGS_CMD_SET_SHORTCUT_OPTION_KEY: {
+                uint8_t v = sm_read_u8_ok(&r, &ok);
+                if (ok && sm_reader_remaining(&r) == 0u) {
+                    sm_settings_build_u8(&b, cmd, v);
+                    built = true;
+                }
+                break;
+            }
+            case SM_SETTINGS_CMD_SET_SPACING: {
+                int32_t inner = sm_read_i32_ok(&r, &ok);
+                int32_t top = sm_read_i32_ok(&r, &ok);
+                int32_t bottom = sm_read_i32_ok(&r, &ok);
+                int32_t left = sm_read_i32_ok(&r, &ok);
+                int32_t right = sm_read_i32_ok(&r, &ok);
+                int32_t max_w = sm_read_i32_ok(&r, &ok);
+                int32_t max_h = sm_read_i32_ok(&r, &ok);
+                if (ok && sm_reader_remaining(&r) == 0u) {
+                    sm_settings_build_spacing(&b, inner, top, bottom, left, right, max_w, max_h);
+                    built = true;
+                }
+                break;
+            }
+            case SM_SETTINGS_CMD_SET_WORKSPACE_MONITOR:
+            case SM_SETTINGS_CMD_SET_RECORDING: {
+                uint8_t tag = sm_read_u8_ok(&r, &ok);
+                NSString *s = sm_read_nsstring_ok(&r, &ok);
+                if (ok && sm_reader_remaining(&r) == 0u) {
+                    sm_settings_build_u8_str(&b, cmd, tag, s);
+                    built = true;
+                }
+                break;
+            }
+            case SM_SETTINGS_CMD_TOGGLE_WS_LAUNCH: {
+                uint8_t ws = sm_read_u8_ok(&r, &ok);
+                NSString *bid = sm_read_opt_nsstring_ok(&r, &ok);
+                if (ok && sm_reader_remaining(&r) == 0u) {
+                    sm_settings_build_toggle_ws_launch(&b, ws, bid);
+                    built = true;
+                }
+                break;
+            }
+            case SM_SETTINGS_CMD_ADD_RULE: {
+                NSString *bundle = sm_read_nsstring_ok(&r, &ok);
+                NSString *title = sm_read_opt_nsstring_ok(&r, &ok);
+                uint8_t action = sm_read_u8_ok(&r, &ok);
+                uint8_t ws = sm_read_u8_ok(&r, &ok);
+                if (ok && sm_reader_remaining(&r) == 0u) {
+                    sm_settings_build_add_rule(&b, bundle, title, action, ws);
+                    built = true;
+                }
+                break;
+            }
+            case SM_SETTINGS_CMD_UPDATE_RULE: {
+                uint32_t index = sm_read_u32_ok(&r, &ok);
+                uint64_t rev = sm_read_u64_ok(&r, &ok);
+                NSString *title = sm_read_opt_nsstring_ok(&r, &ok);
+                uint8_t action = sm_read_u8_ok(&r, &ok);
+                uint8_t ws = sm_read_u8_ok(&r, &ok);
+                uint8_t keep = sm_read_u8_ok(&r, &ok);
+                if (ok && sm_reader_remaining(&r) == 0u) {
+                    sm_settings_build_update_rule(&b, index, rev, title, action, ws, keep);
+                    built = true;
+                }
+                break;
+            }
+            case SM_SETTINGS_CMD_REMOVE_RULE: {
+                uint32_t index = sm_read_u32_ok(&r, &ok);
+                uint64_t rev = sm_read_u64_ok(&r, &ok);
+                if (ok && sm_reader_remaining(&r) == 0u) {
+                    sm_settings_build_remove_rule(&b, index, rev);
+                    built = true;
+                }
+                break;
+            }
+            case SM_SETTINGS_CMD_SET_DEFAULT_FLOAT:
+            case SM_SETTINGS_CMD_SET_LAB: {
+                NSString *s = sm_read_nsstring_ok(&r, &ok);
+                uint8_t tag = sm_read_u8_ok(&r, &ok);
+                if (ok && sm_reader_remaining(&r) == 0u) {
+                    sm_settings_build_str_u8(&b, cmd, s, tag);
+                    built = true;
+                }
+                break;
+            }
+            case SM_SETTINGS_CMD_SET_SHORTCUT_MODIFIER:
+            case SM_SETTINGS_CMD_UNBIND_SHORTCUT:
+            case SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH: {
+                NSString *s = sm_read_nsstring_ok(&r, &ok);
+                if (ok && sm_reader_remaining(&r) == 0u) {
+                    sm_settings_build_str(&b, cmd, s);
+                    built = true;
+                }
+                break;
+            }
+            case SM_SETTINGS_CMD_RECORD_SHORTCUT: {
+                NSString *command = sm_read_nsstring_ok(&r, &ok);
+                uint16_t key_code = sm_read_u16_ok(&r, &ok);
+                uint8_t mods = sm_read_u8_ok(&r, &ok);
+                NSString *chars = sm_read_nsstring_ok(&r, &ok);
+                if (ok && sm_reader_remaining(&r) == 0u) {
+                    sm_settings_build_record_shortcut(&b, command, key_code, mods, chars);
+                    built = true;
+                }
+                break;
+            }
+            case 255u: {
+                if (sm_reader_remaining(&r) == 0u) {
+                    unichar bad = 0xD800u;
+                    NSString *unpaired = [[NSString alloc] initWithCharacters:&bad length:1u];
+                    sm_settings_build_str(&b, (uint8_t)SM_SETTINGS_CMD_SET_SHORTCUT_MODIFIER, unpaired);
+                    built = true;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        if (!built) {
+            return SM_ERR_INVALID;
+        }
+        return sm_settings_test_copy_buf(&b, true, out, out_cap, out_len);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -616,6 +1084,50 @@ static NSArray<SmSearchItem *> *sm_search_filter(SmSettingsModel *m, NSString *q
         return [out subarrayWithRange:NSMakeRange(0, 8)];
     }
     return out;
+}
+SM_TEST_HOOK int32_t spaceman_mac_test_settings_search(
+    const uint8_t *payload, uint64_t payload_len,
+    uint8_t *out, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    if (payload == NULL && payload_len > 0u) {
+        return SM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        SmReader r;
+        sm_reader_init(&r, payload, (size_t)payload_len);
+        bool ok = true;
+        NSString *query = sm_read_nsstring_ok(&r, &ok);
+        uint16_t lab_count = sm_settings_read_count(&r, &ok, (uint16_t)SM_SETTINGS_MAX_LABS);
+        NSMutableArray<SmSettingsLab *> *labs = [[NSMutableArray alloc] initWithCapacity:lab_count];
+        for (uint16_t i = 0u; ok && i < lab_count; i++) {
+            SmSettingsLab *lab = [[SmSettingsLab alloc] init];
+            lab.key = sm_read_nsstring_ok(&r, &ok);
+            lab.slug = sm_read_nsstring_ok(&r, &ok);
+            lab.group = sm_read_nsstring_ok(&r, &ok);
+            lab.title = sm_read_nsstring_ok(&r, &ok);
+            lab.subtitle = sm_read_nsstring_ok(&r, &ok);
+            [labs addObject:lab];
+        }
+        if (!ok || sm_reader_remaining(&r) != 0u) {
+            return SM_ERR_INVALID;
+        }
+        SmSettingsModel *m = [[SmSettingsModel alloc] init];
+        m.labs = labs;
+        NSArray<SmSearchItem *> *hits = sm_search_filter(m, query);
+        SmBuf b;
+        sm_buf_init(&b, false);
+        sm_buf_put_u32(&b, (uint32_t)hits.count);
+        for (SmSearchItem *item in hits) {
+            sm_buf_put_u8(&b, (uint8_t)item.pane);
+            sm_settings_buf_put_nsstring(&b, item.slug);
+            sm_settings_buf_put_nsstring(&b, item.title);
+        }
+        return sm_settings_test_copy_buf(&b, false, out, out_cap, out_len);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1352,12 +1864,92 @@ static CGFloat sm_credit_name_w(void) {
         SM_DS_SIDEBAR_W - SM_DS_NAV_INSET * 2.0, SM_DS_NAV_ROW_H);
 }
 
+typedef NS_ENUM(uint8_t, SmSidebarUpdateDot) {
+    SmSidebarUpdateDotNone = 0,
+    SmSidebarUpdateDotAccent = 1,
+    SmSidebarUpdateDotWarning = 2,
+};
+
+typedef struct SmSidebarUpdateSpec {
+    BOOL visible;
+    BOOL clickable;
+    BOOL select_general;
+    BOOL reveal_updates;
+    uint8_t emit_cmd; /* 0 when clicking emits no command */
+    SmSidebarUpdateDot dot;
+    NSString *__unsafe_unretained label; /* always an @"..." literal */
+} SmSidebarUpdateSpec;
+
+static SmSidebarUpdateSpec sm_sidebar_update_spec(uint8_t status, BOOL has_detail) {
+    switch (status) {
+        case SM_SETTINGS_UPDATE_SOURCE_BUILD:
+        case SM_SETTINGS_UPDATE_UNAVAILABLE:
+            return (SmSidebarUpdateSpec){ NO, NO, NO, NO, 0u, SmSidebarUpdateDotNone, @"Check for updates" };
+        case SM_SETTINGS_UPDATE_READY:
+            return (SmSidebarUpdateSpec){
+                YES, YES, NO, NO, (uint8_t)SM_SETTINGS_CMD_INSTALL_UPDATE,
+                SmSidebarUpdateDotAccent, @"Install & restart",
+            };
+        case SM_SETTINGS_UPDATE_DOWNLOAD:
+            return (SmSidebarUpdateSpec){
+                YES, YES, YES, NO, (uint8_t)SM_SETTINGS_CMD_DOWNLOAD_UPDATE,
+                SmSidebarUpdateDotAccent, @"Download update",
+            };
+        case SM_SETTINGS_UPDATE_SWITCH:
+            return (SmSidebarUpdateSpec){
+                YES, YES, YES, YES, 0u, SmSidebarUpdateDotAccent, @"Review switch",
+            };
+        case SM_SETTINGS_UPDATE_NEEDS_REOPEN:
+            return (SmSidebarUpdateSpec){
+                YES, YES, YES, YES, 0u, SmSidebarUpdateDotWarning, @"Quit and reopen",
+            };
+        case SM_SETTINGS_UPDATE_FAILED:
+            if (has_detail) {
+                return (SmSidebarUpdateSpec){
+                    YES, YES, YES, YES, 0u, SmSidebarUpdateDotWarning, @"Update install failed",
+                };
+            }
+            return (SmSidebarUpdateSpec){
+                YES, YES, NO, NO, (uint8_t)SM_SETTINGS_CMD_CHECK_UPDATES,
+                SmSidebarUpdateDotNone, @"Update check failed",
+            };
+        case SM_SETTINGS_UPDATE_UP_TO_DATE:
+            return (SmSidebarUpdateSpec){
+                YES, YES, NO, NO, (uint8_t)SM_SETTINGS_CMD_CHECK_UPDATES,
+                SmSidebarUpdateDotNone, @"Up to date",
+            };
+        case SM_SETTINGS_UPDATE_CHECKING:
+            return (SmSidebarUpdateSpec){
+                YES, NO, NO, NO, 0u, SmSidebarUpdateDotNone, @"Checking for updates\u2026",
+            };
+        case SM_SETTINGS_UPDATE_DOWNLOADING:
+            return (SmSidebarUpdateSpec){
+                YES, NO, NO, NO, 0u, SmSidebarUpdateDotNone, @"Downloading update\u2026",
+            };
+        case SM_SETTINGS_UPDATE_INSTALLING:
+            return (SmSidebarUpdateSpec){
+                YES, NO, NO, NO, 0u, SmSidebarUpdateDotNone, @"Restarting\u2026",
+            };
+        case SM_SETTINGS_UPDATE_IDLE:
+            return (SmSidebarUpdateSpec){
+                YES, YES, NO, NO, (uint8_t)SM_SETTINGS_CMD_CHECK_UPDATES,
+                SmSidebarUpdateDotNone, @"Check for updates",
+            };
+        default:
+            return (SmSidebarUpdateSpec){
+                YES, YES, NO, NO, 0u, SmSidebarUpdateDotNone, @"Check for updates",
+            };
+    }
+}
+
 - (BOOL)updateVisible {
     if (self.model == nil) {
         return NO;
     }
-    uint8_t status = self.model.updateStatus;
-    if (status == SM_SETTINGS_UPDATE_SOURCE_BUILD || status == SM_SETTINGS_UPDATE_UNAVAILABLE) {
+    SmSidebarUpdateSpec spec = sm_sidebar_update_spec(
+        self.model.updateStatus, self.model.updateDetail.length > 0
+    );
+    if (!spec.visible) {
         return NO;
     }
     NSRect last = [self navRect:SM_SETTINGS_PANE_COUNT - 1];
@@ -1368,14 +1960,9 @@ static CGFloat sm_credit_name_w(void) {
     if (![self updateVisible]) {
         return NO;
     }
-    switch (self.model.updateStatus) {
-        case SM_SETTINGS_UPDATE_CHECKING:
-        case SM_SETTINGS_UPDATE_DOWNLOADING:
-        case SM_SETTINGS_UPDATE_INSTALLING:
-            return NO;
-        default:
-            return YES;
-    }
+    return sm_sidebar_update_spec(
+        self.model.updateStatus, self.model.updateDetail.length > 0
+    ).clickable;
 }
 
 - (NSRect)versionRect {
@@ -2046,33 +2633,17 @@ static SmSettingsRule *sm_settings_live_rule(SmSettingsModel *model, SmSettingsR
         return;
     }
     if ([key isEqualToString:@"update"]) {
-        switch (self.model.updateStatus) {
-            case SM_SETTINGS_UPDATE_READY:
-                (void)sm_settings_emit((uint8_t)SM_SETTINGS_CMD_INSTALL_UPDATE);
-                break;
-            case SM_SETTINGS_UPDATE_DOWNLOAD:
-                [self selectPane:(NSInteger)SM_SETTINGS_PANE_GENERAL notify:YES];
-                (void)sm_settings_emit((uint8_t)SM_SETTINGS_CMD_DOWNLOAD_UPDATE);
-                break;
-            case SM_SETTINGS_UPDATE_SWITCH:
-            case SM_SETTINGS_UPDATE_NEEDS_REOPEN:
-                [self selectPane:(NSInteger)SM_SETTINGS_PANE_GENERAL notify:YES];
-                [self revealAnchor:@"updates"];
-                break;
-            case SM_SETTINGS_UPDATE_FAILED:
-                if (self.model.updateDetail.length > 0) {
-                    [self selectPane:(NSInteger)SM_SETTINGS_PANE_GENERAL notify:YES];
-                    [self revealAnchor:@"updates"];
-                } else {
-                    (void)sm_settings_emit((uint8_t)SM_SETTINGS_CMD_CHECK_UPDATES);
-                }
-                break;
-            case SM_SETTINGS_UPDATE_IDLE:
-            case SM_SETTINGS_UPDATE_UP_TO_DATE:
-                (void)sm_settings_emit((uint8_t)SM_SETTINGS_CMD_CHECK_UPDATES);
-                break;
-            default:
-                break;
+        SmSidebarUpdateSpec spec = sm_sidebar_update_spec(
+            self.model.updateStatus, self.model.updateDetail.length > 0
+        );
+        if (spec.select_general) {
+            [self selectPane:(NSInteger)SM_SETTINGS_PANE_GENERAL notify:YES];
+        }
+        if (spec.reveal_updates) {
+            [self revealAnchor:@"updates"];
+        }
+        if (spec.emit_cmd != 0u) {
+            (void)sm_settings_emit(spec.emit_cmd);
         }
         return;
     }
@@ -2209,56 +2780,12 @@ static SmSettingsRule *sm_settings_live_rule(SmSettingsModel *model, SmSettingsR
         if (hot) {
             sm_settings_fill_round(ctx, ur, SM_DS_R_NAV, pal.wash_hover);
         }
-        NSString *label = @"Check for updates";
-        BOOL hasDot = NO;
-        SmDrawColor dotColor = pal.accent;
-        switch (self.model.updateStatus) {
-            case SM_SETTINGS_UPDATE_READY:
-                label = @"Install & restart";
-                hasDot = YES;
-                dotColor = pal.accent;
-                break;
-            case SM_SETTINGS_UPDATE_DOWNLOAD:
-                label = @"Download update";
-                hasDot = YES;
-                dotColor = pal.accent;
-                break;
-            case SM_SETTINGS_UPDATE_SWITCH:
-                label = @"Review switch";
-                hasDot = YES;
-                dotColor = pal.accent;
-                break;
-            case SM_SETTINGS_UPDATE_NEEDS_REOPEN:
-                label = @"Quit and reopen";
-                hasDot = YES;
-                dotColor = pal.warning;
-                break;
-            case SM_SETTINGS_UPDATE_FAILED:
-                if (self.model.updateDetail.length > 0) {
-                    label = @"Update install failed";
-                    hasDot = YES;
-                    dotColor = pal.warning;
-                } else {
-                    label = @"Update check failed";
-                }
-                break;
-            case SM_SETTINGS_UPDATE_UP_TO_DATE:
-                label = @"Up to date";
-                break;
-            case SM_SETTINGS_UPDATE_CHECKING:
-                label = @"Checking for updates\u2026";
-                break;
-            case SM_SETTINGS_UPDATE_DOWNLOADING:
-                label = @"Downloading update\u2026";
-                break;
-            case SM_SETTINGS_UPDATE_INSTALLING:
-                label = @"Restarting\u2026";
-                break;
-            case SM_SETTINGS_UPDATE_IDLE:
-            default:
-                label = @"Check for updates";
-                break;
-        }
+        SmSidebarUpdateSpec spec = sm_sidebar_update_spec(
+            self.model.updateStatus, self.model.updateDetail.length > 0
+        );
+        NSString *label = spec.label;
+        BOOL hasDot = spec.dot != SmSidebarUpdateDotNone;
+        SmDrawColor dotColor = spec.dot == SmSidebarUpdateDotWarning ? pal.warning : pal.accent;
         CGFloat ucy = NSMidY(ur);
         NSRect tile = NSMakeRect(ur.origin.x + 8.0, ucy - SM_DS_NAV_TILE / 2.0, SM_DS_NAV_TILE, SM_DS_NAV_TILE);
         if (hasDot) {

@@ -5,6 +5,7 @@
  * and macOS 27.3 ("System & App Protection Override" + protected_mode).
  */
 #include "internal.h"
+#include "overlay_draw.h"
 #include "spaceman_mac_test.h"
 
 #import <CoreImage/CoreImage.h>
@@ -727,10 +728,6 @@ static void sm_guide_close(void) {
     guidePlacingProgrammatically = NO;
 }
 
-static CGFloat sm_guide_clamp01(CGFloat value) {
-    return MIN(MAX(value, 0), 1);
-}
-
 static CGFloat sm_guide_ease_in_out_cubic(CGFloat t) {
     return t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2;
 }
@@ -765,7 +762,7 @@ static void sm_guide_step_flight(void) {
             sm_guide_end_flight();
             return;
         }
-        CGFloat t = sm_guide_ease_out_cubic(sm_guide_clamp01((now - flightShownAt) / flightLift));
+        CGFloat t = sm_guide_ease_out_cubic(sm_draw_clamp01((now - flightShownAt) / flightLift));
         sm_guide_place_flight(
             NSMakePoint(flightOrigin.x, flightOrigin.y + 12 * t),
             0.7 + 0.1 * t,
@@ -774,7 +771,7 @@ static void sm_guide_step_flight(void) {
         );
         return;
     }
-    CGFloat t = sm_guide_clamp01((now - flightStartedAt) / flightDuration);
+    CGFloat t = sm_draw_clamp01((now - flightStartedAt) / flightDuration);
     CGFloat e = sm_guide_ease_in_out_cubic(t);
     NSPoint start = NSMakePoint(flightOrigin.x, flightOrigin.y + 12);
     NSPoint end = sm_guide_tile_target();
@@ -789,7 +786,7 @@ static void sm_guide_step_flight(void) {
         u * u * start.y + 2 * u * e * control.y + e * e * end.y
     );
     sm_guide_place_flight(point, 0.8 + 0.2 * e, 6 * sin(M_PI * e), 1);
-    guidePanel.alphaValue = sm_guide_ease_out_cubic(sm_guide_clamp01((t - 0.45) / 0.55));
+    guidePanel.alphaValue = sm_guide_ease_out_cubic(sm_draw_clamp01((t - 0.45) / 0.55));
     if (t >= 1) {
         sm_guide_end_flight();
     }

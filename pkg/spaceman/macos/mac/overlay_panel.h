@@ -145,6 +145,9 @@ CGFloat sm_overlay_hairline(NSScreen *screen);
 /* Returns YES when `appearance` resolves to Dark Aqua (or when `appearance` / match is nil). */
 BOOL sm_appearance_is_dark(NSAppearance *appearance);
 
+/* Shared `CALayer.actions` dictionary suppressing implicit animations for overlay layers. */
+NSDictionary<NSString *, id<CAAction>> *sm_overlay_no_actions(void);
+
 /* Starts or stops a repeating `SM_OVERLAY_DISCONNECT_POLL` timer on `NSRunLoopCommonModes`.
  * Retained solely for `hud.m`; other overlays use `sm_overlay_screen_watch_update` (#1007). */
 void sm_overlay_disconnect_watch_update(NSTimer * __strong *timer_slot, BOOL active, void (^on_check)(void));

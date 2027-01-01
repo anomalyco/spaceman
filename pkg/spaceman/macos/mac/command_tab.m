@@ -34,8 +34,6 @@
 
 #include <Carbon/Carbon.h>
 #include <crt_externs.h>
-#include <dispatch/dispatch.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -54,77 +52,20 @@
 #include <unistd.h>
 
 /* ------------------------------------------------------------------------- */
-/* Public ABI constants (guarded until mirrored in `spaceman_mac.h`)         */
+/* Internal constants (shared Carbon/TIS/FNV-1a/symbolic in `internal.h`)    */
 /* ------------------------------------------------------------------------- */
-
-#ifndef SM_EVENT_COMMAND_TAB
-#define SM_EVENT_COMMAND_TAB 11u
-#endif
-
-#ifndef SM_COMMAND_TAB_ARMED
-#define SM_COMMAND_TAB_ARMED 0
-#endif
-#ifndef SM_COMMAND_TAB_ALREADY_DISABLED
-#define SM_COMMAND_TAB_ALREADY_DISABLED 1
-#endif
-
-#ifndef SM_COMMAND_TAB_SUB_FORWARD
-#define SM_COMMAND_TAB_SUB_FORWARD      1u
-#define SM_COMMAND_TAB_SUB_BACKWARD     2u
-#define SM_COMMAND_TAB_SUB_KEY          3u
-#define SM_COMMAND_TAB_SUB_WORKSPACE    4u
-#define SM_COMMAND_TAB_SUB_COMMAND_UP   5u
-#define SM_COMMAND_TAB_SUB_TAP_DISABLED 6u
-#endif
-
-#ifndef SM_SWITCHER_KEY_TAB_FORWARD
-#define SM_SWITCHER_KEY_TAB_FORWARD    1u
-#define SM_SWITCHER_KEY_TAB_BACKWARD   2u
-#define SM_SWITCHER_KEY_ESCAPE         3u
-#define SM_SWITCHER_KEY_GRAVE_FORWARD  4u
-#define SM_SWITCHER_KEY_GRAVE_BACKWARD 5u
-#define SM_SWITCHER_KEY_THIS_DESK      6u
-#define SM_SWITCHER_KEY_FLOAT          7u
-#define SM_SWITCHER_KEY_LEFT           8u
-#define SM_SWITCHER_KEY_RIGHT          9u
-#define SM_SWITCHER_KEY_UP             10u
-#define SM_SWITCHER_KEY_DOWN           11u
-#define SM_SWITCHER_KEY_BRING          12u
-#define SM_SWITCHER_KEY_QUIT           13u
-#define SM_SWITCHER_KEY_HIDE           14u
-#endif
-
-#ifndef SM_COMMAND_TAB_DISABLE_TIMEOUT
-#define SM_COMMAND_TAB_DISABLE_TIMEOUT 0u
-#define SM_COMMAND_TAB_DISABLE_USER    1u
-#endif
-
-/* ------------------------------------------------------------------------- */
-/* Internal constants                                                        */
-/* ------------------------------------------------------------------------- */
-
-#define SM_CT_SYMBOLIC_FORWARD    1u
-#define SM_CT_SYMBOLIC_BACKWARD   2u
 
 #define SM_CT_HOTKEY_SIGNATURE    ((OSType)0x53504354u) /* 'SPCT' */
-#define SM_CT_EVENT_CLASS_KEYB    ((OSType)0x6B657962u) /* 'keyb' */
-#define SM_CT_EVENT_KIND_PRESSED  5u
-#define SM_CT_EVENT_NOT_HANDLED   ((OSStatus)(-9874))
 #define SM_CT_KEY_TAB             48u
-#define SM_CT_CARBON_COMMAND      (1u << 8)
-#define SM_CT_CARBON_SHIFT        (1u << 9)
 #define SM_CT_HOTKEY_ID_FORWARD   0u
 #define SM_CT_HOTKEY_ID_BACKWARD  1u
 
 #define SM_CT_KEY_NONE            ((uint16_t)0xFFFFu)
 #define SM_CT_LETTER_COUNT        9u
-#define SM_CT_VIRTUAL_KEY_COUNT   128u
-#define SM_CT_UC_SHIFT_STATE      2u
-#define SM_CT_FNV1A_OFFSET        0xcbf29ce484222325ull
-#define SM_CT_FNV1A_PRIME         0x00000100000001b3ull
 #define SM_CT_ANSI_GRAVE          ((uint16_t)0x32u)
 
 #define SM_CT_MARKER_SUFFIX_ROOM  40u
+_Static_assert(PATH_MAX > SM_CT_MARKER_SUFFIX_ROOM, "PATH_MAX > SM_CT_MARKER_SUFFIX_ROOM");
 #define SM_CT_MARKER_MAX_BYTES    512u
 #define SM_CT_READY_TIMEOUT_MS    2000
 #define SM_CT_REAP_TIMEOUT_MS     500
@@ -147,7 +88,8 @@ static bool sm_ct_copy_file_path(
     uint64_t path_len,
     char out[PATH_MAX]
 ) {
-    if (path == NULL || path_len == 0u || path_len + SM_CT_MARKER_SUFFIX_ROOM >= (uint64_t)PATH_MAX) {
+    if (path == NULL || path_len == 0u
+        || path_len >= (uint64_t)PATH_MAX - (uint64_t)SM_CT_MARKER_SUFFIX_ROOM) {
         return false;
     }
     if (path[0] != (uint8_t)'/' || path[path_len - 1u] == (uint8_t)'/') {
@@ -573,43 +515,6 @@ static void sm_ct_remove_marker_of(
 /* 2. SkyLight symbolic hotkey disable and independent dual-hotkey restore   */
 /* ========================================================================= */
 
-typedef int32_t (*SmCtSetSymbolicFn)(uint32_t hotkey, bool enabled);
-typedef bool (*SmCtIsSymbolicFn)(uint32_t hotkey);
-
-typedef struct SmCtSkyLightFns {
-    SmCtSetSymbolicFn set_enabled;
-    SmCtIsSymbolicFn is_enabled;
-} SmCtSkyLightFns;
-
-static const SmCtSkyLightFns *sm_ct_skylight_fns(void) {
-    static SmCtSkyLightFns s_fns = { NULL, NULL };
-    static dispatch_once_t s_once;
-    dispatch_once(&s_once, ^{
-        void *set_sym = dlsym(RTLD_DEFAULT, "CGSSetSymbolicHotKeyEnabled");
-        void *is_sym = dlsym(RTLD_DEFAULT, "CGSIsSymbolicHotKeyEnabled");
-        if (set_sym == NULL || is_sym == NULL) {
-            void *handle = dlopen(
-                "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
-                RTLD_LAZY | RTLD_LOCAL
-            );
-            if (handle != NULL) {
-                if (set_sym == NULL) {
-                    set_sym = dlsym(handle, "CGSSetSymbolicHotKeyEnabled");
-                }
-                if (is_sym == NULL) {
-                    is_sym = dlsym(handle, "CGSIsSymbolicHotKeyEnabled");
-                }
-            }
-        }
-        s_fns.set_enabled = (SmCtSetSymbolicFn)set_sym;
-        s_fns.is_enabled = (SmCtIsSymbolicFn)is_sym;
-    });
-    if (s_fns.set_enabled == NULL || s_fns.is_enabled == NULL) {
-        return NULL;
-    }
-    return &s_fns;
-}
-
 static int32_t sm_ct_disable_symbolic_hotkeys(uint32_t *out_hotkey, int32_t *out_cg_status) {
     if (out_hotkey != NULL) {
         *out_hotkey = 0u;
@@ -617,11 +522,11 @@ static int32_t sm_ct_disable_symbolic_hotkeys(uint32_t *out_hotkey, int32_t *out
     if (out_cg_status != NULL) {
         *out_cg_status = 0;
     }
-    const SmCtSkyLightFns *fns = sm_ct_skylight_fns();
+    const SmSkyLightHotKeys *fns = sm_skylight_hotkeys();
     if (fns == NULL) {
         return SM_ERR_UNAVAILABLE;
     }
-    const uint32_t hotkeys[2] = { SM_CT_SYMBOLIC_FORWARD, SM_CT_SYMBOLIC_BACKWARD };
+    const uint32_t hotkeys[2] = { SM_SYMBOLIC_COMMAND_TAB, SM_SYMBOLIC_COMMAND_SHIFT_TAB };
     for (size_t i = 0; i < 2u; i++) {
         int32_t status = fns->set_enabled(hotkeys[i], false);
         if (status != 0) {
@@ -637,71 +542,11 @@ static int32_t sm_ct_disable_symbolic_hotkeys(uint32_t *out_hotkey, int32_t *out
     return SM_OK;
 }
 
-/* Attempts to enable BOTH symbolic hotkeys independently (never stops after a
- * failure on hotkey 1), then confirms BOTH read back as enabled. Returns
- * `SM_OK` only when both calls succeeded and both read back on. */
-static int32_t sm_ct_restore_both_with(
-    SmCtSetSymbolicFn set_fn,
-    SmCtIsSymbolicFn is_fn,
-    uint32_t *out_hotkey,
-    int32_t *out_cg_status
-) {
-    if (out_hotkey != NULL) {
-        *out_hotkey = 0u;
-    }
-    if (out_cg_status != NULL) {
-        *out_cg_status = 0;
-    }
-    if (set_fn == NULL || is_fn == NULL) {
-        return SM_ERR_UNAVAILABLE;
-    }
-    const uint32_t hotkeys[2] = { SM_CT_SYMBOLIC_FORWARD, SM_CT_SYMBOLIC_BACKWARD };
-    bool had_failure = false;
-    uint32_t first_hk = 0u;
-    int32_t first_status = 0;
-    for (size_t i = 0; i < 2u; i++) {
-        int32_t status = set_fn(hotkeys[i], true);
-        if (status != 0 && !had_failure) {
-            had_failure = true;
-            first_hk = hotkeys[i];
-            first_status = status;
-        }
-    }
-    if (had_failure) {
-        if (out_hotkey != NULL) {
-            *out_hotkey = first_hk;
-        }
-        if (out_cg_status != NULL) {
-            *out_cg_status = first_status;
-        }
-        return SM_ERR_FAILED;
-    }
-    bool forward_on = is_fn(SM_CT_SYMBOLIC_FORWARD);
-    bool backward_on = is_fn(SM_CT_SYMBOLIC_BACKWARD);
-    if (!forward_on || !backward_on) {
-        if (out_hotkey != NULL) {
-            *out_hotkey = !forward_on ? SM_CT_SYMBOLIC_FORWARD : SM_CT_SYMBOLIC_BACKWARD;
-        }
-        return SM_RESTORE_READBACK_OFF;
-    }
-    return SM_OK;
-}
-
 static int32_t sm_ct_restore_symbolic_hotkeys_once(
     uint32_t *out_hotkey,
     int32_t *out_cg_status
 ) {
-    const SmCtSkyLightFns *fns = sm_ct_skylight_fns();
-    if (fns == NULL) {
-        if (out_hotkey != NULL) {
-            *out_hotkey = 0u;
-        }
-        if (out_cg_status != NULL) {
-            *out_cg_status = 0;
-        }
-        return SM_ERR_UNAVAILABLE;
-    }
-    return sm_ct_restore_both_with(fns->set_enabled, fns->is_enabled, out_hotkey, out_cg_status);
+    return spaceman_mac_restore_command_tab(out_hotkey, out_cg_status);
 }
 
 /* ========================================================================= */
@@ -857,7 +702,7 @@ static int32_t sm_ct_watchdog_loop_fd(
     if (dry_mode == SM_CT_DRY_NONE) {
         /* Resolve SkyLight and open the WindowServer connection upfront so EOF
          * recovery costs a single call. Never report ready without SkyLight. */
-        if (sm_ct_skylight_fns() == NULL || spaceman_mac_command_tab_enabled() < 0) {
+        if (sm_skylight_hotkeys() == NULL || spaceman_mac_command_tab_enabled() < 0) {
             return SM_ERR_UNAVAILABLE;
         }
     }
@@ -1237,14 +1082,14 @@ static OSStatus sm_ct_hotkey_handler(
     );
     if (status != noErr || hotkey_id.signature != SM_CT_HOTKEY_SIGNATURE) {
         /* Leave `'SPMN'` and any other handler's hotkeys untouched. */
-        return SM_CT_EVENT_NOT_HANDLED;
+        return SM_EVENT_NOT_HANDLED;
     }
     if (hotkey_id.id == SM_CT_HOTKEY_ID_BACKWARD) {
         sm_ct_push_event(SM_COMMAND_TAB_SUB_BACKWARD, 0u);
     } else if (hotkey_id.id == SM_CT_HOTKEY_ID_FORWARD) {
         sm_ct_push_event(SM_COMMAND_TAB_SUB_FORWARD, 0u);
     } else {
-        return SM_CT_EVENT_NOT_HANDLED;
+        return SM_EVENT_NOT_HANDLED;
     }
     return noErr;
 }
@@ -1269,8 +1114,8 @@ static bool sm_ct_hotkeys_install(void) {
         return false;
     }
     EventTypeSpec event_type = {
-        .eventClass = SM_CT_EVENT_CLASS_KEYB,
-        .eventKind = SM_CT_EVENT_KIND_PRESSED,
+        .eventClass = SM_EVENT_CLASS_KEYB,
+        .eventKind = SM_EVENT_KIND_HOTKEY_PRESSED,
     };
     EventHandlerRef handler = NULL;
     OSStatus status = InstallEventHandler(
@@ -1287,8 +1132,8 @@ static bool sm_ct_hotkeys_install(void) {
     g_ct_handler = handler;
 
     const UInt32 modifiers[2] = {
-        SM_CT_CARBON_COMMAND,
-        SM_CT_CARBON_COMMAND | SM_CT_CARBON_SHIFT,
+        SM_CARBON_COMMAND,
+        SM_CARBON_COMMAND | SM_CARBON_SHIFT,
     };
     const UInt32 ids[2] = {
         SM_CT_HOTKEY_ID_FORWARD,
@@ -1367,40 +1212,6 @@ typedef struct SmCtKeyOutput {
     uint32_t scalar;
 } SmCtKeyOutput;
 
-static uint64_t sm_ct_fnv1a(uint64_t seed, const uint8_t *bytes, size_t len) {
-    uint64_t hash = seed;
-    for (size_t i = 0; i < len; i++) {
-        hash ^= (uint64_t)bytes[i];
-        hash *= SM_CT_FNV1A_PRIME;
-    }
-    return hash;
-}
-
-static int sm_ct_tis_layout_data(
-    TISInputSourceRef source,
-    const uint8_t **out_bytes,
-    size_t *out_len
-) {
-    *out_bytes = NULL;
-    *out_len = 0u;
-    CFTypeRef raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
-    if (raw == NULL) {
-        return 0;
-    }
-    if (CFGetTypeID(raw) != CFDataGetTypeID()) {
-        return -1;
-    }
-    CFDataRef data = (CFDataRef)raw;
-    CFIndex length = CFDataGetLength(data);
-    const UInt8 *ptr = CFDataGetBytePtr(data);
-    if (length <= 0 || ptr == NULL) {
-        return -1;
-    }
-    *out_bytes = (const uint8_t *)ptr;
-    *out_len = (size_t)length;
-    return 1;
-}
-
 static bool sm_ct_hash_source_id(TISInputSourceRef source, uint64_t *io_hash) {
     CFTypeRef raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
     if (raw == NULL || CFGetTypeID(raw) != CFStringGetTypeID()) {
@@ -1409,9 +1220,9 @@ static bool sm_ct_hash_source_id(TISInputSourceRef source, uint64_t *io_hash) {
     CFStringRef str = (CFStringRef)raw;
     char buf[256];
     if (CFStringGetCString(str, buf, (CFIndex)sizeof(buf), kCFStringEncodingUTF8)) {
-        *io_hash = sm_ct_fnv1a(*io_hash, (const uint8_t *)buf, strlen(buf));
+        *io_hash = sm_fnv1a_64(*io_hash, (const uint8_t *)buf, strlen(buf));
         uint8_t sep = 0u;
-        *io_hash = sm_ct_fnv1a(*io_hash, &sep, 1u);
+        *io_hash = sm_fnv1a_64(*io_hash, &sep, 1u);
         return true;
     }
     CFIndex len = CFStringGetLength(str);
@@ -1425,51 +1236,12 @@ static bool sm_ct_hash_source_id(TISInputSourceRef source, uint64_t *io_hash) {
     }
     bool ok = CFStringGetCString(str, heap, max_size, kCFStringEncodingUTF8);
     if (ok) {
-        *io_hash = sm_ct_fnv1a(*io_hash, (const uint8_t *)heap, strlen(heap));
+        *io_hash = sm_fnv1a_64(*io_hash, (const uint8_t *)heap, strlen(heap));
         uint8_t sep = 0u;
-        *io_hash = sm_ct_fnv1a(*io_hash, &sep, 1u);
+        *io_hash = sm_fnv1a_64(*io_hash, &sep, 1u);
     }
     free(heap);
     return ok;
-}
-
-static bool sm_ct_translate_one(
-    const UCKeyboardLayout *layout,
-    uint16_t key_code,
-    UInt32 modifier_state,
-    UInt32 keyboard_type,
-    OptionBits options,
-    bool *out_has_scalar,
-    uint32_t *out_scalar,
-    UInt32 *out_dead_state
-) {
-    UInt32 dead_state = 0u;
-    UniCharCount actual_len = 0u;
-    UniChar utf16[16];
-    memset(utf16, 0, sizeof(utf16));
-    OSStatus status = UCKeyTranslate(
-        layout,
-        (UInt16)key_code,
-        (UInt16)kUCKeyActionDown,
-        modifier_state,
-        keyboard_type,
-        options,
-        &dead_state,
-        (UniCharCount)(sizeof(utf16) / sizeof(utf16[0])),
-        &actual_len,
-        utf16
-    );
-    if (status != noErr || actual_len > (UniCharCount)(sizeof(utf16) / sizeof(utf16[0]))) {
-        return false;
-    }
-    *out_dead_state = dead_state;
-    *out_has_scalar = false;
-    *out_scalar = 0u;
-    if (actual_len == 1u && (utf16[0] < 0xD800u || utf16[0] > 0xDFFFu)) {
-        *out_has_scalar = true;
-        *out_scalar = (uint32_t)utf16[0];
-    }
-    return true;
 }
 
 static bool sm_ct_collect_outputs(
@@ -1478,18 +1250,17 @@ static bool sm_ct_collect_outputs(
     SmCtKeyOutput *out,
     size_t *out_count
 ) {
-    const UCKeyboardLayout *layout = (const UCKeyboardLayout *)(const void *)layout_bytes;
     size_t count = 0u;
-    for (uint16_t key_code = 0u; key_code < SM_CT_VIRTUAL_KEY_COUNT; key_code++) {
+    for (uint16_t key_code = 0u; key_code < SM_VIRTUAL_KEY_COUNT; key_code++) {
         for (uint32_t s = 0u; s < 2u; s++) {
             bool shift = (s == 1u);
-            UInt32 state = shift ? SM_CT_UC_SHIFT_STATE : 0u;
+            uint32_t state = shift ? SM_UC_SHIFT_STATE : 0u;
             bool has_scalar = false;
             uint32_t scalar = 0u;
-            UInt32 ignored_dead = 0u;
-            if (!sm_ct_translate_one(
-                    layout, key_code, state, keyboard_type,
-                    kUCKeyTranslateNoDeadKeysMask,
+            uint32_t ignored_dead = 0u;
+            if (!sm_uc_translate_raw(
+                    layout_bytes, key_code, state, (uint32_t)keyboard_type,
+                    (uint32_t)kUCKeyTranslateNoDeadKeysMask,
                     &has_scalar, &scalar, &ignored_dead
                 )) {
                 return false;
@@ -1499,9 +1270,9 @@ static bool sm_ct_collect_outputs(
             }
             bool ignored_has = false;
             uint32_t ignored_scalar = 0u;
-            UInt32 dead_state = 0u;
-            if (!sm_ct_translate_one(
-                    layout, key_code, state, keyboard_type,
+            uint32_t dead_state = 0u;
+            if (!sm_uc_translate_raw(
+                    layout_bytes, key_code, state, (uint32_t)keyboard_type,
                     0u,
                     &ignored_has, &ignored_scalar, &dead_state
                 )) {
@@ -1717,25 +1488,25 @@ static void sm_ct_refresh_letters(void) {
 
     const uint8_t *typing_bytes = NULL;
     size_t typing_len = 0u;
-    int typing_rc = sm_ct_tis_layout_data(selected, &typing_bytes, &typing_len);
+    int typing_rc = sm_tis_layout_data(selected, &typing_bytes, &typing_len);
     if (typing_rc == 0) {
-        typing_rc = sm_ct_tis_layout_data(layout, &typing_bytes, &typing_len);
+        typing_rc = sm_tis_layout_data(layout, &typing_bytes, &typing_len);
     }
     const uint8_t *ascii_bytes = NULL;
     size_t ascii_len = 0u;
-    int ascii_rc = sm_ct_tis_layout_data(ascii, &ascii_bytes, &ascii_len);
+    int ascii_rc = sm_tis_layout_data(ascii, &ascii_bytes, &ascii_len);
     if (typing_rc <= 0 || ascii_rc <= 0) {
         goto done;
     }
 
-    uint64_t id_hash = SM_CT_FNV1A_OFFSET;
+    uint64_t id_hash = SM_FNV1A_OFFSET;
     if (!sm_ct_hash_source_id(selected, &id_hash)
         || !sm_ct_hash_source_id(layout, &id_hash)
         || !sm_ct_hash_source_id(ascii, &id_hash)) {
         goto done;
     }
-    uint64_t primary_hash = sm_ct_fnv1a(SM_CT_FNV1A_OFFSET, typing_bytes, typing_len);
-    uint64_t ascii_hash = sm_ct_fnv1a(SM_CT_FNV1A_OFFSET, ascii_bytes, ascii_len);
+    uint64_t primary_hash = sm_fnv1a_64(SM_FNV1A_OFFSET, typing_bytes, typing_len);
+    uint64_t ascii_hash = sm_fnv1a_64(SM_FNV1A_OFFSET, ascii_bytes, ascii_len);
 
     if (g_ct_tap.has_fingerprint
         && g_ct_tap.fingerprint_hash == id_hash
@@ -1745,8 +1516,8 @@ static void sm_ct_refresh_letters(void) {
         goto done;
     }
 
-    SmCtKeyOutput primary_out[SM_CT_VIRTUAL_KEY_COUNT * 2u];
-    SmCtKeyOutput ascii_out[SM_CT_VIRTUAL_KEY_COUNT * 2u];
+    SmCtKeyOutput primary_out[SM_VIRTUAL_KEY_COUNT * 2u];
+    SmCtKeyOutput ascii_out[SM_VIRTUAL_KEY_COUNT * 2u];
     size_t primary_count = 0u;
     size_t ascii_count = 0u;
     UInt32 keyboard_type = (UInt32)LMGetKbdType();
@@ -2276,6 +2047,9 @@ int32_t spaceman_mac_command_tab_recover(
     if (out_cg_error != NULL) {
         *out_cg_error = 0;
     }
+    if (!sm_is_main_thread()) {
+        return SM_ERR_MAIN_THREAD;
+    }
     char marker_cstr[PATH_MAX];
     if (!sm_ct_copy_file_path(marker_path, marker_path_len, marker_cstr)) {
         return SM_ERR_INVALID;
@@ -2405,15 +2179,15 @@ static int32_t sm_ct_test_mock_set(uint32_t hotkey, bool enabled) {
     if (!enabled) {
         return 1001;
     }
-    uint32_t bit = (hotkey == SM_CT_SYMBOLIC_FORWARD) ? 1u
-        : (hotkey == SM_CT_SYMBOLIC_BACKWARD) ? 2u : 0u;
+    uint32_t bit = (hotkey == SM_SYMBOLIC_COMMAND_TAB) ? 1u
+        : (hotkey == SM_SYMBOLIC_COMMAND_SHIFT_TAB) ? 2u : 0u;
     g_ct_test_set_mask |= bit;
     return ((g_ct_test_fail_mask & bit) != 0u) ? 1000 : 0;
 }
 
 static bool sm_ct_test_mock_is(uint32_t hotkey) {
-    uint32_t bit = (hotkey == SM_CT_SYMBOLIC_FORWARD) ? 1u
-        : (hotkey == SM_CT_SYMBOLIC_BACKWARD) ? 2u : 0u;
+    uint32_t bit = (hotkey == SM_SYMBOLIC_COMMAND_TAB) ? 1u
+        : (hotkey == SM_SYMBOLIC_COMMAND_SHIFT_TAB) ? 2u : 0u;
     return (g_ct_test_readback_mask & bit) != 0u;
 }
 
@@ -2499,7 +2273,7 @@ static bool sm_ct_test_file_equals(const char *path, const char *expected) {
  *      RETAINS marker, exits non-zero.
  *   7. Injected transient failure then success -> writes `restored\n`, removes
  *      marker, exits 0.
- *   8. Pure `sm_ct_restore_both_with`: attempts hotkey 2 even when hotkey 1
+ *   8. Pure `sm_restore_command_tab_with`: attempts hotkey 2 even when hotkey 1
  *      fails, and returns `SM_RESTORE_READBACK_OFF` when readback is off.
  * Returns `SM_OK` on pass, or a negative step code (`-101..-189`) on failure. */
 SM_TEST_HOOK int32_t spaceman_mac_test_command_tab_watchdog(
@@ -2814,18 +2588,18 @@ SM_TEST_HOOK int32_t spaceman_mac_test_command_tab_watchdog(
     }
     (void)unlink(record);
 
-    /* Case 8: `sm_ct_restore_both_with` attempts both hotkeys independently and checks readback. */
+    /* Case 8: `sm_restore_command_tab_with` attempts both hotkeys independently and checks readback. */
     {
         uint32_t hk = 0u;
         int32_t cg_status = 0;
         g_ct_test_set_mask = 0u;
         g_ct_test_fail_mask = 1u; /* hotkey 1 fails */
         g_ct_test_readback_mask = 3u;
-        int32_t rc = sm_ct_restore_both_with(
+        int32_t rc = sm_restore_command_tab_with(
             sm_ct_test_mock_set, sm_ct_test_mock_is, &hk, &cg_status
         );
         if (rc != SM_ERR_FAILED || g_ct_test_set_mask != 3u
-            || hk != SM_CT_SYMBOLIC_FORWARD || cg_status != 1000) {
+            || hk != SM_SYMBOLIC_COMMAND_TAB || cg_status != 1000) {
             result = -180;
             goto cleanup;
         }
@@ -2833,11 +2607,11 @@ SM_TEST_HOOK int32_t spaceman_mac_test_command_tab_watchdog(
         g_ct_test_set_mask = 0u;
         g_ct_test_fail_mask = 0u;
         g_ct_test_readback_mask = 1u; /* hotkey 2 still reads off */
-        rc = sm_ct_restore_both_with(
+        rc = sm_restore_command_tab_with(
             sm_ct_test_mock_set, sm_ct_test_mock_is, &hk, &cg_status
         );
         if (rc != SM_RESTORE_READBACK_OFF || g_ct_test_set_mask != 3u
-            || hk != SM_CT_SYMBOLIC_BACKWARD) {
+            || hk != SM_SYMBOLIC_COMMAND_SHIFT_TAB) {
             result = -181;
             goto cleanup;
         }
@@ -2845,7 +2619,7 @@ SM_TEST_HOOK int32_t spaceman_mac_test_command_tab_watchdog(
         g_ct_test_set_mask = 0u;
         g_ct_test_fail_mask = 0u;
         g_ct_test_readback_mask = 3u;
-        rc = sm_ct_restore_both_with(
+        rc = sm_restore_command_tab_with(
             sm_ct_test_mock_set, sm_ct_test_mock_is, &hk, &cg_status
         );
         if (rc != SM_OK || g_ct_test_set_mask != 3u || hk != 0u || cg_status != 0) {
@@ -2922,4 +2696,116 @@ SM_TEST_HOOK int32_t spaceman_mac_test_command_tab_marker(
     return sm_ct_parse_marker_json(json, (size_t)json_len, out_agent_pid, out_watchdog_pid)
         ? SM_OK
         : SM_ERR_INVALID;
+}
+
+static bool sm_ct_test_read_outputs(
+    SmReader *r,
+    SmCtKeyOutput **out_items,
+    size_t *out_count,
+    int32_t *out_err
+) {
+    *out_items = NULL;
+    *out_count = 0u;
+    uint32_t count = 0u;
+    if (!sm_read_u32(r, &count) || count > 512u || count > sm_reader_remaining(r) / 7u) {
+        *out_err = SM_ERR_INVALID;
+        return false;
+    }
+    if (count == 0u) {
+        return true;
+    }
+    SmCtKeyOutput *items = (SmCtKeyOutput *)calloc((size_t)count, sizeof(SmCtKeyOutput));
+    if (items == NULL) {
+        *out_err = SM_ERR_FAILED;
+        return false;
+    }
+    for (uint32_t i = 0u; i < count; i++) {
+        uint16_t key_code = 0u;
+        uint8_t flags = 0u;
+        uint32_t scalar = 0u;
+        if (!sm_read_u16(r, &key_code)
+            || !sm_read_u8(r, &flags)
+            || (flags & (uint8_t)~(SM_KEY_FLAG_SHIFT | SM_KEY_FLAG_DEAD)) != 0u
+            || !sm_read_u32(r, &scalar)) {
+            free(items);
+            *out_err = SM_ERR_INVALID;
+            return false;
+        }
+        items[i] = (SmCtKeyOutput){
+            .key_code = key_code,
+            .shift = (flags & SM_KEY_FLAG_SHIFT) != 0u,
+            .dead = (flags & SM_KEY_FLAG_DEAD) != 0u,
+            .scalar = scalar,
+        };
+    }
+    *out_items = items;
+    *out_count = (size_t)count;
+    return true;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_command_tab_resolve_keys(
+    const uint8_t *payload,
+    uint64_t payload_len,
+    uint8_t *out,
+    uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len == NULL || (payload_len > 0u && payload == NULL)) {
+        return SM_ERR_INVALID;
+    }
+    *out_len = 0u;
+    SmReader r;
+    sm_reader_init(&r, payload, (size_t)payload_len);
+
+    SmCtKeyOutput *primary = NULL;
+    size_t primary_count = 0u;
+    SmCtKeyOutput *ascii = NULL;
+    size_t ascii_count = 0u;
+    int32_t err = SM_ERR_INVALID;
+    if (!sm_ct_test_read_outputs(&r, &primary, &primary_count, &err)) {
+        return err;
+    }
+    if (!sm_ct_test_read_outputs(&r, &ascii, &ascii_count, &err)) {
+        free(primary);
+        return err;
+    }
+
+    uint32_t query_count = 0u;
+    if (!sm_read_u32(&r, &query_count)
+        || query_count > 256u
+        || query_count > sm_reader_remaining(&r) / 4u
+        || sm_reader_remaining(&r) != (size_t)query_count * 4u) {
+        free(primary);
+        free(ascii);
+        return SM_ERR_INVALID;
+    }
+
+    uint64_t need = (uint64_t)query_count * 2ull;
+    *out_len = need;
+    if (need > out_cap) {
+        free(primary);
+        free(ascii);
+        return SM_ERR_BUFFER_TOO_SMALL;
+    }
+    if (need > 0u && out == NULL) {
+        free(primary);
+        free(ascii);
+        return SM_ERR_INVALID;
+    }
+
+    for (uint32_t i = 0u; i < query_count; i++) {
+        uint32_t ch = 0u;
+        if (!sm_read_u32(&r, &ch)) {
+            free(primary);
+            free(ascii);
+            return SM_ERR_INVALID;
+        }
+        uint16_t code = sm_ct_resolve_char_key(primary, primary_count, ascii, ascii_count, ch);
+        size_t off = (size_t)i * 2u;
+        out[off] = (uint8_t)(code & 0xffu);
+        out[off + 1u] = (uint8_t)((code >> 8) & 0xffu);
+    }
+    free(primary);
+    free(ascii);
+    return SM_OK;
 }

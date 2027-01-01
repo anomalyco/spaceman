@@ -94,58 +94,41 @@ static NSString *const kSmObjectReplacement = @"\uFFFC";
 @implementation SmStatusSnapshot
 @end
 
-static bool sm_status_read_nsstr(SmReader *r, NSString * __autoreleasing *out) {
-    const uint8_t *ptr = NULL;
-    uint32_t len = 0;
-    if (!sm_read_str(r, &ptr, &len)) {
-        return false;
-    }
-    *out = sm_nsstring_from_utf8(ptr, (size_t)len);
-    return true;
-}
-
-static bool sm_status_read_opt_nsstr(SmReader *r, NSString * __autoreleasing *out) {
-    bool present = false;
-    const uint8_t *ptr = NULL;
-    uint32_t len = 0;
-    if (!sm_read_opt_str(r, &present, &ptr, &len)) {
-        return false;
-    }
-    *out = present ? sm_nsstring_from_utf8(ptr, (size_t)len) : nil;
-    return true;
-}
+/* Explicit wire count caps guarding `arrayWithCapacity:` (present.blood clamps to u16::MAX, so
+ * these leave generous headroom above real display/workspace/window counts while rejecting bogus
+ * allocation-bomb counts alongside minimum-wire-byte checks). */
+static const uint16_t kSmStatusMaxNumbers = (uint16_t)SM_WORKSPACE_MAX;
+static const uint16_t kSmStatusMaxLayouts = 32u;
+static const uint16_t kSmStatusMaxTiles = 256u;
+static const uint16_t kSmStatusMaxSections = 32u;
+static const uint16_t kSmStatusMaxRows = (uint16_t)SM_WORKSPACE_MAX;
+static const uint16_t kSmStatusMaxPids = 256u;
 
 static SmStatusSnapshot *sm_status_decode(const uint8_t *payload, size_t len) {
+    if (payload == NULL || len < SM_WIRE_HEADER_SIZE) {
+        return nil;
+    }
     SmReader r;
     sm_reader_init(&r, payload, len);
     if (!sm_read_header(&r, (uint16_t)SM_WIRE_STATUS_ITEM)) {
         return nil;
     }
 
-    uint8_t visible = 0;
-    uint8_t automatic = 0;
-    uint8_t hudEnabled = 0;
-    uint8_t trusted = 0;
-    uint8_t login = 0;
-    uint8_t contentKind = 0;
-    if (!sm_read_u8(&r, &visible)
-        || !sm_read_u8(&r, &automatic)
-        || !sm_read_u8(&r, &hudEnabled)
-        || !sm_read_u8(&r, &trusted)
-        || !sm_read_u8(&r, &login)
-        || !sm_read_u8(&r, &contentKind)) {
-        return nil;
-    }
-    if (login > SM_LOGIN_REQUIRES_APPROVAL) {
+    bool ok = true;
+    bool visible = sm_read_bool_ok(&r, &ok);
+    bool automatic = sm_read_bool_ok(&r, &ok);
+    bool hudEnabled = sm_read_bool_ok(&r, &ok);
+    bool trusted = sm_read_bool_ok(&r, &ok);
+    uint8_t login = sm_read_u8_ok(&r, &ok);
+    uint8_t contentKind = sm_read_u8_ok(&r, &ok);
+    if (!ok || login > SM_LOGIN_REQUIRES_APPROVAL) {
         return nil;
     }
 
-    NSString *statusLine = nil;
-    NSString *secureInputLine = nil;
-    NSString *updateVersion = nil;
-    if (!sm_status_read_opt_nsstr(&r, &statusLine)
-        || !sm_status_read_opt_nsstr(&r, &secureInputLine)
-        || !sm_status_read_opt_nsstr(&r, &updateVersion)) {
+    NSString *statusLine = sm_read_opt_nsstring_ok(&r, &ok);
+    NSString *secureInputLine = sm_read_opt_nsstring_ok(&r, &ok);
+    NSString *updateVersion = sm_read_opt_nsstring_ok(&r, &ok);
+    if (!ok) {
         return nil;
     }
 
@@ -156,44 +139,39 @@ static SmStatusSnapshot *sm_status_decode(const uint8_t *payload, size_t len) {
     if (contentKind == SM_STATUS_CONTENT_PAUSED) {
         /* No content body. */
     } else if (contentKind == SM_STATUS_CONTENT_NUMBERS) {
-        uint16_t count = 0;
-        if (!sm_read_u16(&r, &count)) {
+        uint16_t count = sm_read_u16_ok(&r, &ok);
+        if (!ok || count > kSmStatusMaxNumbers || (size_t)count > sm_reader_remaining(&r) / 4u) {
             return nil;
         }
         numbers = [NSMutableArray arrayWithCapacity:count];
         for (uint16_t i = 0; i < count; i++) {
-            NSString *label = nil;
-            if (!sm_status_read_nsstr(&r, &label)) {
+            NSString *label = sm_read_nsstring_ok(&r, &ok);
+            if (!ok) {
                 return nil;
             }
             [numbers addObject:label];
         }
     } else if (contentKind == SM_STATUS_CONTENT_LAYOUTS) {
-        uint16_t count = 0;
-        if (!sm_read_u16(&r, &count)) {
+        uint16_t count = sm_read_u16_ok(&r, &ok);
+        if (!ok || count > kSmStatusMaxLayouts || (size_t)count > sm_reader_remaining(&r) / 9u) {
             return nil;
         }
         layouts = [NSMutableArray arrayWithCapacity:count];
         for (uint16_t i = 0; i < count; i++) {
-            NSString *workspace = nil;
-            NSString *display = nil;
-            uint8_t portrait = 0;
-            uint8_t isFullscreen = 0;
-            uint16_t tileCount = 0;
-            if (!sm_status_read_nsstr(&r, &workspace)
-                || !sm_status_read_opt_nsstr(&r, &display)
-                || !sm_read_u8(&r, &portrait)
-                || !sm_read_u8(&r, &isFullscreen)
-                || !sm_read_u16(&r, &tileCount)) {
-                return nil;
-            }
-            if (isFullscreen > 1) {
+            NSString *workspace = sm_read_nsstring_ok(&r, &ok);
+            NSString *display = sm_read_opt_nsstring_ok(&r, &ok);
+            bool portrait = sm_read_bool_ok(&r, &ok);
+            bool isFullscreen = sm_read_bool_ok(&r, &ok);
+            uint16_t tileCount = sm_read_u16_ok(&r, &ok);
+            if (!ok
+                || tileCount > kSmStatusMaxTiles
+                || (size_t)tileCount > sm_reader_remaining(&r) / 16u) {
                 return nil;
             }
             NSMutableArray<NSValue *> *tiles = [NSMutableArray arrayWithCapacity:tileCount];
             for (uint16_t j = 0; j < tileCount; j++) {
-                SmRect rect = {0, 0, 0, 0};
-                if (!sm_read_rect(&r, &rect)) {
+                SmRect rect = sm_read_rect_ok(&r, &ok);
+                if (!ok) {
                     return nil;
                 }
                 NSRect nsr = NSMakeRect(
@@ -207,8 +185,8 @@ static SmStatusSnapshot *sm_status_decode(const uint8_t *payload, size_t len) {
             SmStatusLayout *item = [[SmStatusLayout alloc] init];
             item.workspace = workspace;
             item.display = display;
-            item.portrait = portrait != 0;
-            item.fullscreen = isFullscreen != 0;
+            item.portrait = portrait ? YES : NO;
+            item.fullscreen = isFullscreen ? YES : NO;
             item.tiles = tiles;
             [layouts addObject:item];
         }
@@ -218,49 +196,48 @@ static SmStatusSnapshot *sm_status_decode(const uint8_t *payload, size_t len) {
     size_t contentEnd = r.at;
 
     size_t menuStart = r.at;
-    uint16_t sectionCount = 0;
-    if (!sm_read_u16(&r, &sectionCount)) {
+    uint16_t sectionCount = sm_read_u16_ok(&r, &ok);
+    if (!ok
+        || sectionCount > kSmStatusMaxSections
+        || (size_t)sectionCount > sm_reader_remaining(&r) / 7u) {
         return nil;
     }
     NSMutableArray<SmStatusMenuSection *> *sections =
         [NSMutableArray arrayWithCapacity:sectionCount];
     for (uint16_t i = 0; i < sectionCount; i++) {
-        NSString *display = nil;
-        uint8_t bindNumbers = 0;
-        uint16_t rowCount = 0;
-        if (!sm_status_read_nsstr(&r, &display)
-            || !sm_read_u8(&r, &bindNumbers)
-            || !sm_read_u16(&r, &rowCount)) {
+        NSString *display = sm_read_nsstring_ok(&r, &ok);
+        bool bindNumbers = sm_read_bool_ok(&r, &ok);
+        uint16_t rowCount = sm_read_u16_ok(&r, &ok);
+        if (!ok
+            || rowCount > kSmStatusMaxRows
+            || (size_t)rowCount > sm_reader_remaining(&r) / 12u) {
             return nil;
         }
         NSMutableArray<SmStatusMenuRow *> *rows = [NSMutableArray arrayWithCapacity:rowCount];
         for (uint16_t j = 0; j < rowCount; j++) {
-            uint8_t wsRaw = 0;
-            uint8_t current = 0;
-            NSString *label = nil;
-            NSString *keyEq = nil;
-            uint16_t pidCount = 0;
-            if (!sm_read_u8(&r, &wsRaw)
-                || !sm_read_u8(&r, &current)
-                || !sm_status_read_nsstr(&r, &label)
-                || !sm_status_read_nsstr(&r, &keyEq)
-                || !sm_read_u16(&r, &pidCount)) {
-                return nil;
-            }
-            if (wsRaw == SM_WORKSPACE_NONE || wsRaw > SM_WORKSPACE_MAX) {
+            uint8_t wsRaw = sm_read_u8_ok(&r, &ok);
+            bool current = sm_read_bool_ok(&r, &ok);
+            NSString *label = sm_read_nsstring_ok(&r, &ok);
+            NSString *keyEq = sm_read_nsstring_ok(&r, &ok);
+            uint16_t pidCount = sm_read_u16_ok(&r, &ok);
+            if (!ok
+                || wsRaw == SM_WORKSPACE_NONE
+                || wsRaw > SM_WORKSPACE_MAX
+                || pidCount > kSmStatusMaxPids
+                || (size_t)pidCount > sm_reader_remaining(&r) / 4u) {
                 return nil;
             }
             NSMutableArray<NSNumber *> *pids = [NSMutableArray arrayWithCapacity:pidCount];
             for (uint16_t k = 0; k < pidCount; k++) {
-                int32_t pid = 0;
-                if (!sm_read_i32(&r, &pid)) {
+                int32_t pid = sm_read_i32_ok(&r, &ok);
+                if (!ok) {
                     return nil;
                 }
                 [pids addObject:@(pid)];
             }
             SmStatusMenuRow *row = [[SmStatusMenuRow alloc] init];
             row.wsRaw = wsRaw;
-            row.current = current != 0;
+            row.current = current ? YES : NO;
             row.label = label;
             row.keyEquivalent = keyEq;
             row.pids = pids;
@@ -268,21 +245,21 @@ static SmStatusSnapshot *sm_status_decode(const uint8_t *payload, size_t len) {
         }
         SmStatusMenuSection *section = [[SmStatusMenuSection alloc] init];
         section.display = display;
-        section.bindNumberShortcuts = bindNumbers != 0;
+        section.bindNumberShortcuts = bindNumbers ? YES : NO;
         section.rows = rows;
         [sections addObject:section];
     }
     size_t menuEnd = r.at;
 
-    if (sm_reader_remaining(&r) != 0) {
+    if (!ok || sm_reader_remaining(&r) != 0) {
         return nil;
     }
 
     SmStatusSnapshot *snap = [[SmStatusSnapshot alloc] init];
-    snap.visible = visible != 0;
-    snap.automatic = automatic != 0;
-    snap.hudEnabled = hudEnabled != 0;
-    snap.trusted = trusted != 0;
+    snap.visible = visible ? YES : NO;
+    snap.automatic = automatic ? YES : NO;
+    snap.hudEnabled = hudEnabled ? YES : NO;
+    snap.trusted = trusted ? YES : NO;
     snap.loginStatus = login;
     snap.contentKind = snap.automatic ? contentKind : (uint8_t)SM_STATUS_CONTENT_PAUSED;
     snap.statusLine = statusLine;
@@ -1197,6 +1174,56 @@ NSView *sm_preview_build_status_item(const uint8_t *payload, size_t len, CGSize 
         initWithFrame:NSMakeRect(0.0, 0.0, size.width, size.height)];
     view.snapshot = snap;
     return view;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_status_decode(
+    const uint8_t *payload, uint64_t payload_len,
+    uint32_t *out_counts, uint64_t out_cap
+) {
+    if (payload == NULL && payload_len > 0u) {
+        return SM_ERR_INVALID;
+    }
+    if (out_counts != NULL && out_cap < 9u) {
+        return SM_ERR_BUFFER_TOO_SMALL;
+    }
+    @autoreleasepool {
+        SmStatusSnapshot *snap = sm_status_decode(payload, (size_t)payload_len);
+        if (snap == nil) {
+            return SM_ERR_INVALID;
+        }
+        if (out_counts != NULL) {
+            uint32_t flags = 0u;
+            if (snap.visible) { flags |= 1u << 0; }
+            if (snap.automatic) { flags |= 1u << 1; }
+            if (snap.hudEnabled) { flags |= 1u << 2; }
+            if (snap.trusted) { flags |= 1u << 3; }
+            if (snap.statusLine != nil) { flags |= 1u << 4; }
+            if (snap.secureInputLine != nil) { flags |= 1u << 5; }
+            if (snap.updateVersion != nil) { flags |= 1u << 6; }
+            uint32_t totalTiles = 0u;
+            for (SmStatusLayout *layout in snap.layouts) {
+                totalTiles += (uint32_t)layout.tiles.count;
+            }
+            uint32_t totalRows = 0u;
+            uint32_t totalPids = 0u;
+            for (SmStatusMenuSection *section in snap.sections) {
+                totalRows += (uint32_t)section.rows.count;
+                for (SmStatusMenuRow *row in section.rows) {
+                    totalPids += (uint32_t)row.pids.count;
+                }
+            }
+            out_counts[0] = flags;
+            out_counts[1] = (uint32_t)snap.loginStatus;
+            out_counts[2] = (uint32_t)snap.contentKind;
+            out_counts[3] = (uint32_t)snap.numbers.count;
+            out_counts[4] = (uint32_t)snap.layouts.count;
+            out_counts[5] = totalTiles;
+            out_counts[6] = (uint32_t)snap.sections.count;
+            out_counts[7] = totalRows;
+            out_counts[8] = totalPids;
+        }
+        return SM_OK;
+    }
 }
 
 SM_TEST_HOOK int32_t spaceman_mac_test_status_label_widths(

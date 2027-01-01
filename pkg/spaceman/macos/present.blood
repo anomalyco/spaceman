@@ -5,7 +5,14 @@
 /// Display identifiers are encoded as length-prefixed UTF-8 UUID strings (resolved by `displays.m`).
 namespace spaceman.macos
 
+priv const STATUS_MAX_NUMBERS: u64 = 106
+priv const STATUS_MAX_LAYOUTS: u64 = 32
+priv const STATUS_MAX_TILES: u64 = 256
+priv const STATUS_MAX_SECTIONS: u64 = 32
+priv const STATUS_MAX_ROWS: u64 = 106
+priv const STATUS_MAX_PIDS: u64 = 256
 priv const OVERLAY_MAX_DISPLAYS: u64 = 8
+priv const OVERLAY_MAX_WORKSPACES: u64 = 106
 priv const OVERLAY_MAX_APPS: u64 = 4
 priv const OVERLAY_MAX_WINDOWS: u64 = 32
 priv const GHOST_MAX_DISPLAYS: u64 = 8
@@ -55,14 +62,14 @@ priv fn present_encode_status_item(snapshot: StatusItem.Snapshot) -> Vec<u8> {
     match content {
         .Paused => {}
         .Numbers { labels } => {
-            let n = std.num.min(labels.len(), std.u16.MAX.to_u64())
+            let n = std.num.min(labels.len(), STATUS_MAX_NUMBERS)
             wire_write_u16(mut out, n.to_u16())
             for i in 0..n {
                 wire_write_str(mut out, labels[i])
             }
         }
         .Layouts { layouts } => {
-            let n = std.num.min(layouts.len(), std.u16.MAX.to_u64())
+            let n = std.num.min(layouts.len(), STATUS_MAX_LAYOUTS)
             wire_write_u16(mut out, n.to_u16())
             for i in 0..n {
                 let item = layouts[i]
@@ -76,7 +83,7 @@ priv fn present_encode_status_item(snapshot: StatusItem.Snapshot) -> Vec<u8> {
                     }
                     .Split { rects } => {
                         wire_write_u8(mut out, 0u8)
-                        let tile_n = std.num.min(rects.len(), std.u16.MAX.to_u64())
+                        let tile_n = std.num.min(rects.len(), STATUS_MAX_TILES)
                         wire_write_u16(mut out, tile_n.to_u16())
                         for j in 0..tile_n {
                             wire_write_rect(mut out, rects[j])
@@ -87,7 +94,7 @@ priv fn present_encode_status_item(snapshot: StatusItem.Snapshot) -> Vec<u8> {
         }
     }
     let section_n = if snapshot.automatic {
-        std.num.min(snapshot.menu.len(), std.u16.MAX.to_u64())
+        std.num.min(snapshot.menu.len(), STATUS_MAX_SECTIONS)
     } else {
         0u64
     }
@@ -101,7 +108,7 @@ priv fn present_encode_status_item(snapshot: StatusItem.Snapshot) -> Vec<u8> {
         } else {
             .Unbound
         }
-        let ws_n = std.num.min(section.workspaces.len(), std.u16.MAX.to_u64())
+        let ws_n = std.num.min(section.workspaces.len(), STATUS_MAX_ROWS)
         wire_write_u16(mut out, ws_n.to_u16())
         for j in 0..ws_n {
             let row = section.workspaces[j]
@@ -109,7 +116,7 @@ priv fn present_encode_status_item(snapshot: StatusItem.Snapshot) -> Vec<u8> {
             wire_write_u8(mut out, if row.current { 1u8 } else { 0u8 })
             wire_write_str(mut out, row.workspace.to_str())
             wire_write_str(mut out, StatusItem.row_key_equivalent(row.workspace, binding))
-            let pid_n = std.num.min(row.apps.len(), std.u16.MAX.to_u64())
+            let pid_n = std.num.min(row.apps.len(), STATUS_MAX_PIDS)
             wire_write_u16(mut out, pid_n.to_u16())
             for k in 0..pid_n {
                 wire_write_i32(mut out, row.apps[k])
@@ -274,7 +281,7 @@ priv fn present_encode_window_overlay(
                 wire_write_rect(mut out, display.screen)
                 wire_write_workspace(mut out, display.workspace)
                 wire_write_u8(mut out, if display.fullscreen { 1u8 } else { 0u8 })
-                let ws_n = std.num.min(display.workspaces.len(), std.u16.MAX.to_u64())
+                let ws_n = std.num.min(display.workspaces.len(), OVERLAY_MAX_WORKSPACES)
                 wire_write_u16(mut out, ws_n.to_u16())
                 for j in 0..ws_n {
                     let ws = display.workspaces[j]

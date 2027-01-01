@@ -553,23 +553,11 @@ static void sm_subs_release_all(SmSubList *subs, CFRunLoopRef run_loop) {
 /* ------------------------------------------------------------------------- */
 
 static SmAppId sm_app_id_for_running_app(NSRunningApplication *app, int32_t pid) {
-    SmAppId id;
-    id.pid = pid;
-    id.reserved = 0;
-    id.launched_at = 0;
-    NSDate *launch_date = app.launchDate;
-    if (launch_date != nil) {
-        double ms = launch_date.timeIntervalSince1970 * 1000.0;
-        if (isfinite(ms) && ms > 0.0 && ms < (double)LLONG_MAX) {
-            id.launched_at = (uint64_t)llround(ms);
-        }
-    } else {
-        uint64_t start_ms = 0;
-        bool zombie = false;
-        if (sm_proc_start_ms(pid, &start_ms, &zombie)) {
-            id.launched_at = start_ms;
-        }
-    }
+    SmAppId id = {
+        .launched_at = sm_launch_time_for_app(app, pid),
+        .pid = pid,
+        .reserved = 0,
+    };
     return id;
 }
 

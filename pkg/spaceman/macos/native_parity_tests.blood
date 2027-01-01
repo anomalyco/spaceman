@@ -1,0 +1,2345 @@
+/// Native macOS UI decoder, layout, and differential parity tests for `spaceman.macos`.
+///
+/// Every function and test body that touches `TestNative` guards directly with
+/// `if !(std.os.target() is .MacOs)` so Linux builds strip all `spaceman_mac_*` symbols.
+namespace spaceman.macos
+
+priv fn native_parity_status_header(automatic: u8, login: u8, content_kind: u8) -> Vec<u8> {
+    let out = wire_begin(SM_WIRE_STATUS_ITEM, 64u64)
+    wire_write_u8(mut out, 1u8) // visible
+    wire_write_u8(mut out, automatic)
+    wire_write_u8(mut out, 1u8) // hudEnabled
+    wire_write_u8(mut out, 1u8) // trusted
+    wire_write_u8(mut out, login)
+    wire_write_u8(mut out, content_kind)
+    wire_write_u8(mut out, 0u8) // statusLine = None
+    wire_write_u8(mut out, 0u8) // secureInputLine = None
+    wire_write_u8(mut out, 0u8) // updateVersion = None
+    out
+}
+
+priv fn native_parity_write_bad_utf8(mut out: Vec<u8>) {
+    wire_write_u32(mut out, 1u32)
+    wire_write_u8(mut out, 0xFFu8)
+}
+
+priv fn native_parity_onboarding_prefix() -> Vec<u8> {
+    let out = wire_begin(SM_WIRE_ONBOARDING, 96u64)
+    wire_write_u8(mut out, ONBOARDING_OP_OPEN)
+    wire_write_u8(mut out, SM_SETTINGS_APPEARANCE_DARK)
+    wire_write_u8(mut out, 0u8) // step = Welcome
+    wire_write_u8(mut out, 0u8) // direction = None
+    wire_write_u8(mut out, 0u8) // stepIndex
+    wire_write_u8(mut out, 4u8) // stepCount
+    wire_write_u8(mut out, 2u8) // accessibility = Granted
+    wire_write_u8(mut out, 0u8) // flags0
+    wire_write_u8(mut out, 0u8) // flags1
+    wire_write_u8(mut out, SM_LOGIN_DISABLED.to_u8())
+    wire_write_u8(mut out, 0u8) // loginError = None
+    out
+}
+
+priv fn native_parity_write_onboarding_try_it(mut out: Vec<u8>, keycap_down: u8) {
+    wire_write_u8(mut out, 0u8) // demoWorkspace
+    wire_write_u8(mut out, 0u8) // desk0.mode
+    wire_write_u8(mut out, 0u8) // desk0.focus
+    wire_write_u8(mut out, 0u8) // desk1.mode
+    wire_write_u8(mut out, 0u8) // desk1.focus
+    wire_write_u8(mut out, 0u8) // learnedCount
+    wire_write_u8(mut out, 7u8) // lessonCount
+    wire_write_u8(mut out, 0u8) // promptKind
+    wire_write_u8(mut out, 0u8) // promptIndex
+    wire_write_str(mut out, "Switch")
+    wire_write_u8(mut out, 1u8) // promptCapCount
+    wire_write_str(mut out, "1")
+    wire_write_u8(mut out, keycap_down)
+    wire_write_str(mut out, "alt")
+}
+
+priv fn native_parity_tristate(code: u8) -> Option<bool> {
+    if code == 0u8 {
+        .None
+    } else if code == 1u8 {
+        .Some(false)
+    } else {
+        .Some(true)
+    }
+}
+
+priv fn native_parity_assert_wm_match(
+    bundle_id: Option<str>,
+    executable: Option<str>,
+) needs { TestNative, std.mem.Arena } {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    let payload = Vec.with_capacity_u8(64u64)
+    wire_write_optional_str(mut payload, bundle_id)
+    wire_write_optional_str(mut payload, executable)
+    let out: [u8] = std.slice.new<u8>(128u64, 0u8)
+    let out_len: u64 = 0u64
+    assert TestNative.test_onboarding_conflicts(1u8, payload, mut out, mut out_len) == SM_OK
+    let cursor = wire_cursor_new()
+    let .Ok(actual) = try wire_read_optional_str(out[0u64..out_len], mut cursor) else {
+        assert false
+        return
+    }
+    assert cursor.at == out_len
+    let expected = spaceman.OnboardingConflict.window_manager_name(bundle_id, executable)
+    assert actual == expected
+}
+
+test "native status item decoder accepts valid snapshots and rejects malformed bytes" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let counts: [u32] = std.slice.new<u32>(9u64, 0u32)
+        let small: [u32] = std.slice.new<u32>(8u64, 0u32)
+        let empty: [u8; 0] = []
+
+        // Valid Layouts snapshot with all optional lines, 2 layouts (2 tiles), 1 section, 2 rows, 3 PIDs.
+        let snap = StatusItem.Snapshot.default()
+        snap.visible = true
+        snap.automatic = true
+        snap.hud_enabled = true
+        snap.trusted = true
+        snap.login_status = .RequiresApproval
+        snap.status_line = .Some("Running")
+        snap.secure_input_line = .Some("1Password")
+        snap.update_version = .Some("0.3.12")
+        snap.set_layouts([
+            spaceman.runtime.WorkspaceLayout {
+                workspace: "1"
+                mode: .Fullscreen
+                portrait: true
+                display: .Some("Main")
+            },
+            spaceman.runtime.WorkspaceLayout {
+                workspace: "2"
+                mode: .Split {
+                    rects: [
+                        spaceman.Rect { x: 0, y: 0, width: 50, height: 100 },
+                        spaceman.Rect { x: 50, y: 0, width: 50, height: 100 },
+                    ]
+                }
+                portrait: false
+                display: .None
+            },
+        ])
+        snap.set_menu([
+            spaceman.runtime.DisplayWorkspaces {
+                display: "Main"
+                bind_number_shortcuts: true
+                workspaces: [
+                    spaceman.runtime.MenuWorkspace {
+                        workspace: spaceman.WorkspaceId.one()
+                        current: true
+                        apps: [101i32, 202i32]
+                    },
+                    spaceman.runtime.MenuWorkspace {
+                        workspace: spaceman.WorkspaceId.two()
+                        current: false
+                        apps: [303i32]
+                    },
+                ]
+            },
+        ])
+        let valid = present_encode_status_item(snap)
+        assert TestNative.test_status_decode(valid, mut small) == SM_ERR_BUFFER_TOO_SMALL
+        assert TestNative.test_status_decode(valid, mut counts) == SM_OK
+        assert counts[0u64] == 0x7Fu32
+        assert counts[1u64] == SM_LOGIN_REQUIRES_APPROVAL.to_u32()
+        assert counts[2u64] == SM_STATUS_CONTENT_LAYOUTS.to_u32()
+        assert counts[3u64] == 0u32
+        assert counts[4u64] == 2u32
+        assert counts[5u64] == 2u32
+        assert counts[6u64] == 1u32
+        assert counts[7u64] == 2u32
+        assert counts[8u64] == 3u32
+
+        // Valid Numbers snapshot.
+        let num_snap = StatusItem.Snapshot.default()
+        num_snap.set_automatic(.On)
+        num_snap.set_numbers(["1", "M"])
+        let valid_nums = present_encode_status_item(num_snap)
+        assert TestNative.test_status_decode(valid_nums, mut counts) == SM_OK
+        assert counts[2u64] == SM_STATUS_CONTENT_NUMBERS.to_u32()
+        assert counts[3u64] == 2u32
+        assert counts[4u64] == 0u32
+
+        // Raw paused payload coerces effective contentKind to PAUSED and drops menu sections.
+        let paused_raw = native_parity_status_header(0u8, 0u8, SM_STATUS_CONTENT_NUMBERS)
+        wire_write_u16(mut paused_raw, 1u16)
+        wire_write_str(mut paused_raw, "1")
+        wire_write_u16(mut paused_raw, 1u16)
+        wire_write_str(mut paused_raw, "Main")
+        wire_write_u8(mut paused_raw, 1u8)
+        wire_write_u16(mut paused_raw, 0u16)
+        assert TestNative.test_status_decode(paused_raw, mut counts) == SM_OK
+        assert counts[2u64] == SM_STATUS_CONTENT_PAUSED.to_u32()
+        assert counts[6u64] == 0u32
+
+        // Empty, truncated, trailing byte, and wrong header kind.
+        assert TestNative.test_status_decode(empty, mut counts) == SM_ERR_INVALID
+        assert TestNative.test_status_decode(valid[0u64..valid.len() - 1u64], mut counts)
+            == SM_ERR_INVALID
+        let trailing = valid.clone()
+        trailing.push(0u8)
+        assert TestNative.test_status_decode(trailing, mut counts) == SM_ERR_INVALID
+        assert TestNative.test_status_decode(switcher_encode(.Hide), mut counts) == SM_ERR_INVALID
+
+        // Strict 0/1 boolean bytes: visible (8), automatic (9), hudEnabled (10), trusted (11).
+        for offset in 8u64..12u64 {
+            let bad = native_with_byte(valid, offset, 2u8)
+            assert TestNative.test_status_decode(bad, mut counts) == SM_ERR_INVALID
+        }
+        // Invalid loginStatus (12), contentKind (13), and optional-string tag (14).
+        assert TestNative.test_status_decode(native_with_byte(valid, 12u64, 3u8), mut counts)
+            == SM_ERR_INVALID
+        assert TestNative.test_status_decode(native_with_byte(valid, 13u64, 3u8), mut counts)
+            == SM_ERR_INVALID
+        assert TestNative.test_status_decode(native_with_byte(valid, 14u64, 2u8), mut counts)
+            == SM_ERR_INVALID
+
+        // Strict 0/1 on portrait and isFullscreen.
+        for bad_field in 0u64..2u64 {
+            let raw = native_parity_status_header(1u8, 0u8, SM_STATUS_CONTENT_LAYOUTS)
+            wire_write_u16(mut raw, 1u16)
+            wire_write_str(mut raw, "1")
+            wire_write_u8(mut raw, 0u8)
+            wire_write_u8(mut raw, if bad_field == 0u64 { 2u8 } else { 0u8 })
+            wire_write_u8(mut raw, if bad_field == 1u64 { 2u8 } else { 0u8 })
+            wire_write_u16(mut raw, 0u16)
+            wire_write_u16(mut raw, 0u16)
+            assert TestNative.test_status_decode(raw, mut counts) == SM_ERR_INVALID
+        }
+
+        // Strict 0/1 on bindNumbers and current, plus invalid workspace IDs (0 and 107).
+        for case_index in 0u64..4u64 {
+            let raw = native_parity_status_header(1u8, 0u8, SM_STATUS_CONTENT_PAUSED)
+            wire_write_u16(mut raw, 1u16)
+            wire_write_str(mut raw, "Main")
+            wire_write_u8(mut raw, if case_index == 0u64 { 2u8 } else { 1u8 })
+            wire_write_u16(mut raw, 1u16)
+            let ws_raw: u8 = if case_index == 2u64 {
+                0u8
+            } else if case_index == 3u64 {
+                107u8
+            } else {
+                1u8
+            }
+            wire_write_u8(mut raw, ws_raw)
+            wire_write_u8(mut raw, if case_index == 1u64 { 2u8 } else { 0u8 })
+            wire_write_str(mut raw, "1")
+            wire_write_str(mut raw, "1")
+            wire_write_u16(mut raw, 0u16)
+            assert TestNative.test_status_decode(raw, mut counts) == SM_ERR_INVALID
+        }
+
+        // Invalid UTF-8 rejected in optional statusLine, number label, and section display.
+        let bad_status_line = wire_begin(SM_WIRE_STATUS_ITEM, 32u64)
+        wire_write_u8(mut bad_status_line, 1u8)
+        wire_write_u8(mut bad_status_line, 0u8)
+        wire_write_u8(mut bad_status_line, 1u8)
+        wire_write_u8(mut bad_status_line, 1u8)
+        wire_write_u8(mut bad_status_line, 0u8)
+        wire_write_u8(mut bad_status_line, SM_STATUS_CONTENT_PAUSED)
+        wire_write_u8(mut bad_status_line, 1u8)
+        native_parity_write_bad_utf8(mut bad_status_line)
+        wire_write_u8(mut bad_status_line, 0u8)
+        wire_write_u8(mut bad_status_line, 0u8)
+        wire_write_u16(mut bad_status_line, 0u16)
+        assert TestNative.test_status_decode(bad_status_line, mut counts) == SM_ERR_INVALID
+
+        let bad_num_utf8 = native_parity_status_header(1u8, 0u8, SM_STATUS_CONTENT_NUMBERS)
+        wire_write_u16(mut bad_num_utf8, 1u16)
+        native_parity_write_bad_utf8(mut bad_num_utf8)
+        wire_write_u16(mut bad_num_utf8, 0u16)
+        assert TestNative.test_status_decode(bad_num_utf8, mut counts) == SM_ERR_INVALID
+
+        let bad_sec_utf8 = native_parity_status_header(1u8, 0u8, SM_STATUS_CONTENT_PAUSED)
+        wire_write_u16(mut bad_sec_utf8, 1u16)
+        native_parity_write_bad_utf8(mut bad_sec_utf8)
+        wire_write_u8(mut bad_sec_utf8, 0u8)
+        wire_write_u16(mut bad_sec_utf8, 0u16)
+        assert TestNative.test_status_decode(bad_sec_utf8, mut counts) == SM_ERR_INVALID
+
+        // Explicit count caps (fully backed with bytes so the cap itself triggers, not EOF).
+        let over_nums = native_parity_status_header(1u8, 0u8, SM_STATUS_CONTENT_NUMBERS)
+        wire_write_u16(mut over_nums, 107u16)
+        for _ in 0u64..107u64 {
+            wire_write_str(mut over_nums, "")
+        }
+        wire_write_u16(mut over_nums, 0u16)
+        assert TestNative.test_status_decode(over_nums, mut counts) == SM_ERR_INVALID
+
+        let over_layouts = native_parity_status_header(1u8, 0u8, SM_STATUS_CONTENT_LAYOUTS)
+        wire_write_u16(mut over_layouts, 33u16)
+        for _ in 0u64..33u64 {
+            wire_write_str(mut over_layouts, "")
+            wire_write_u8(mut over_layouts, 0u8)
+            wire_write_u8(mut over_layouts, 0u8)
+            wire_write_u8(mut over_layouts, 0u8)
+            wire_write_u16(mut over_layouts, 0u16)
+        }
+        wire_write_u16(mut over_layouts, 0u16)
+        assert TestNative.test_status_decode(over_layouts, mut counts) == SM_ERR_INVALID
+
+        let over_tiles = native_parity_status_header(1u8, 0u8, SM_STATUS_CONTENT_LAYOUTS)
+        wire_write_u16(mut over_tiles, 1u16)
+        wire_write_str(mut over_tiles, "1")
+        wire_write_u8(mut over_tiles, 0u8)
+        wire_write_u8(mut over_tiles, 0u8)
+        wire_write_u8(mut over_tiles, 0u8)
+        wire_write_u16(mut over_tiles, 257u16)
+        let unit = spaceman.Rect { x: 0, y: 0, width: 1, height: 1 }
+        for _ in 0u64..257u64 {
+            wire_write_rect(mut over_tiles, unit)
+        }
+        wire_write_u16(mut over_tiles, 0u16)
+        assert TestNative.test_status_decode(over_tiles, mut counts) == SM_ERR_INVALID
+
+        let over_sections = native_parity_status_header(1u8, 0u8, SM_STATUS_CONTENT_PAUSED)
+        wire_write_u16(mut over_sections, 33u16)
+        for _ in 0u64..33u64 {
+            wire_write_str(mut over_sections, "")
+            wire_write_u8(mut over_sections, 0u8)
+            wire_write_u16(mut over_sections, 0u16)
+        }
+        assert TestNative.test_status_decode(over_sections, mut counts) == SM_ERR_INVALID
+
+        let over_rows = native_parity_status_header(1u8, 0u8, SM_STATUS_CONTENT_PAUSED)
+        wire_write_u16(mut over_rows, 1u16)
+        wire_write_str(mut over_rows, "Main")
+        wire_write_u8(mut over_rows, 0u8)
+        wire_write_u16(mut over_rows, 107u16)
+        for _ in 0u64..107u64 {
+            wire_write_u8(mut over_rows, 1u8)
+            wire_write_u8(mut over_rows, 0u8)
+            wire_write_str(mut over_rows, "")
+            wire_write_str(mut over_rows, "")
+            wire_write_u16(mut over_rows, 0u16)
+        }
+        assert TestNative.test_status_decode(over_rows, mut counts) == SM_ERR_INVALID
+
+        let over_pids = native_parity_status_header(1u8, 0u8, SM_STATUS_CONTENT_PAUSED)
+        wire_write_u16(mut over_pids, 1u16)
+        wire_write_str(mut over_pids, "Main")
+        wire_write_u8(mut over_pids, 0u8)
+        wire_write_u16(mut over_pids, 1u16)
+        wire_write_u8(mut over_pids, 1u8)
+        wire_write_u8(mut over_pids, 0u8)
+        wire_write_str(mut over_pids, "1")
+        wire_write_str(mut over_pids, "")
+        wire_write_u16(mut over_pids, 257u16)
+        for _ in 0u64..257u64 {
+            wire_write_i32(mut over_pids, 10i32)
+        }
+        assert TestNative.test_status_decode(over_pids, mut counts) == SM_ERR_INVALID
+    }
+}
+
+test "native switcher decoder and layout invariants" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let counts: [u32] = std.slice.new<u32>(8u64, 0u32)
+        let small: [u32] = std.slice.new<u32>(7u64, 0u32)
+        let empty: [u8; 0] = []
+
+        let hide = switcher_encode(.Hide)
+        assert TestNative.test_switcher_decode(hide, mut counts) == SM_OK
+        assert counts[0u64] == SWITCHER_OP_HIDE.to_u32()
+        assert counts[1u64] == 0u32
+        assert counts[2u64] == 0u32
+
+        let show = switcher_encode(.Show { snapshot: switcher_test_full_snapshot() })
+        assert TestNative.test_switcher_decode(show, mut small) == SM_ERR_BUFFER_TOO_SMALL
+        assert TestNative.test_switcher_decode(show, mut counts) == SM_OK
+        assert counts[0u64] == SWITCHER_OP_SHOW.to_u32()
+        // reduceMotion (1) | inDesks (4) | hasSelected (8) | previewDrag (16)
+        assert counts[1u64] == 29u32
+        assert counts[2u64] == 4u32
+        assert counts[3u64] == 4u32
+        assert counts[4u64] == 2u32
+        assert counts[5u64] == 4u32
+        assert counts[6u64] == 2u32
+        assert counts[7u64] == 1u32
+
+        let update_snap = switcher_test_full_snapshot()
+        update_snap.current_only = true
+        update_snap.preview_drag = .None
+        let update = switcher_encode(.Update { snapshot: update_snap })
+        assert TestNative.test_switcher_decode(update, mut counts) == SM_OK
+        assert counts[0u64] == SWITCHER_OP_UPDATE.to_u32()
+        assert counts[1u64] == 15u32
+
+        // Empty, truncated, trailing byte, wrong kind, and non-0/1 hasSelected (offset 13).
+        assert TestNative.test_switcher_decode(empty, mut counts) == SM_ERR_INVALID
+        assert TestNative.test_switcher_decode(show[0u64..show.len() - 1u64], mut counts)
+            == SM_ERR_INVALID
+        let trailing = show.clone()
+        trailing.push(0u8)
+        assert TestNative.test_switcher_decode(trailing, mut counts) == SM_ERR_INVALID
+        assert TestNative.test_switcher_decode(onboarding_encode(.Close), mut counts)
+            == SM_ERR_INVALID
+        assert TestNative.test_switcher_decode(native_with_byte(show, 13u64, 2u8), mut counts)
+            == SM_ERR_INVALID
+
+        // Invalid UTF-8 in display ID and over-cap app/display counts.
+        let bad_utf8 = wire_begin(SM_WIRE_SWITCHER, 48u64)
+        wire_write_u8(mut bad_utf8, SWITCHER_OP_SHOW)
+        wire_write_u8(mut bad_utf8, SM_SETTINGS_APPEARANCE_DARK)
+        wire_write_u8(mut bad_utf8, 0u8) // flags
+        wire_write_u8(mut bad_utf8, 0u8) // activeWorkspace
+        wire_write_u8(mut bad_utf8, 0u8) // focusedVisibleWorkspace
+        wire_write_u8(mut bad_utf8, 0u8) // hasSelected
+        wire_write_u16(mut bad_utf8, 0u16) // appCount
+        wire_write_u16(mut bad_utf8, 1u16) // displayCount
+        native_parity_write_bad_utf8(mut bad_utf8)
+        wire_write_u8(mut bad_utf8, 0u8) // visible
+        wire_write_u8(mut bad_utf8, 0u8) // portrait
+        wire_write_u16(mut bad_utf8, 0u16) // wsCount
+        wire_write_u8(mut bad_utf8, 0u8) // hasPreviewDrag
+        assert TestNative.test_switcher_decode(bad_utf8, mut counts) == SM_ERR_INVALID
+
+        let over_apps = wire_begin(SM_WIRE_SWITCHER, 32u64)
+        wire_write_u8(mut over_apps, SWITCHER_OP_SHOW)
+        wire_write_u8(mut over_apps, SM_SETTINGS_APPEARANCE_DARK)
+        wire_write_u8(mut over_apps, 0u8)
+        wire_write_u8(mut over_apps, 0u8)
+        wire_write_u8(mut over_apps, 0u8)
+        wire_write_u8(mut over_apps, 0u8)
+        wire_write_u16(mut over_apps, (SWITCHER_MAX_APPS + 1u64).to_u16())
+        assert TestNative.test_switcher_decode(over_apps, mut counts) == SM_ERR_INVALID
+
+        let over_displays = wire_begin(SM_WIRE_SWITCHER, 32u64)
+        wire_write_u8(mut over_displays, SWITCHER_OP_SHOW)
+        wire_write_u8(mut over_displays, SM_SETTINGS_APPEARANCE_DARK)
+        wire_write_u8(mut over_displays, 0u8)
+        wire_write_u8(mut over_displays, 0u8)
+        wire_write_u8(mut over_displays, 0u8)
+        wire_write_u8(mut over_displays, 0u8)
+        wire_write_u16(mut over_displays, 0u16)
+        wire_write_u16(mut over_displays, (SWITCHER_MAX_DISPLAYS + 1u64).to_u16())
+        assert TestNative.test_switcher_decode(over_displays, mut counts) == SM_ERR_INVALID
+
+        // FullscreenDeck (2/4/10/32 landscape+portrait), tall multi-display fit, and spring inversion.
+        assert TestNative.test_switcher_layout() == 0i32
+    }
+}
+
+test "native onboarding decoder accepts valid snapshots and rejects malformed bytes" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let counts: [u32] = std.slice.new<u32>(8u64, 0u32)
+        let small: [u32] = std.slice.new<u32>(7u64, 0u32)
+        let empty: [u8; 0] = []
+
+        let close = onboarding_encode(.Close)
+        assert TestNative.test_onboarding_decode(close, mut counts) == SM_OK
+        assert counts[0u64] == ONBOARDING_OP_CLOSE.to_u32()
+
+        let open = onboarding_encode(.Open { snapshot: onboarding_test_full_snapshot() })
+        assert TestNative.test_onboarding_decode(open, mut small) == SM_ERR_BUFFER_TOO_SMALL
+        assert TestNative.test_onboarding_decode(open, mut counts) == SM_OK
+        assert counts[0u64] == ONBOARDING_OP_OPEN.to_u32()
+        assert counts[1u64] == 2u32 // Arrange
+        assert counts[2u64] == 3u32 // conflicts
+        assert counts[3u64] == 2u32 // workspaces
+        assert counts[4u64] == 3u32 // total_tiles
+        assert counts[5u64] == 1u32 // floating
+        assert counts[6u64] == 3u32 // prompt_keycaps
+        let expected_f0 = (ONBOARDING_F0_REDUCE_MOTION
+            | ONBOARDING_F0_READY
+            | ONBOARDING_F0_CAN_GO_BACK
+            | ONBOARDING_F0_MANUAL
+            | ONBOARDING_F0_LAUNCH_AT_LOGIN
+            | ONBOARDING_F0_FLOAT_WINDOW).to_u32()
+        let expected_packed = expected_f0
+            | (ONBOARDING_F1_SHOW_MODIFIER_PICKER.to_u32() << 8)
+            | (2u32 << 16)
+            | (SM_SETTINGS_LOGIN_FAILED.to_u32() << 24)
+        assert counts[7u64] == expected_packed
+
+        // Encoder skips unencodable WindowManager conflicts (pid <= 1 or empty name).
+        let filtered_snap = onboarding_test_full_snapshot()
+        filtered_snap.conflicts = [
+            .StageManager,
+            .WindowManager { pid: 0i32, bundle_id: "bobko.aerospace", name: "AeroSpace" },
+            .WindowManager { pid: 1i32, bundle_id: "bobko.aerospace", name: "AeroSpace" },
+            .WindowManager { pid: 42i32, bundle_id: "bobko.aerospace", name: "" },
+            .WindowManager { pid: 2i32, bundle_id: "bobko.aerospace", name: "AeroSpace" },
+        ]
+        let filtered = onboarding_encode(.Update { snapshot: filtered_snap })
+        assert TestNative.test_onboarding_decode(filtered, mut counts) == SM_OK
+        assert counts[0u64] == ONBOARDING_OP_UPDATE.to_u32()
+        assert counts[2u64] == 2u32
+
+        // Empty, truncated, trailing byte, and wrong header kind.
+        assert TestNative.test_onboarding_decode(empty, mut counts) == SM_ERR_INVALID
+        assert TestNative.test_onboarding_decode(open[0u64..open.len() - 1u64], mut counts)
+            == SM_ERR_INVALID
+        let trailing = open.clone()
+        trailing.push(0u8)
+        assert TestNative.test_onboarding_decode(trailing, mut counts) == SM_ERR_INVALID
+        assert TestNative.test_onboarding_decode(switcher_encode(.Hide), mut counts)
+            == SM_ERR_INVALID
+
+        // Raw WindowManager conflicts with pid == 0, pid == 1, or empty name are rejected.
+        for case_index in 0u64..3u64 {
+            let raw = native_parity_onboarding_prefix()
+            wire_write_str(mut raw, "Accessibility")
+            wire_write_str(mut raw, "Hint")
+            wire_write_u8(mut raw, 0u8) // undoNotice
+            wire_write_u16(mut raw, 1u16)
+            wire_write_u8(mut raw, ONBOARDING_CONFLICT_WINDOW_MANAGER)
+            let pid = if case_index == 0u64 { 0i32 } else if case_index == 1u64 { 1i32 } else { 50i32 }
+            let name = if case_index == 2u64 { "" } else { "AeroSpace" }
+            wire_write_i32(mut raw, pid)
+            wire_write_str(mut raw, "bobko.aerospace")
+            wire_write_str(mut raw, name)
+            wire_write_u16(mut raw, 0u16) // workspaces
+            wire_write_u16(mut raw, 0u16) // floating
+            native_parity_write_onboarding_try_it(mut raw, 0u8)
+            assert TestNative.test_onboarding_decode(raw, mut counts) == SM_ERR_INVALID
+        }
+
+        // Strict 0/1 on prompt keycap `down`.
+        let bad_down = native_parity_onboarding_prefix()
+        wire_write_str(mut bad_down, "Accessibility")
+        wire_write_str(mut bad_down, "Hint")
+        wire_write_u8(mut bad_down, 0u8)
+        wire_write_u16(mut bad_down, 0u16)
+        wire_write_u16(mut bad_down, 0u16)
+        wire_write_u16(mut bad_down, 0u16)
+        native_parity_write_onboarding_try_it(mut bad_down, 2u8)
+        assert TestNative.test_onboarding_decode(bad_down, mut counts) == SM_ERR_INVALID
+
+        // Invalid UTF-8 in permissionListName.
+        let bad_utf8 = native_parity_onboarding_prefix()
+        native_parity_write_bad_utf8(mut bad_utf8)
+        wire_write_str(mut bad_utf8, "Hint")
+        wire_write_u8(mut bad_utf8, 0u8)
+        wire_write_u16(mut bad_utf8, 0u16)
+        wire_write_u16(mut bad_utf8, 0u16)
+        wire_write_u16(mut bad_utf8, 0u16)
+        native_parity_write_onboarding_try_it(mut bad_utf8, 0u8)
+        assert TestNative.test_onboarding_decode(bad_utf8, mut counts) == SM_ERR_INVALID
+
+        // Over-cap conflict and workspace counts.
+        let over_conflicts = native_parity_onboarding_prefix()
+        wire_write_str(mut over_conflicts, "Accessibility")
+        wire_write_str(mut over_conflicts, "Hint")
+        wire_write_u8(mut over_conflicts, 0u8)
+        wire_write_u16(mut over_conflicts, (ONBOARDING_MAX_CONFLICTS + 1u64).to_u16())
+        assert TestNative.test_onboarding_decode(over_conflicts, mut counts) == SM_ERR_INVALID
+
+        let over_ws = native_parity_onboarding_prefix()
+        wire_write_str(mut over_ws, "Accessibility")
+        wire_write_str(mut over_ws, "Hint")
+        wire_write_u8(mut over_ws, 0u8)
+        wire_write_u16(mut over_ws, 0u16)
+        wire_write_u16(mut over_ws, (ONBOARDING_MAX_WORKSPACES + 1u64).to_u16())
+        assert TestNative.test_onboarding_decode(over_ws, mut counts) == SM_ERR_INVALID
+    }
+}
+
+test "native onboarding conflicts match Blood OnboardingConflict spec" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let empty: [u8; 0] = []
+        let tiny: [u8] = std.slice.new<u8>(4u64, 0u8)
+        let out: [u8] = std.slice.new<u8>(1024u64, 0u8)
+        let out_len: u64 = 0u64
+
+        // Mode 0: kSmKnownWms matches KNOWN_WINDOW_MANAGERS in exact order and content.
+        assert TestNative.test_onboarding_conflicts(0u8, [0u8], mut out, mut out_len)
+            == SM_ERR_INVALID
+        assert TestNative.test_onboarding_conflicts(0u8, empty, mut tiny, mut out_len)
+            == SM_ERR_BUFFER_TOO_SMALL
+        assert out_len > 4u64
+        assert TestNative.test_onboarding_conflicts(0u8, empty, mut out, mut out_len) == SM_OK
+        let cursor = wire_cursor_new()
+        let .Ok(count) = try wire_read_u32(out[0u64..out_len], mut cursor) else {
+            assert false
+            return
+        }
+        assert count.to_u64() == spaceman.KNOWN_WINDOW_MANAGERS.len()
+        for i in 0u64..spaceman.KNOWN_WINDOW_MANAGERS.len() {
+            let .Ok(bundle_id) = try wire_read_str(out[0u64..out_len], mut cursor) else {
+                assert false
+                return
+            }
+            let .Ok(name) = try wire_read_str(out[0u64..out_len], mut cursor) else {
+                assert false
+                return
+            }
+            let known = spaceman.KNOWN_WINDOW_MANAGERS[i]
+            assert bundle_id == known.bundle_id
+            assert name == known.name
+        }
+        assert cursor.at == out_len
+
+        // Mode 1: strict ASCII case-insensitive matching against window_manager_name.
+        for known in spaceman.KNOWN_WINDOW_MANAGERS {
+            native_parity_assert_wm_match(.Some(known.bundle_id.clone()), .None)
+            native_parity_assert_wm_match(.Some(std.text.ascii_lower_str(known.bundle_id)), .None)
+        }
+        native_parity_assert_wm_match(.Some("BOBKO.AEROSPACE"), .None)
+        native_parity_assert_wm_match(.Some("COM.KNOLLSOFT.RECTANGLE"), .None)
+        native_parity_assert_wm_match(.Some("COM.KAIMRGN.LOOP"), .None)
+        native_parity_assert_wm_match(.None, .Some("yabai"))
+        native_parity_assert_wm_match(.None, .Some("YABAI"))
+        native_parity_assert_wm_match(.None, .Some("YaBaI"))
+        native_parity_assert_wm_match(.Some("com.apple.Safari"), .Some("yabai"))
+        native_parity_assert_wm_match(.Some("bobko.aerospace"), .Some("yabai"))
+        native_parity_assert_wm_match(.None, .Some("yaba\u{0131}"))
+        native_parity_assert_wm_match(.Some("bobko.aerospac\u{00e9}"), .None)
+        native_parity_assert_wm_match(.Some("com.apple.Terminal"), .Some("Terminal"))
+        native_parity_assert_wm_match(.None, .None)
+
+        // Mode 2: label and action_label parity (plus empty-name fallback "Another app is running").
+        let cases: Vec<spaceman.OnboardingConflict> = [
+            .StageManager,
+            .EdgeTiling,
+            .OtherWindowManager { bundle_id: "bobko.aerospace", name: "AeroSpace", pid: 10i32 },
+            .OtherWindowManager { bundle_id: "", name: "yabai", pid: 11i32 },
+        ]
+        for item in cases {
+            let req = Vec.with_capacity_u8(32u64)
+            match item {
+                .StageManager => {
+                    wire_write_u8(mut req, ONBOARDING_CONFLICT_STAGE_MANAGER)
+                    wire_write_str(mut req, "")
+                }
+                .EdgeTiling => {
+                    wire_write_u8(mut req, ONBOARDING_CONFLICT_EDGE_TILING)
+                    wire_write_str(mut req, "")
+                }
+                .OtherWindowManager { name, .. } => {
+                    wire_write_u8(mut req, ONBOARDING_CONFLICT_WINDOW_MANAGER)
+                    wire_write_str(mut req, name)
+                }
+            }
+            assert TestNative.test_onboarding_conflicts(2u8, req, mut out, mut out_len) == SM_OK
+            let lc = wire_cursor_new()
+            let .Ok(label) = try wire_read_str(out[0u64..out_len], mut lc) else {
+                assert false
+                return
+            }
+            let .Ok(action) = try wire_read_str(out[0u64..out_len], mut lc) else {
+                assert false
+                return
+            }
+            assert lc.at == out_len
+            assert label == item.label()
+            assert action == item.action()
+        }
+        let empty_wm = Vec.with_capacity_u8(8u64)
+        wire_write_u8(mut empty_wm, ONBOARDING_CONFLICT_WINDOW_MANAGER)
+        wire_write_str(mut empty_wm, "")
+        assert TestNative.test_onboarding_conflicts(2u8, empty_wm, mut out, mut out_len) == SM_OK
+        let ec = wire_cursor_new()
+        let .Ok(empty_label) = try wire_read_str(out[0u64..out_len], mut ec) else {
+            assert false
+            return
+        }
+        let .Ok(empty_action) = try wire_read_str(out[0u64..out_len], mut ec) else {
+            assert false
+            return
+        }
+        assert ec.at == out_len
+        assert empty_label == "Another app is running"
+        assert empty_action == "Quit"
+
+        let bad_kind = Vec.with_capacity_u8(8u64)
+        wire_write_u8(mut bad_kind, 3u8)
+        wire_write_str(mut bad_kind, "")
+        assert TestNative.test_onboarding_conflicts(2u8, bad_kind, mut out, mut out_len)
+            == SM_ERR_INVALID
+
+        // Mode 3: exhaustive Stage Manager + edge-tiling tristate parity across macOS 14/15/16.
+        let majors: [i64; 3] = [14i64, 15i64, 16i64]
+        for major in majors {
+            for stage in 0u64..3u64 {
+                for e0 in 0u64..3u64 {
+                    for e1 in 0u64..3u64 {
+                        for e2 in 0u64..3u64 {
+                            let req = Vec.with_capacity_u8(12u64)
+                            wire_write_i64(mut req, major)
+                            wire_write_u8(mut req, stage.to_u8())
+                            wire_write_u8(mut req, e0.to_u8())
+                            wire_write_u8(mut req, e1.to_u8())
+                            wire_write_u8(mut req, e2.to_u8())
+                            assert TestNative.test_onboarding_conflicts(
+                                3u8,
+                                req,
+                                mut out,
+                                mut out_len,
+                            ) == SM_OK
+                            assert out_len == 9u64
+                            let fc = wire_cursor_new()
+                            let .Ok(flags) = try wire_read_u8(out[0u64..out_len], mut fc) else {
+                                assert false
+                                return
+                            }
+                            let .Ok(since) = try wire_read_i64(out[0u64..out_len], mut fc) else {
+                                assert false
+                                return
+                            }
+                            assert since == spaceman.EDGE_TILING_SINCE_MAJOR
+                            let want_stage = spaceman.OnboardingConflict.switch_on(
+                                native_parity_tristate(stage.to_u8()),
+                                .Off,
+                            )
+                            let edges: Vec<Option<bool>> = [
+                                native_parity_tristate(e0.to_u8()),
+                                native_parity_tristate(e1.to_u8()),
+                                native_parity_tristate(e2.to_u8()),
+                            ]
+                            let want_edge = major >= spaceman.EDGE_TILING_SINCE_MAJOR
+                                && spaceman.OnboardingConflict.edge_tiling_on(edges.view_of())
+                            let want_flags = (if want_stage {
+                                ONBOARDING_CONFLICT_FLAG_STAGE_MANAGER
+                            } else {
+                                0u8
+                            }) | (if want_edge {
+                                ONBOARDING_CONFLICT_FLAG_EDGE_TILING
+                            } else {
+                                0u8
+                            })
+                            assert flags == want_flags
+                        }
+                    }
+                }
+            }
+        }
+
+        // Mode 4: lexicographical UTF-8 byte order matching `std.BTreeMap<str, _>`.
+        let pairs: Vec<(str, str)> = [
+            ("AeroSpace", "yabai"),
+            ("Swish", "Swish"),
+            ("yabai", "AeroSpace"),
+            ("Rectangle", "Rectangle Pro"),
+            ("Z", "a"),
+            ("a", "\u{00e9}"),
+            ("\u{00e9}", "\u{1f680}"),
+        ]
+        for pair in pairs {
+            let (left, right) = pair
+            let req = Vec.with_capacity_u8(32u64)
+            wire_write_str(mut req, left)
+            wire_write_str(mut req, right)
+            assert TestNative.test_onboarding_conflicts(4u8, req, mut out, mut out_len) == SM_OK
+            assert out_len == 1u64
+            let expected: u8 = if left == right {
+                1u8
+            } else if left < right {
+                0u8
+            } else {
+                2u8
+            }
+            assert out[0u64] == expected
+        }
+
+        assert TestNative.test_onboarding_conflicts(5u8, empty, mut out, mut out_len)
+            == SM_ERR_INVALID
+    }
+}
+
+test "native onboarding stage matches Blood OnboardingDemo spec" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(128u64, 0u8)
+        let tiny: [u8] = std.slice.new<u8>(4u64, 0u8)
+        let out_len: u64 = 0u64
+
+        // Mode 0: unit frames and poses for every (mode, focus) pair.
+        assert TestNative.test_onboarding_stage(0u8, 0u8, 0u8, mut tiny, mut out_len)
+            == SM_ERR_BUFFER_TOO_SMALL
+        assert out_len == 66u64
+        let modes: [spaceman.OnboardingDemo.Mode; 3] = [.Tiled, .Floated, .Fullscreen]
+        for mode_index in 0u64..3u64 {
+            for focus in 0u64..2u64 {
+                assert TestNative.test_onboarding_stage(
+                    0u8,
+                    mode_index.to_u8(),
+                    focus.to_u8(),
+                    mut out,
+                    mut out_len,
+                ) == SM_OK
+                assert out_len == 66u64
+                let expected = spaceman.OnboardingDemo.frames(spaceman.OnboardingDemo.Desk {
+                    mode: modes[mode_index]
+                    focus
+                })
+                let cursor = wire_cursor_new()
+                let data = out[0u64..out_len]
+                for slot in 0u64..2u64 {
+                    let .Ok(x) = try wire_read_f64(data, mut cursor) else {
+                        assert false
+                        return
+                    }
+                    let .Ok(y) = try wire_read_f64(data, mut cursor) else {
+                        assert false
+                        return
+                    }
+                    let .Ok(w) = try wire_read_f64(data, mut cursor) else {
+                        assert false
+                        return
+                    }
+                    let .Ok(h) = try wire_read_f64(data, mut cursor) else {
+                        assert false
+                        return
+                    }
+                    let .Ok(pose) = try wire_read_u8(data, mut cursor) else {
+                        assert false
+                        return
+                    }
+                    let want = expected[slot]
+                    assert (x - want.x.to_f64()).abs() < 0.000_001
+                    assert (y - want.y.to_f64()).abs() < 0.000_001
+                    assert (w - want.width.to_f64()).abs() < 0.000_001
+                    assert (h - want.height.to_f64()).abs() < 0.000_001
+                    let want_pose: u8 = match want.pose {
+                        .Tiled => 0u8
+                        .Lifted => 1u8
+                        .Behind => 2u8
+                    }
+                    assert pose == want_pose
+                }
+                assert cursor.at == out_len
+            }
+        }
+        assert TestNative.test_onboarding_stage(0u8, 3u8, 0u8, mut out, mut out_len)
+            == SM_ERR_INVALID
+        assert TestNative.test_onboarding_stage(0u8, 0u8, 2u8, mut out, mut out_len)
+            == SM_ERR_INVALID
+
+        // Mode 1: demo bundle IDs for every (workspace, slot) pair.
+        assert TestNative.test_onboarding_stage(1u8, 0u8, 0u8, mut tiny, mut out_len)
+            == SM_ERR_BUFFER_TOO_SMALL
+        for ws in 0u64..2u64 {
+            for slot in 0u64..2u64 {
+                assert TestNative.test_onboarding_stage(
+                    1u8,
+                    ws.to_u8(),
+                    slot.to_u8(),
+                    mut out,
+                    mut out_len,
+                ) == SM_OK
+                let .Ok(actual) = try std.bytes.to_str(out[0u64..out_len]) else {
+                    assert false
+                    return
+                }
+                assert actual == spaceman.ONBOARDING_DEMO_APPS[ws][slot]
+            }
+        }
+        assert TestNative.test_onboarding_stage(1u8, 2u8, 0u8, mut out, mut out_len)
+            == SM_ERR_INVALID
+        assert TestNative.test_onboarding_stage(1u8, 0u8, 2u8, mut out, mut out_len)
+            == SM_ERR_INVALID
+        assert TestNative.test_onboarding_stage(2u8, 0u8, 0u8, mut out, mut out_len)
+            == SM_ERR_INVALID
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core / AX hardening: runtime event ring, pending buffer, and `sm_parked_at`
+// ---------------------------------------------------------------------------
+
+priv fn native_parity_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn native_parity_str_bytes(value: str) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(value.len())
+    if value.len() > 0u64 {
+        out.push_str_range(value, 0u64, value.len())
+    }
+    out
+}
+
+test "native runtime event ring and sensitive pending buffer invariants" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        assert TestNative.test_runtime_ring_and_pending() == 0i32
+    }
+}
+
+test "native frame logic parked_at matches Blood Rect.is_parked_at at 64 pt tolerance" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let output = spaceman.Rect { x: 0i32, y: 0i32, width: 1440i32, height: 900i32 }
+        let target = spaceman.Rect { x: 1439i32, y: 899i32, width: 800i32, height: 600i32 }
+        let tolerance: i32 = 64i32
+        let actuals: [spaceman.Rect; 10] = [
+            spaceman.Rect { x: 1439i32, y: 899i32, width: 800i32, height: 600i32 },
+            spaceman.Rect { x: 1439i32 + 64i32, y: 899i32, width: 800i32, height: 600i32 },
+            spaceman.Rect { x: 1439i32 - 64i32, y: 899i32, width: 800i32, height: 600i32 },
+            spaceman.Rect { x: 1439i32 + 65i32, y: 899i32, width: 800i32, height: 600i32 },
+            spaceman.Rect { x: 1439i32 - 65i32, y: 899i32, width: 800i32, height: 600i32 },
+            // Held above target bottom corner by macOS to keep the title bar on screen.
+            spaceman.Rect { x: 1439i32, y: 200i32, width: 800i32, height: 600i32 },
+            spaceman.Rect { x: 1439i32, y: -500i32, width: 400i32, height: 300i32 },
+            spaceman.Rect { x: 1439i32, y: 899i32 + 64i32, width: 800i32, height: 600i32 },
+            spaceman.Rect { x: 1439i32, y: 899i32 + 65i32, width: 800i32, height: 600i32 },
+            spaceman.Rect { x: 1439i32 - 64i32, y: 899i32 + 64i32, width: 100i32, height: 100i32 },
+        ]
+        // Pass a different `tolerance` argument (1) to confirm bit 9 uses the fixed 64 pt
+        // `SM_POSITION_CONFIRM_TOLERANCE` / `RESTORE_CONFIRM_TOLERANCE`.
+        for i in 0u64..actuals.len() {
+            let actual = actuals[i]
+            let packed = TestNative.test_frame_logic(
+                abi_rect_zero(),
+                abi_rect_from(target),
+                abi_rect_from(actual),
+                abi_rect_from(output),
+                1i32,
+                2u8,
+            )
+            assert packed != std.u32.MAX
+            let native_parked = (packed & (1u32 << 9)) != 0u32
+            assert native_parked == actual.is_parked_at(target, tolerance)
+        }
+        // Extreme i32 coordinates must not overflow in 64-bit subtraction/addition.
+        let extreme_target = spaceman.Rect {
+            x: std.i32.MIN
+            y: std.i32.MAX
+            width: 10i32
+            height: 10i32
+        }
+        let extreme_far = spaceman.Rect {
+            x: std.i32.MAX
+            y: std.i32.MAX
+            width: 10i32
+            height: 10i32
+        }
+        let extreme_near = spaceman.Rect {
+            x: std.i32.MIN + 64i32
+            y: std.i32.MAX
+            width: 10i32
+            height: 10i32
+        }
+        let far_packed = TestNative.test_frame_logic(
+            abi_rect_zero(),
+            abi_rect_from(extreme_target),
+            abi_rect_from(extreme_far),
+            abi_rect_from(output),
+            1i32,
+            2u8,
+        )
+        assert ((far_packed & (1u32 << 9)) != 0u32)
+            == extreme_far.is_parked_at(extreme_target, tolerance)
+        let near_packed = TestNative.test_frame_logic(
+            abi_rect_zero(),
+            abi_rect_from(extreme_target),
+            abi_rect_from(extreme_near),
+            abi_rect_from(output),
+            1i32,
+            2u8,
+        )
+        assert ((near_packed & (1u32 << 9)) != 0u32)
+            == extreme_near.is_parked_at(extreme_target, tolerance)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window overlay decoder & layout (`mac/window_overlay.m`)
+// ---------------------------------------------------------------------------
+
+priv fn native_parity_write_wo_empty_display(mut out: Vec<u8>, id: str, fullscreen: u8) {
+    wire_write_str(mut out, id)
+    wire_write_rect(mut out, spaceman.Rect { x: 0i32, y: 0i32, width: 1440i32, height: 900i32 })
+    wire_write_u8(mut out, 1u8) // workspace 1
+    wire_write_u8(mut out, fullscreen)
+    wire_write_u16(mut out, 0u16) // ws_n
+    wire_write_u16(mut out, 0u16) // win_n
+}
+
+priv fn native_parity_write_wo_workspace(
+    mut out: Vec<u8>,
+    ws: u8,
+    on_this_display: u8,
+    visible: u8,
+    app_count: u8,
+) {
+    wire_write_u8(mut out, ws)
+    wire_write_str(mut out, "1")
+    wire_write_u16(mut out, 1u16)
+    wire_write_u8(mut out, on_this_display)
+    wire_write_u8(mut out, visible)
+    wire_write_u16(mut out, 1u16)
+    wire_write_u8(mut out, app_count)
+    for _ in 0u64..app_count.to_u64() {
+        wire_write_str(mut out, "com.example.app")
+    }
+}
+
+priv fn native_parity_write_wo_window(mut out: Vec<u8>, ws: u8, flags: u8, swaps: u8) {
+    wire_write_window_id(
+        mut out,
+        spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 42i32, launched_at: 1000u64 }
+            window_id: 7u32
+        },
+    )
+    wire_write_u8(mut out, 0u8) // bundle_id = None
+    wire_write_rect(mut out, spaceman.Rect { x: 10i32, y: 20i32, width: 600i32, height: 400i32 })
+    wire_write_u8(mut out, ws)
+    wire_write_u8(mut out, flags)
+    wire_write_u8(mut out, swaps)
+}
+
+test "native window overlay decoder and layout invariants" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let counts: [u32] = std.slice.new<u32>(6u64, 0u32)
+        let small: [u32] = std.slice.new<u32>(5u64, 0u32)
+        let empty: [u8; 0] = []
+
+        // Valid Hide.
+        let hide = present_encode_window_overlay(.Hide, .Reduced)
+        assert TestNative.test_wo_decode(hide, mut counts) == SM_OK
+        assert counts[0u64] == SM_OVERLAY_OP_HIDE.to_u32()
+        assert counts[1u64] == 1u32
+        assert counts[2u64] == 0u32
+        assert counts[3u64] == 0u32
+        assert counts[4u64] == 0u32
+        assert counts[5u64] == 0u32
+        assert TestNative.test_wo_decode(hide, mut small) == SM_ERR_BUFFER_TOO_SMALL
+
+        // Valid Show with 1 display, 2 workspaces (3 apps total), 2 windows.
+        let ws1 = spaceman.WorkspaceId.from_index(0u64)
+        let ws2 = spaceman.WorkspaceId.from_index(1u64)
+        let show_news: spaceman.runtime.UiWindowOverlay.News = .Show {
+            overlay: spaceman.runtime.UiWindowOverlay {
+                displays: [
+                    spaceman.runtime.UiWindowOverlay.Display {
+                        id: "disp-main"
+                        screen: spaceman.Rect { x: 0i32, y: 0i32, width: 1440i32, height: 900i32 }
+                        workspace: ws1
+                        fullscreen: false
+                        workspaces: [
+                            spaceman.runtime.UiWindowOverlay.Workspace {
+                                workspace: ws1
+                                windows: 2u64
+                                apps: ["com.example.a", "com.example.b"]
+                                on_this_display: true
+                                display: 1u64
+                                visible: true
+                            },
+                            spaceman.runtime.UiWindowOverlay.Workspace {
+                                workspace: ws2
+                                windows: 1u64
+                                apps: ["com.example.c"]
+                                on_this_display: true
+                                display: 1u64
+                                visible: false
+                            },
+                        ]
+                        windows: [
+                            spaceman.runtime.UiWindowOverlay.Window {
+                                window: spaceman.PhysicalWindowId {
+                                    app: spaceman.AppInstanceId { pid: 10i32, launched_at: 1u64 }
+                                    window_id: 101u32
+                                }
+                                bundle_id: .Some("com.example.a")
+                                frame: spaceman.Rect { x: 0i32, y: 0i32, width: 720i32, height: 900i32 }
+                                workspace: ws1
+                                floating: false
+                                pinned: false
+                                focused: true
+                                swaps: [.Right]
+                            },
+                            spaceman.runtime.UiWindowOverlay.Window {
+                                window: spaceman.PhysicalWindowId {
+                                    app: spaceman.AppInstanceId { pid: 11i32, launched_at: 2u64 }
+                                    window_id: 102u32
+                                }
+                                bundle_id: .None
+                                frame: spaceman.Rect { x: 720i32, y: 0i32, width: 720i32, height: 900i32 }
+                                workspace: ws1
+                                floating: true
+                                pinned: true
+                                focused: false
+                                swaps: []
+                            },
+                        ]
+                    },
+                ]
+            }
+        }
+        let show = present_encode_window_overlay(show_news, .Full)
+        assert TestNative.test_wo_decode(show, mut counts) == SM_OK
+        assert counts[0u64] == SM_OVERLAY_OP_SHOW.to_u32()
+        assert counts[1u64] == 0u32
+        assert counts[2u64] == 1u32
+        assert counts[3u64] == 2u32
+        assert counts[4u64] == 3u32
+        assert counts[5u64] == 2u32
+
+        // Empty, truncated, trailing byte, wrong kind, bad op, HIDE with display_n != 0.
+        assert TestNative.test_wo_decode(empty, mut counts) == SM_ERR_INVALID
+        for cut in 0u64..show.len() {
+            assert TestNative.test_wo_decode(show[0u64..cut], mut counts) == SM_ERR_INVALID
+        }
+        let trailing = Vec.with_capacity_u8(show.len() + 1u64)
+        trailing.push_bytes(show)
+        trailing.push(0u8)
+        assert TestNative.test_wo_decode(trailing, mut counts) == SM_ERR_INVALID
+        let wrong_kind = wire_begin(SM_WIRE_STATUS_ITEM, 16u64)
+        wire_write_u8(mut wrong_kind, SM_OVERLAY_OP_HIDE)
+        wire_write_u8(mut wrong_kind, 0u8)
+        wire_write_u8(mut wrong_kind, 0u8)
+        assert TestNative.test_wo_decode(wrong_kind, mut counts) == SM_ERR_INVALID
+        assert TestNative.test_wo_decode(native_with_byte(hide, 8u64, 2u8), mut counts)
+            == SM_ERR_INVALID
+        // `reduced = 2` rejected.
+        assert TestNative.test_wo_decode(native_with_byte(hide, 9u64, 2u8), mut counts)
+            == SM_ERR_INVALID
+        let hide_with_display = wire_begin(SM_WIRE_WINDOW_OVERLAY, 64u64)
+        wire_write_u8(mut hide_with_display, SM_OVERLAY_OP_HIDE)
+        wire_write_u8(mut hide_with_display, 0u8)
+        wire_write_u8(mut hide_with_display, 1u8)
+        native_parity_write_wo_empty_display(mut hide_with_display, "d", 0u8)
+        assert TestNative.test_wo_decode(hide_with_display, mut counts) == SM_ERR_INVALID
+
+        // Strict 0/1 bools: fullscreen, onThisDisplay, visible.
+        let bad_fs = wire_begin(SM_WIRE_WINDOW_OVERLAY, 64u64)
+        wire_write_u8(mut bad_fs, SM_OVERLAY_OP_SHOW)
+        wire_write_u8(mut bad_fs, 0u8)
+        wire_write_u8(mut bad_fs, 1u8)
+        native_parity_write_wo_empty_display(mut bad_fs, "d", 2u8)
+        assert TestNative.test_wo_decode(bad_fs, mut counts) == SM_ERR_INVALID
+
+        for bool_case in 0u64..2u64 {
+            let bad_ws_bool = wire_begin(SM_WIRE_WINDOW_OVERLAY, 96u64)
+            wire_write_u8(mut bad_ws_bool, SM_OVERLAY_OP_SHOW)
+            wire_write_u8(mut bad_ws_bool, 0u8)
+            wire_write_u8(mut bad_ws_bool, 1u8)
+            wire_write_str(mut bad_ws_bool, "")
+            wire_write_rect(mut bad_ws_bool, spaceman.Rect { x: 0i32, y: 0i32, width: 1440i32, height: 900i32 })
+            wire_write_u8(mut bad_ws_bool, 1u8)
+            wire_write_u8(mut bad_ws_bool, 0u8)
+            wire_write_u16(mut bad_ws_bool, 1u16)
+            native_parity_write_wo_workspace(
+                mut bad_ws_bool,
+                1u8,
+                if bool_case == 0u64 { 2u8 } else { 1u8 },
+                if bool_case == 1u64 { 2u8 } else { 0u8 },
+                0u8,
+            )
+            wire_write_u16(mut bad_ws_bool, 0u16)
+            assert TestNative.test_wo_decode(bad_ws_bool, mut counts) == SM_ERR_INVALID
+        }
+
+        // Invalid UTF-8 in displayId.
+        let bad_utf8 = wire_begin(SM_WIRE_WINDOW_OVERLAY, 64u64)
+        wire_write_u8(mut bad_utf8, SM_OVERLAY_OP_SHOW)
+        wire_write_u8(mut bad_utf8, 0u8)
+        wire_write_u8(mut bad_utf8, 1u8)
+        native_parity_write_bad_utf8(mut bad_utf8)
+        wire_write_rect(mut bad_utf8, spaceman.Rect { x: 0i32, y: 0i32, width: 1440i32, height: 900i32 })
+        wire_write_u8(mut bad_utf8, 1u8)
+        wire_write_u8(mut bad_utf8, 0u8)
+        wire_write_u16(mut bad_utf8, 0u16)
+        wire_write_u16(mut bad_utf8, 0u16)
+        assert TestNative.test_wo_decode(bad_utf8, mut counts) == SM_ERR_INVALID
+
+        // Invalid window flags / swaps / workspace IDs.
+        let bad_win_cases: [(u8, u8, u8); 4] = [
+            (0u8, 0u8, 0u8),
+            (107u8, 0u8, 0u8),
+            (1u8, 8u8, 0u8),
+            (1u8, 0u8, 16u8),
+        ]
+        for i in 0u64..bad_win_cases.len() {
+            let item = bad_win_cases[i]
+            let buf = wire_begin(SM_WIRE_WINDOW_OVERLAY, 96u64)
+            wire_write_u8(mut buf, SM_OVERLAY_OP_SHOW)
+            wire_write_u8(mut buf, 0u8)
+            wire_write_u8(mut buf, 1u8)
+            wire_write_str(mut buf, "d")
+            wire_write_rect(mut buf, spaceman.Rect { x: 0i32, y: 0i32, width: 1440i32, height: 900i32 })
+            wire_write_u8(mut buf, 1u8)
+            wire_write_u8(mut buf, 0u8)
+            wire_write_u16(mut buf, 0u16)
+            wire_write_u16(mut buf, 1u16)
+            native_parity_write_wo_window(mut buf, item.0, item.1, item.2)
+            assert TestNative.test_wo_decode(buf, mut counts) == SM_ERR_INVALID
+        }
+
+        // Over-cap: 9 displays (> 8), 107 workspaces (> 106), 5 apps (> 4), 33 windows (> 32).
+        let over_disp = wire_begin(SM_WIRE_WINDOW_OVERLAY, 512u64)
+        wire_write_u8(mut over_disp, SM_OVERLAY_OP_SHOW)
+        wire_write_u8(mut over_disp, 0u8)
+        wire_write_u8(mut over_disp, 9u8)
+        for _ in 0u64..9u64 {
+            native_parity_write_wo_empty_display(mut over_disp, "d", 0u8)
+        }
+        assert TestNative.test_wo_decode(over_disp, mut counts) == SM_ERR_INVALID
+
+        let over_ws = wire_begin(SM_WIRE_WINDOW_OVERLAY, 2048u64)
+        wire_write_u8(mut over_ws, SM_OVERLAY_OP_SHOW)
+        wire_write_u8(mut over_ws, 0u8)
+        wire_write_u8(mut over_ws, 1u8)
+        wire_write_str(mut over_ws, "d")
+        wire_write_rect(mut over_ws, spaceman.Rect { x: 0i32, y: 0i32, width: 1440i32, height: 900i32 })
+        wire_write_u8(mut over_ws, 1u8)
+        wire_write_u8(mut over_ws, 0u8)
+        wire_write_u16(mut over_ws, 107u16)
+        for _ in 0u64..107u64 {
+            native_parity_write_wo_workspace(mut over_ws, 1u8, 1u8, 0u8, 0u8)
+        }
+        wire_write_u16(mut over_ws, 0u16)
+        assert TestNative.test_wo_decode(over_ws, mut counts) == SM_ERR_INVALID
+
+        let over_apps = wire_begin(SM_WIRE_WINDOW_OVERLAY, 256u64)
+        wire_write_u8(mut over_apps, SM_OVERLAY_OP_SHOW)
+        wire_write_u8(mut over_apps, 0u8)
+        wire_write_u8(mut over_apps, 1u8)
+        wire_write_str(mut over_apps, "d")
+        wire_write_rect(mut over_apps, spaceman.Rect { x: 0i32, y: 0i32, width: 1440i32, height: 900i32 })
+        wire_write_u8(mut over_apps, 1u8)
+        wire_write_u8(mut over_apps, 0u8)
+        wire_write_u16(mut over_apps, 1u16)
+        native_parity_write_wo_workspace(mut over_apps, 1u8, 1u8, 1u8, 5u8)
+        wire_write_u16(mut over_apps, 0u16)
+        assert TestNative.test_wo_decode(over_apps, mut counts) == SM_ERR_INVALID
+
+        let over_wins = wire_begin(SM_WIRE_WINDOW_OVERLAY, 2048u64)
+        wire_write_u8(mut over_wins, SM_OVERLAY_OP_SHOW)
+        wire_write_u8(mut over_wins, 0u8)
+        wire_write_u8(mut over_wins, 1u8)
+        wire_write_str(mut over_wins, "d")
+        wire_write_rect(mut over_wins, spaceman.Rect { x: 0i32, y: 0i32, width: 1440i32, height: 900i32 })
+        wire_write_u8(mut over_wins, 1u8)
+        wire_write_u8(mut over_wins, 0u8)
+        wire_write_u16(mut over_wins, 0u16)
+        wire_write_u16(mut over_wins, 33u16)
+        for _ in 0u64..33u64 {
+            native_parity_write_wo_window(mut over_wins, 1u8, 0u8, 0u8)
+        }
+        assert TestNative.test_wo_decode(over_wins, mut counts) == SM_ERR_INVALID
+
+        // Pure layout / placement invariants (checks 1..8).
+        assert TestNative.test_wo_layout() == 0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings decode, action emitters, search, rules, modifiers, and slider snap
+// ---------------------------------------------------------------------------
+
+priv fn native_parity_write_settings_rule(
+    mut out: Vec<u8>,
+    index: u32,
+    bundle_id: Option<str>,
+    exact_title: Option<str>,
+    title_contains: Option<str>,
+    action: u8,
+    workspace: u8,
+) {
+    wire_write_u32(mut out, index)
+    wire_write_optional_str(mut out, bundle_id)
+    wire_write_optional_str(mut out, exact_title)
+    wire_write_optional_str(mut out, title_contains)
+    wire_write_u8(mut out, action)
+    wire_write_u8(mut out, workspace)
+}
+
+test "native settings decoder rejects duplicates and round-trips every field" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let counts: [u32] = std.slice.new<u32>(10u64, 0u32)
+        let full = settings_test_full_snapshot()
+        let open_bytes = settings_encode(.Open {
+            pane: .Some(.Labs)
+            highlight: .Some("window_overlay")
+            snapshot: full
+        })
+        let tiny: [u8] = std.slice.new<u8>(4u64, 0u8)
+        let out_len: u64 = 0u64
+        assert TestNative.test_settings_decode_fields(open_bytes, mut tiny, mut out_len)
+            == SM_ERR_BUFFER_TOO_SMALL
+        assert out_len == open_bytes.len()
+
+        let out: [u8] = std.slice.new<u8>(open_bytes.len() + 64u64, 0u8)
+        assert TestNative.test_settings_decode_fields(open_bytes, mut out, mut out_len) == SM_OK
+        assert native_parity_bytes_equal(out[0u64..out_len], open_bytes)
+
+        // Update without activity and Close also round-trip byte-for-byte.
+        let no_act = settings_test_full_snapshot()
+        no_act.activity = .None
+        let update_bytes = settings_encode(.Update { snapshot: no_act })
+        assert TestNative.test_settings_decode_fields(update_bytes, mut out, mut out_len) == SM_OK
+        assert native_parity_bytes_equal(out[0u64..out_len], update_bytes)
+
+        let close_bytes = settings_encode(.Close)
+        assert TestNative.test_settings_decode_fields(close_bytes, mut out, mut out_len) == SM_OK
+        assert native_parity_bytes_equal(out[0u64..out_len], close_bytes)
+
+        // Duplicate `workspace.raw` rejected by both decode hooks.
+        let dup_ws = settings_test_full_snapshot()
+        let ws1 = dup_ws.workspaces[0u64].workspace
+        dup_ws.workspaces.push(SettingsWindow.Workspace {
+            workspace: ws1
+            label: "1-dup"
+            is_named: false
+            is_active: false
+            assigned_selector: "main"
+            default_selector: "main"
+            assigned_connected: true
+            switch_hint: .None
+            launches: []
+        })
+        let dup_ws_bytes = settings_encode(.Update { snapshot: dup_ws })
+        assert TestNative.test_settings_decode(dup_ws_bytes, mut counts) == SM_ERR_INVALID
+        assert TestNative.test_settings_decode_fields(dup_ws_bytes, mut out, mut out_len)
+            == SM_ERR_INVALID
+
+        // Duplicate `rule.index` rejected by both decode hooks.
+        let dup_rule = settings_test_full_snapshot()
+        dup_rule.rules.push(SettingsWindow.Rule {
+            index: 1u32
+            bundle_id: .Some("com.example.dup")
+            action: .Float
+        })
+        let dup_rule_bytes = settings_encode(.Update { snapshot: dup_rule })
+        assert TestNative.test_settings_decode(dup_rule_bytes, mut counts) == SM_ERR_INVALID
+        assert TestNative.test_settings_decode_fields(dup_rule_bytes, mut out, mut out_len)
+            == SM_ERR_INVALID
+    }
+}
+
+test "native settings action emitters round-trip and enforce limits" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let empty: [u8; 0] = []
+        let out: [u8] = std.slice.new<u8>(SM_EVENT_MAX_PAYLOAD + 16u64, 0u8)
+        let tiny: [u8] = std.slice.new<u8>(1u64, 0u8)
+        let out_len: u64 = 0u64
+
+        // Zero-arg command.
+        assert TestNative.test_settings_emit_action(
+            SM_SETTINGS_CMD_CLOSED,
+            empty,
+            mut out,
+            mut out_len,
+        ) == SM_OK
+        let .Ok(closed) = try settings_decode_action(out[0u64..out_len]) else {
+            assert false
+            return
+        }
+        assert closed == .Closed
+
+        // ADD_RULE zeroes workspace byte for non-route actions and preserves it for ROUTE.
+        let add_float = Vec.with_capacity_u8(64u64)
+        wire_write_str(mut add_float, "com.example.app")
+        wire_write_optional_str(mut add_float, .Some("Docs"))
+        wire_write_u8(mut add_float, SM_SETTINGS_RULE_FLOAT)
+        wire_write_u8(mut add_float, 5u8)
+        assert TestNative.test_settings_emit_action(
+            SM_SETTINGS_CMD_ADD_RULE,
+            add_float,
+            mut tiny,
+            mut out_len,
+        ) == SM_ERR_BUFFER_TOO_SMALL
+        assert out_len > 1u64
+        assert TestNative.test_settings_emit_action(
+            SM_SETTINGS_CMD_ADD_RULE,
+            add_float,
+            mut out,
+            mut out_len,
+        ) == SM_OK
+        assert out[out_len - 1u64] == 0u8
+        let .Ok(decoded_add) = try settings_decode_action(out[0u64..out_len]) else {
+            assert false
+            return
+        }
+        assert decoded_add == .AddRule {
+            bundle_id: "com.example.app"
+            title_contains: .Some("Docs")
+            action: .Float
+        }
+
+        // RECORD_SHORTCUT masks unknown modifier bits (0xFF -> 0x0F).
+        let rec = Vec.with_capacity_u8(64u64)
+        wire_write_str(mut rec, "focus-left")
+        wire_write_u16(mut rec, 4u16)
+        wire_write_u8(mut rec, 0xFFu8)
+        wire_write_str(mut rec, "h")
+        assert TestNative.test_settings_emit_action(
+            SM_SETTINGS_CMD_RECORD_SHORTCUT,
+            rec,
+            mut out,
+            mut out_len,
+        ) == SM_OK
+        let .Ok(decoded_rec) = try settings_decode_action(out[0u64..out_len]) else {
+            assert false
+            return
+        }
+        assert decoded_rec == .RecordShortcut {
+            command: "focus-left"
+            key_code: 4u16
+            modifiers: spaceman.Modifiers {
+                control: true
+                option: true
+                shift: true
+                command: true
+            }
+            characters: "h"
+        }
+
+        // Unknown command, trailing bytes, unpaired UTF-16 surrogate (255), and > 4 KiB payload.
+        assert TestNative.test_settings_emit_action(0u8, empty, mut out, mut out_len)
+            == SM_ERR_INVALID
+        assert TestNative.test_settings_emit_action(43u8, empty, mut out, mut out_len)
+            == SM_ERR_INVALID
+        let extra: [u8; 1] = [0u8]
+        assert TestNative.test_settings_emit_action(
+            SM_SETTINGS_CMD_CLOSED,
+            extra,
+            mut out,
+            mut out_len,
+        ) == SM_ERR_INVALID
+        assert TestNative.test_settings_emit_action(255u8, empty, mut out, mut out_len)
+            == SM_ERR_FAILED
+        let huge_args = Vec.with_capacity_u8(SM_EVENT_MAX_PAYLOAD + 8u64)
+        let huge_str_len = SM_EVENT_MAX_PAYLOAD - 4u64
+        wire_write_u32(mut huge_args, huge_str_len.to_u32())
+        for _ in 0u64..huge_str_len {
+            huge_args.push(0x61u8)
+        }
+        assert TestNative.test_settings_emit_action(
+            SM_SETTINGS_CMD_SET_SHORTCUT_MODIFIER,
+            huge_args,
+            mut out,
+            mut out_len,
+        ) == SM_ERR_FAILED
+    }
+}
+
+test "native settings search ranking, rules helpers, modifier parser, and slider snap" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(1024u64, 0u8)
+        let tiny: [u8] = std.slice.new<u8>(2u64, 0u8)
+        let out_len: u64 = 0u64
+
+        // Search: empty query returns the 8 curated items starting with "tiling".
+        let q_empty = Vec.with_capacity_u8(16u64)
+        wire_write_str(mut q_empty, "   ")
+        wire_write_u16(mut q_empty, 0u16)
+        assert TestNative.test_settings_search(q_empty, mut tiny, mut out_len)
+            == SM_ERR_BUFFER_TOO_SMALL
+        assert TestNative.test_settings_search(q_empty, mut out, mut out_len) == SM_OK
+        let c0 = wire_cursor_new()
+        let .Ok(n0) = try wire_read_u32(out[0u64..out_len], mut c0) else {
+            assert false
+            return
+        }
+        assert n0 == 8u32
+        let .Ok(p0) = try wire_read_u8(out[0u64..out_len], mut c0) else {
+            assert false
+            return
+        }
+        let .Ok(s0) = try wire_read_str(out[0u64..out_len], mut c0) else {
+            assert false
+            return
+        }
+        assert p0 == 0u8
+        assert s0 == "tiling"
+
+        // Search: prefix match ("Tiling layout") ranks ahead of substring ("Automatic tiling"),
+        // and dynamic Lab items fall back to `key` when `slug` is empty.
+        let q_tiling = Vec.with_capacity_u8(32u64)
+        wire_write_str(mut q_tiling, "tiling")
+        wire_write_u16(mut q_tiling, 0u16)
+        assert TestNative.test_settings_search(q_tiling, mut out, mut out_len) == SM_OK
+        let c1 = wire_cursor_new()
+        let .Ok(n1) = try wire_read_u32(out[0u64..out_len], mut c1) else {
+            assert false
+            return
+        }
+        assert n1 >= 2u32
+        let .Ok(_) = try wire_read_u8(out[0u64..out_len], mut c1) else {
+            assert false
+            return
+        }
+        let .Ok(first_slug) = try wire_read_str(out[0u64..out_len], mut c1) else {
+            assert false
+            return
+        }
+        assert first_slug == "layout"
+
+        let q_lab = Vec.with_capacity_u8(128u64)
+        wire_write_str(mut q_lab, "quantum")
+        wire_write_u16(mut q_lab, 1u16)
+        wire_write_str(mut q_lab, "quantum_snap")
+        wire_write_str(mut q_lab, "")
+        wire_write_str(mut q_lab, "Motion")
+        wire_write_str(mut q_lab, "Quantum snap")
+        wire_write_str(mut q_lab, "Experimental")
+        assert TestNative.test_settings_search(q_lab, mut out, mut out_len) == SM_OK
+        let c2 = wire_cursor_new()
+        let .Ok(n2) = try wire_read_u32(out[0u64..out_len], mut c2) else {
+            assert false
+            return
+        }
+        let .Ok(lp) = try wire_read_u8(out[0u64..out_len], mut c2) else {
+            assert false
+            return
+        }
+        let .Ok(ls) = try wire_read_str(out[0u64..out_len], mut c2) else {
+            assert false
+            return
+        }
+        let .Ok(lt) = try wire_read_str(out[0u64..out_len], mut c2) else {
+            assert false
+            return
+        }
+        assert n2 == 1u32
+        assert lp == SM_SETTINGS_PANE_LABS
+        assert ls == "quantum_snap"
+        assert lt == "Quantum snap"
+        assert c2.at == out_len
+
+        // Search: over-cap labs rejected.
+        let q_over = Vec.with_capacity_u8(16u64)
+        wire_write_str(mut q_over, "a")
+        wire_write_u16(mut q_over, (SM_SETTINGS_MAX_LABS + 1u64).to_u16())
+        assert TestNative.test_settings_search(q_over, mut out, mut out_len) == SM_ERR_INVALID
+
+        // Rules mode 0: duplicate detection (case-insensitive, trimmed, ignores self & exactTitle).
+        let dup_yes = Vec.with_capacity_u8(128u64)
+        wire_write_u16(mut dup_yes, 2u16)
+        native_parity_write_settings_rule(
+            mut dup_yes, 0u32, .Some("com.apple.Safari"), .None, .Some("Work"),
+            SM_SETTINGS_RULE_FLOAT, 0u8,
+        )
+        native_parity_write_settings_rule(
+            mut dup_yes, 1u32, .Some("com.apple.Safari"), .Some("Exact"), .None,
+            SM_SETTINGS_RULE_FLOAT, 0u8,
+        )
+        wire_write_u8(mut dup_yes, 0u8) // has_editing = false
+        wire_write_optional_str(mut dup_yes, .Some("COM.APPLE.SAFARI"))
+        wire_write_str(mut dup_yes, "  work ")
+        assert TestNative.test_settings_rules(0u8, dup_yes, mut out, mut out_len) == 1i32
+        assert out_len == 0u64
+
+        let dup_self = Vec.with_capacity_u8(128u64)
+        wire_write_u16(mut dup_self, 1u16)
+        native_parity_write_settings_rule(
+            mut dup_self, 0u32, .Some("com.apple.Safari"), .None, .Some("Work"),
+            SM_SETTINGS_RULE_FLOAT, 0u8,
+        )
+        wire_write_u8(mut dup_self, 1u8)
+        wire_write_u32(mut dup_self, 0u32)
+        wire_write_optional_str(mut dup_self, .Some("com.apple.Safari"))
+        wire_write_str(mut dup_self, "Work")
+        assert TestNative.test_settings_rules(0u8, dup_self, mut out, mut out_len) == 0i32
+
+        // Rules mode 1: commit_filter no-op on unchanged / exactTitle, emits UPDATE_RULE on change.
+        let cf_same = Vec.with_capacity_u8(96u64)
+        wire_write_u64(mut cf_same, 7u64)
+        wire_write_u8(mut cf_same, 1u8)
+        native_parity_write_settings_rule(
+            mut cf_same, 3u32, .Some("com.apple.Safari"), .None, .Some("Work"),
+            SM_SETTINGS_RULE_FLOAT, 0u8,
+        )
+        wire_write_str(mut cf_same, " Work ")
+        assert TestNative.test_settings_rules(1u8, cf_same, mut out, mut out_len) == 0i32
+        assert out_len == 0u64
+
+        let cf_edit = Vec.with_capacity_u8(96u64)
+        wire_write_u64(mut cf_edit, 7u64)
+        wire_write_u8(mut cf_edit, 1u8)
+        native_parity_write_settings_rule(
+            mut cf_edit, 3u32, .Some("com.apple.Safari"), .None, .Some("Work"),
+            SM_SETTINGS_RULE_ROUTE, 3u8,
+        )
+        wire_write_str(mut cf_edit, "  Docs  ")
+        assert TestNative.test_settings_rules(1u8, cf_edit, mut out, mut out_len) == 1i32
+        let .Ok(cf_action) = try settings_decode_action(out[0u64..out_len]) else {
+            assert false
+            return
+        }
+        assert cf_action == .UpdateRule {
+            index: 3u32
+            revision: 7u64
+            title_filter: .Set { value: .Some("Docs") }
+            action: .Route { workspace: spaceman.WorkspaceId.three() }
+        }
+
+        // Rules mode 2: add_filtered rejects empty bundle_id, trims filter to None when blank.
+        let af_empty = Vec.with_capacity_u8(32u64)
+        wire_write_str(mut af_empty, "")
+        wire_write_str(mut af_empty, "Docs")
+        wire_write_u8(mut af_empty, SM_SETTINGS_RULE_FLOAT)
+        wire_write_u8(mut af_empty, 0u8)
+        assert TestNative.test_settings_rules(2u8, af_empty, mut out, mut out_len) == 0i32
+
+        let af_ok = Vec.with_capacity_u8(64u64)
+        wire_write_str(mut af_ok, "com.example.notes")
+        wire_write_str(mut af_ok, "   ")
+        wire_write_u8(mut af_ok, SM_SETTINGS_RULE_PIN)
+        wire_write_u8(mut af_ok, 9u8)
+        assert TestNative.test_settings_rules(2u8, af_ok, mut out, mut out_len) == 1i32
+        let .Ok(af_action) = try settings_decode_action(out[0u64..out_len]) else {
+            assert false
+            return
+        }
+        assert af_action == .AddRule {
+            bundle_id: "com.example.notes"
+            title_contains: .None
+            action: .Pin
+        }
+        assert TestNative.test_settings_rules(3u8, af_ok, mut out, mut out_len) == SM_ERR_INVALID
+
+        // Modifier parser: bits 0=ctrl, 1=opt, 2=shift, 3=cmd, 4=unknown, 5..7=(choice + 1).
+        assert TestNative.test_settings_parse_modifier(native_parity_str_bytes("alt"))
+            == (2i32 | (1i32 << 5))
+        assert TestNative.test_settings_parse_modifier(native_parity_str_bytes("Ctrl + Option"))
+            == (1i32 | 2i32 | (2i32 << 5))
+        assert TestNative.test_settings_parse_modifier(native_parity_str_bytes("control-opt-cmd"))
+            == (1i32 | 2i32 | 8i32 | (3i32 << 5))
+        assert TestNative.test_settings_parse_modifier(native_parity_str_bytes("alt+shift"))
+            == (2i32 | 4i32)
+        assert TestNative.test_settings_parse_modifier(native_parity_str_bytes("hyper+cmd"))
+            == (8i32 | 16i32)
+        assert TestNative.test_settings_parse_modifier(native_parity_str_bytes("")) == 0i32
+        let bad_mod: [u8; 1] = [0xFFu8]
+        assert TestNative.test_settings_parse_modifier(bad_mod) == SM_ERR_INVALID
+
+        // Slider snap: rounding, clamping, step <= 0 fallback, non-finite, and PointsOrOff deadzone.
+        assert TestNative.test_settings_slider_snap(13.4, 0i32, 48i32, 4i32, 0u8) == 12i32
+        assert TestNative.test_settings_slider_snap(14.0, 0i32, 48i32, 4i32, 0u8) == 16i32
+        assert TestNative.test_settings_slider_snap(-5.0, 0i32, 48i32, 4i32, 0u8) == 0i32
+        assert TestNative.test_settings_slider_snap(99.0, 0i32, 48i32, 4i32, 0u8) == 48i32
+        assert TestNative.test_settings_slider_snap(7.6, 0i32, 48i32, 0i32, 0u8) == 8i32
+        let nan = std.f64.from_bits(0x7FF8_0000_0000_0001u64)
+        assert TestNative.test_settings_slider_snap(nan, 4i32, 48i32, 2i32, 0u8) == 4i32
+        assert TestNative.test_settings_slider_snap(159.0, 0i32, 2400i32, 1i32, 1u8) == 0i32
+        assert TestNative.test_settings_slider_snap(160.0, 0i32, 2400i32, 1i32, 1u8) == 320i32
+        assert TestNative.test_settings_slider_snap(320.0, 0i32, 2400i32, 20i32, 1u8) == 320i32
+        assert TestNative.test_settings_slider_snap(160.0, 0i32, 2400i32, 1i32, 0u8) == 160i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input, Command-Tab, and trackpad swipe/scrub parity (`input.m`, `command_tab.m`, `swipes.m`)
+// ---------------------------------------------------------------------------
+
+test "native restore_command_tab restores both hotkeys independently and reports readback-off" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let calls: u8 = 0u8
+        let hotkey: u32 = 0u32
+        let cg_error: i32 = 0i32
+
+        // Both succeed and read back enabled.
+        assert TestNative.test_restore_command_tab(
+            0u8, 0i32, 0i32, 3u8, mut calls, mut hotkey, mut cg_error,
+        ) == SM_OK
+        assert calls == 0x0Fu8
+        assert hotkey == 0u32
+        assert cg_error == 0i32
+
+        // First hotkey fails: second hotkey is STILL attempted before returning first failure.
+        assert TestNative.test_restore_command_tab(
+            1u8, 1001i32, 0i32, 3u8, mut calls, mut hotkey, mut cg_error,
+        ) == SM_ERR_FAILED
+        assert calls == 0x03u8
+        assert hotkey == 1u32
+        assert cg_error == 1001i32
+
+        // Second hotkey fails.
+        assert TestNative.test_restore_command_tab(
+            2u8, 0i32, 1002i32, 3u8, mut calls, mut hotkey, mut cg_error,
+        ) == SM_ERR_FAILED
+        assert calls == 0x03u8
+        assert hotkey == 2u32
+        assert cg_error == 1002i32
+
+        // Both fail: both attempted, first failure reported.
+        assert TestNative.test_restore_command_tab(
+            3u8, 1001i32, 1002i32, 3u8, mut calls, mut hotkey, mut cg_error,
+        ) == SM_ERR_FAILED
+        assert calls == 0x03u8
+        assert hotkey == 1u32
+        assert cg_error == 1001i32
+
+        // Readback-off reports the first hotkey still off with cg_error == 0.
+        assert TestNative.test_restore_command_tab(
+            0u8, 0i32, 0i32, 2u8, mut calls, mut hotkey, mut cg_error,
+        ) == SM_RESTORE_READBACK_OFF
+        assert calls == 0x0Fu8
+        assert hotkey == 1u32
+        assert cg_error == 0i32
+
+        assert TestNative.test_restore_command_tab(
+            0u8, 0i32, 0i32, 1u8, mut calls, mut hotkey, mut cg_error,
+        ) == SM_RESTORE_READBACK_OFF
+        assert calls == 0x0Fu8
+        assert hotkey == 2u32
+        assert cg_error == 0i32
+
+        assert TestNative.test_restore_command_tab(
+            0u8, 0i32, 0i32, 0u8, mut calls, mut hotkey, mut cg_error,
+        ) == SM_RESTORE_READBACK_OFF
+        assert calls == 0x0Fu8
+        assert hotkey == 1u32
+        assert cg_error == 0i32
+
+        // Missing SkyLight returns SM_ERR_UNAVAILABLE without calls.
+        assert TestNative.test_restore_command_tab(
+            4u8, 0i32, 0i32, 3u8, mut calls, mut hotkey, mut cg_error,
+        ) == SM_ERR_UNAVAILABLE
+        assert calls == 0u8
+        assert hotkey == 0u32
+        assert cg_error == 0i32
+
+        // Invalid mask / zero fail code rejected.
+        assert TestNative.test_restore_command_tab(
+            8u8, 0i32, 0i32, 3u8, mut calls, mut hotkey, mut cg_error,
+        ) == SM_ERR_INVALID
+        assert TestNative.test_restore_command_tab(
+            0u8, 0i32, 0i32, 4u8, mut calls, mut hotkey, mut cg_error,
+        ) == SM_ERR_INVALID
+        assert TestNative.test_restore_command_tab(
+            1u8, 0i32, 0i32, 3u8, mut calls, mut hotkey, mut cg_error,
+        ) == SM_ERR_INVALID
+        assert TestNative.test_restore_command_tab(
+            2u8, 0i32, 0i32, 3u8, mut calls, mut hotkey, mut cg_error,
+        ) == SM_ERR_INVALID
+    }
+}
+
+priv fn native_parity_write_key_entry(
+    mut out: Vec<u8>,
+    key_code: u16,
+    modifier_state: u32,
+    flags: u8,
+    dead_state: u32,
+    utf16: [u16],
+) {
+    wire_write_u16(mut out, key_code)
+    wire_write_u32(mut out, modifier_state)
+    wire_write_u8(mut out, flags)
+    wire_write_u32(mut out, dead_state)
+    wire_write_u8(mut out, utf16.len().to_u8())
+    for i in 0u64..utf16.len() {
+        wire_write_u16(mut out, utf16[i])
+    }
+}
+
+priv fn native_parity_write_ct_outputs(
+    mut out: Vec<u8>,
+    specs: [(u16, u8, u32)],
+) -> Vec<spaceman.KeyboardLayout.KeyOutput> {
+    wire_write_u32(mut out, specs.len().to_u32())
+    let items = Vec.with_capacity<spaceman.KeyboardLayout.KeyOutput>(specs.len())
+    for i in 0u64..specs.len() {
+        let (key_code, flags, scalar) = specs[i]
+        wire_write_u16(mut out, key_code)
+        wire_write_u8(mut out, flags)
+        wire_write_u32(mut out, scalar)
+        items.push(spaceman.KeyboardLayout.KeyOutput {
+            key_code
+            character: std.text.Char(scalar)
+            shift: (flags & SM_KEY_FLAG_SHIFT) != 0u8
+            dead: (flags & SM_KEY_FLAG_DEAD) != 0u8
+        })
+    }
+    items
+}
+
+priv fn native_parity_dummy_fingerprint() -> spaceman.KeyboardLayout.Fingerprint {
+    spaceman.KeyboardLayout.Fingerprint {
+        selected_source: "test.primary"
+        layout_source: "test.primary"
+        ascii_source: "test.ascii"
+        primary_layout_hash: 1u64
+        ascii_layout_hash: 2u64
+    }
+}
+
+test "native write_key_table and command_tab_resolve_keys match Blood KeyboardLayout and LetterKeys" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(512u64, 0u8)
+        let tiny: [u8] = std.slice.new<u8>(1u64, 0u8)
+        let out_len: u64 = 0u64
+        let no_units: [u16; 0] = []
+
+        // Synthetic base table (held_state = 0):
+        //   (0, 0) -> 'a' (first wins over duplicate 'z')
+        //   (0, 2) -> 'A' (shifted)
+        //   (0, 8) -> '[' (option layer; ignored when held_state = 0)
+        //   (12, 0) -> U+1F680 (surrogate pair 0xD83D 0xDE80)
+        //   (13, 0) -> "ab" (multi-scalar; omitted)
+        //   (14, 0) -> "" (empty; omitted)
+        //   (50, 0) -> '`' (dead_state = 1 -> SM_KEY_FLAG_DEAD)
+        let payload = Vec.with_capacity_u8(256u64)
+        wire_write_u32(mut payload, 0u32)
+        wire_write_u32(mut payload, 8u32)
+        native_parity_write_key_entry(mut payload, 0u16, 0u32, 0u8, 0u32, [0x0061u16])
+        native_parity_write_key_entry(mut payload, 0u16, 0u32, 0u8, 0u32, [0x007Au16])
+        native_parity_write_key_entry(mut payload, 0u16, 2u32, 0u8, 0u32, [0x0041u16])
+        native_parity_write_key_entry(mut payload, 0u16, 8u32, 0u8, 0u32, [0x005Bu16])
+        native_parity_write_key_entry(mut payload, 12u16, 0u32, 0u8, 0u32, [0xD83Du16, 0xDE80u16])
+        native_parity_write_key_entry(mut payload, 13u16, 0u32, 0u8, 0u32, [0x0061u16, 0x0062u16])
+        native_parity_write_key_entry(mut payload, 14u16, 0u32, 0u8, 0u32, no_units)
+        native_parity_write_key_entry(mut payload, 50u16, 0u32, 0u8, 1u32, [0x0060u16])
+
+        assert TestNative.test_write_key_table(payload, mut tiny, mut out_len)
+            == SM_ERR_BUFFER_TOO_SMALL
+        assert out_len == 2u64 + 4u64 * 7u64
+        assert TestNative.test_write_key_table(payload, mut out, mut out_len) == SM_OK
+        let cursor = wire_cursor_new()
+        let .Ok(decoded) = try observe_decode_key_table(out[0u64..out_len], mut cursor) else {
+            assert false
+            return
+        }
+        assert cursor.at == out_len
+        assert decoded.len() == 4u64
+        assert decoded[0u64] == spaceman.KeyboardLayout.KeyOutput {
+            key_code: 0u16
+            character: std.text.Char(0x0061u32)
+            shift: false
+            dead: false
+        }
+        assert decoded[1u64] == spaceman.KeyboardLayout.KeyOutput {
+            key_code: 0u16
+            character: std.text.Char(0x0041u32)
+            shift: true
+            dead: false
+        }
+        assert decoded[2u64] == spaceman.KeyboardLayout.KeyOutput {
+            key_code: 12u16
+            character: std.text.Char(0x1F680u32)
+            shift: false
+            dead: false
+        }
+        assert decoded[3u64] == spaceman.KeyboardLayout.KeyOutput {
+            key_code: 50u16
+            character: std.text.Char(0x0060u32)
+            shift: false
+            dead: true
+        }
+        let kb = spaceman.KeyboardLayout.new(
+            native_parity_dummy_fingerprint(),
+            move decoded,
+            [],
+            [],
+        )
+        let .Ok(resolved_a) = try kb.resolve(.Character(std.text.Char(0x0061u32))) else {
+            assert false
+            return
+        }
+        assert resolved_a.key_code == 0u32 && !resolved_a.shift
+
+        // Option layer (held_state = 8) picks up (0, 8) -> '['.
+        let opt_payload = native_with_byte(payload, 0u64, 8u8)
+        assert TestNative.test_write_key_table(opt_payload, mut out, mut out_len) == SM_OK
+        let opt_cursor = wire_cursor_new()
+        let .Ok(opt_decoded) = try observe_decode_key_table(out[0u64..out_len], mut opt_cursor) else {
+            assert false
+            return
+        }
+        assert opt_decoded.len() == 1u64
+        assert opt_decoded[0u64].character == std.text.Char(0x005Bu32)
+
+        // Lone surrogates and translation failures return SM_ERR_FAILED.
+        let bad_surrogates: [u16; 2] = [0xD800u16, 0xDC00u16]
+        for i in 0u64..2u64 {
+            let lone = Vec.with_capacity_u8(32u64)
+            wire_write_u32(mut lone, 0u32)
+            wire_write_u32(mut lone, 1u32)
+            native_parity_write_key_entry(mut lone, 1u16, 0u32, 0u8, 0u32, [bad_surrogates[i]])
+            assert TestNative.test_write_key_table(lone, mut out, mut out_len) == SM_ERR_FAILED
+        }
+        for flag in 1u64..3u64 {
+            let fail_p = Vec.with_capacity_u8(32u64)
+            wire_write_u32(mut fail_p, 0u32)
+            wire_write_u32(mut fail_p, 1u32)
+            native_parity_write_key_entry(mut fail_p, 1u16, 0u32, flag.to_u8(), 0u32, [0x0061u16])
+            assert TestNative.test_write_key_table(fail_p, mut out, mut out_len) == SM_ERR_FAILED
+        }
+        // Malformed key_code >= 128 and trailing byte return SM_ERR_INVALID.
+        let bad_kc = Vec.with_capacity_u8(32u64)
+        wire_write_u32(mut bad_kc, 0u32)
+        wire_write_u32(mut bad_kc, 1u32)
+        native_parity_write_key_entry(mut bad_kc, 128u16, 0u32, 0u8, 0u32, no_units)
+        assert TestNative.test_write_key_table(bad_kc, mut out, mut out_len) == SM_ERR_INVALID
+        let trail = Vec.with_capacity_u8(payload.len() + 1u64)
+        trail.push_bytes(payload)
+        trail.push(0u8)
+        assert TestNative.test_write_key_table(trail, mut out, mut out_len) == SM_ERR_INVALID
+
+        // Command-Tab key resolution parity with `CommandTab.LetterKeys.from_layout`:
+        // exercises primary live > ascii live > primary dead > ascii dead, ignoring shifted.
+        let primary_specs: [(u16, u8, u32); 6] = [
+            (10u16, SM_KEY_FLAG_DEAD, '`'),
+            (2u16, 0u8, 'd'),
+            (30u16, SM_KEY_FLAG_SHIFT, 'f'),
+            (40u16, SM_KEY_FLAG_DEAD, 'h'),
+            (38u16, SM_KEY_FLAG_DEAD, 'j'),
+            (0u16, 0u8, 'q'),
+        ]
+        let ascii_specs: [(u16, u8, u32); 6] = [
+            (22u16, 0u8, 'd'),
+            (3u16, 0u8, 'f'),
+            (4u16, 0u8, 'h'),
+            (41u16, SM_KEY_FLAG_DEAD, 'k'),
+            (37u16, 0u8, 'l'),
+            (12u16, 0u8, 'q'),
+        ]
+        let queries: [u32; 9] = ['`', 'd', 'f', 'h', 'j', 'k', 'l', 'm', 'q']
+        let ct_payload = Vec.with_capacity_u8(256u64)
+        let primary = native_parity_write_ct_outputs(mut ct_payload, primary_specs)
+        let ascii = native_parity_write_ct_outputs(mut ct_payload, ascii_specs)
+        wire_write_u32(mut ct_payload, 9u32)
+        for i in 0u64..9u64 {
+            wire_write_u32(mut ct_payload, queries[i])
+        }
+        assert TestNative.test_command_tab_resolve_keys(ct_payload, mut tiny, mut out_len)
+            == SM_ERR_BUFFER_TOO_SMALL
+        assert out_len == 18u64
+        assert TestNative.test_command_tab_resolve_keys(ct_payload, mut out, mut out_len) == SM_OK
+        assert out_len == 18u64
+
+        let ct_layout = spaceman.KeyboardLayout.new(
+            native_parity_dummy_fingerprint(),
+            move primary,
+            move ascii,
+            [],
+        )
+        let keys = CommandTab.LetterKeys.from_layout(ct_layout)
+        let expected: [u16; 9] = [
+            keys.grave,
+            keys.this_desk,
+            keys.float_key,
+            keys.left,
+            keys.down,
+            keys.up,
+            keys.right,
+            keys.bring,
+            keys.quit,
+        ]
+        let rc = wire_cursor_new()
+        for i in 0u64..9u64 {
+            let .Ok(code) = try wire_read_u16(out[0u64..out_len], mut rc) else {
+                assert false
+                return
+            }
+            assert code == expected[i]
+        }
+        // Empty tables: '`' falls back to ANSI grave (0x32), 'q' is unresolved (0xFFFF).
+        let ct_empty = Vec.with_capacity_u8(32u64)
+        wire_write_u32(mut ct_empty, 0u32)
+        wire_write_u32(mut ct_empty, 0u32)
+        wire_write_u32(mut ct_empty, 2u32)
+        wire_write_u32(mut ct_empty, '`')
+        wire_write_u32(mut ct_empty, 'q')
+        assert TestNative.test_command_tab_resolve_keys(ct_empty, mut out, mut out_len) == SM_OK
+        let ec = wire_cursor_new()
+        let .Ok(g_code) = try wire_read_u16(out[0u64..out_len], mut ec) else {
+            assert false
+            return
+        }
+        let .Ok(q_code) = try wire_read_u16(out[0u64..out_len], mut ec) else {
+            assert false
+            return
+        }
+        assert g_code == 0x32u16
+        assert q_code == COMMAND_TAB_KEY_NONE
+
+        // Invalid flag bit rejected.
+        let ct_bad = Vec.with_capacity_u8(32u64)
+        wire_write_u32(mut ct_bad, 1u32)
+        wire_write_u16(mut ct_bad, 0u16)
+        wire_write_u8(mut ct_bad, 4u8)
+        wire_write_u32(mut ct_bad, 'a')
+        wire_write_u32(mut ct_bad, 0u32)
+        wire_write_u32(mut ct_bad, 0u32)
+        assert TestNative.test_command_tab_resolve_keys(ct_bad, mut out, mut out_len)
+            == SM_ERR_INVALID
+    }
+}
+
+priv fn native_parity_points(count: u64, x: f64, y: f64) -> Vec<(f64, f64)> {
+    let out = Vec.with_capacity<(f64, f64)>(count)
+    for _ in 0u64..count {
+        out.push((x, y))
+    }
+    out
+}
+
+priv fn native_parity_write_points(mut out: Vec<u8>, pts: [(f64, f64)]) {
+    wire_write_u8(mut out, pts.len().to_u8())
+    for i in 0u64..pts.len() {
+        wire_write_f64(mut out, pts[i].0)
+        wire_write_f64(mut out, pts[i].1)
+    }
+}
+
+priv fn native_parity_tf_accept(
+    mut payload: Vec<u8>,
+    mut expected: Vec<u8>,
+    mut filter: spaceman.TouchFilter,
+    at: f64,
+    count: u64,
+    began: u64,
+    lift: spaceman.TouchLift,
+    stale_limit: f64,
+    ids: [u64],
+) {
+    wire_write_u8(mut payload, 1u8)
+    wire_write_f64(mut payload, at)
+    wire_write_u8(mut payload, count.to_u8())
+    wire_write_u8(mut payload, began.to_u8())
+    wire_write_u8(mut payload, if lift is .Lifted { 1u8 } else { 0u8 })
+    wire_write_f64(mut payload, stale_limit)
+    wire_write_u8(mut payload, ids.len().to_u8())
+    for i in 0u64..ids.len() {
+        wire_write_u64(mut payload, ids[i])
+    }
+    let pts = native_parity_points(count, 0.5, 0.5)
+    let report = spaceman.TouchReport.new(pts.view_of(), began, lift, ids)
+    let code: u8 = match filter.report_with_stale(at, report, stale_limit) {
+        .None => 0u8
+        .Some(acc) => if acc.restart { 2u8 } else { 1u8 }
+    }
+    expected.push(code)
+}
+
+priv fn native_parity_tf_all_new(
+    mut payload: Vec<u8>,
+    mut expected: Vec<u8>,
+    filter: spaceman.TouchFilter,
+    ids: [u64],
+) {
+    wire_write_u8(mut payload, 2u8)
+    wire_write_u8(mut payload, ids.len().to_u8())
+    for i in 0u64..ids.len() {
+        wire_write_u64(mut payload, ids[i])
+    }
+    expected.push(if filter.are_all_new(ids) { 1u8 } else { 0u8 })
+}
+
+test "native SmTouchFilter matches Blood TouchFilter" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let filter = spaceman.TouchFilter.new()
+        let ops = Vec.with_capacity_u8(512u64)
+        let expected: Vec<u8> = []
+        let no_ids: [u64; 0] = []
+        let stale = spaceman.SWIPE_STALE_SECONDS
+        let hold_stale = spaceman.SCRUB_HOLD_STALE_SECONDS
+
+        native_parity_tf_all_new(mut ops, mut expected, filter, [1u64, 2u64])
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.0, 3u64, 3u64, .None, stale, [1u64, 2u64, 3u64])
+        native_parity_tf_all_new(mut ops, mut expected, filter, [1u64, 4u64])
+        native_parity_tf_all_new(mut ops, mut expected, filter, [4u64, 5u64, 6u64])
+        native_parity_tf_all_new(mut ops, mut expected, filter, no_ids)
+        // Partial report without lift skipped, then accepted once persisted.
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.02, 2u64, 0u64, .None, stale, [1u64, 2u64])
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.04, 0u64, 0u64, .None, stale, no_ids)
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.30, 2u64, 0u64, .None, stale, [1u64, 2u64])
+        // All-new 3-finger set triggers restart without prior lift.
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.35, 3u64, 0u64, .None, stale, [10u64, 11u64, 12u64])
+        // All-began 3-finger set without IDs triggers restart.
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.40, 3u64, 3u64, .None, stale, no_ids)
+        // Extended stale window keeps prior contacts; explicit lift accepts immediately.
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 3.00, 1u64, 0u64, .None, hold_stale, no_ids)
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 3.05, 0u64, 0u64, .Lifted, hold_stale, no_ids)
+        // Reset op.
+        wire_write_u8(mut ops, 0u8)
+        filter.reset()
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 10.0, 4u64, 4u64, .None, stale, [20u64, 21u64, 22u64, 23u64])
+        // Stale gap expires prior contacts (no restart flag on fresh report).
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 12.0, 3u64, 0u64, .None, stale, [30u64, 31u64, 32u64])
+
+        let payload = Vec.with_capacity_u8(ops.len() + 4u64)
+        wire_write_u32(mut payload, 15u32)
+        payload.push_bytes(ops)
+
+        let out: [u8] = std.slice.new<u8>(64u64, 0u8)
+        let rc = TestNative.test_touch_filter(payload, mut out)
+        assert rc == expected.len().to_i32()
+        assert native_parity_bytes_equal(out[0u64..rc.to_u64()], expected)
+
+        let tiny: [u8] = std.slice.new<u8>(1u64, 0u8)
+        assert TestNative.test_touch_filter(payload, mut tiny) == SM_ERR_BUFFER_TOO_SMALL
+        let bad_tag: [u8; 5] = [1u8, 0u8, 0u8, 0u8, 9u8]
+        assert TestNative.test_touch_filter(bad_tag, mut out) == SM_ERR_INVALID
+    }
+}
+
+priv fn native_parity_fire_frame(
+    mut ops: Vec<u8>,
+    mut expected: Vec<u8>,
+    mut tracker: spaceman.Swipe.Tracker,
+    at: f64,
+    count: u64,
+    x: f64,
+    y: f64,
+) {
+    let pts = native_parity_points(count, x, y)
+    wire_write_u8(mut ops, 3u8)
+    wire_write_f64(mut ops, at)
+    native_parity_write_points(mut ops, pts.view_of())
+    let code: u8 = match tracker.frame(at, pts.view_of()) {
+        .None => 0u8
+        .Some((_, .Three)) => 3u8
+        .Some((_, .Four)) => 4u8
+    }
+    expected.push(code)
+}
+
+test "native SmFireTracker and SmSpaceSlide match Blood Swipe.Tracker and SpaceSlide" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let normal = spaceman.Swipe.Threshold.normal()
+        let short = spaceman.Swipe.Threshold.short()
+        let tracker = spaceman.Swipe.Tracker.new(normal)
+        let ops = Vec.with_capacity_u8(512u64)
+        let expected: Vec<u8> = []
+
+        // 3-finger: below threshold, vertical-dominant, then fires once and stays spent.
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 1.00, 3u64, 0.50, 0.50)
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 1.02, 3u64, 0.52, 0.50)
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 1.04, 3u64, 0.70, 0.80)
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 1.06, 3u64, 0.85, 0.50)
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 1.08, 3u64, 0.95, 0.50)
+        // Lift, then 3 -> 4 upgrade restarts and fires 4.
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 1.10, 0u64, 0.0, 0.0)
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 1.20, 3u64, 0.50, 0.50)
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 1.22, 4u64, 0.55, 0.50)
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 1.24, 4u64, 0.10, 0.50)
+        // Lift, then 4 -> 3 drop becomes spent and never fires.
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 1.30, 0u64, 0.0, 0.0)
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 1.40, 4u64, 0.50, 0.50)
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 1.42, 3u64, 0.50, 0.50)
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 1.44, 3u64, 0.95, 0.50)
+        // hold() keeps spent state alive past 0.5s from last frame.
+        wire_write_u8(mut ops, 2u8)
+        wire_write_f64(mut ops, 1.80)
+        tracker.hold(1.80)
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 2.10, 3u64, 0.10, 0.50)
+        // Stale gap resets; 5-finger palm spends; reset + set_threshold(short) fires.
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 3.00, 5u64, 0.50, 0.50)
+        wire_write_u8(mut ops, 0u8)
+        tracker.reset()
+        wire_write_u8(mut ops, 1u8)
+        wire_write_f64(mut ops, short.fraction())
+        tracker.set_threshold(short)
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 3.10, 3u64, 0.50, 0.50)
+        native_parity_fire_frame(mut ops, mut expected, mut tracker, 3.12, 3u64, 0.50 + short.fraction() + 0.01, 0.50)
+
+        let payload = Vec.with_capacity_u8(ops.len() + 12u64)
+        wire_write_f64(mut payload, normal.fraction())
+        wire_write_u32(mut payload, 20u32)
+        payload.push_bytes(ops)
+
+        let out: [u8] = std.slice.new<u8>(64u64, 0u8)
+        let rc = TestNative.test_fire_tracker(payload, mut out)
+        assert rc == expected.len().to_i32()
+        assert native_parity_bytes_equal(out[0u64..rc.to_u64()], expected)
+
+        let tiny: [u8] = std.slice.new<u8>(1u64, 0u8)
+        assert TestNative.test_fire_tracker(payload, mut tiny) == SM_ERR_BUFFER_TOO_SMALL
+        let bad_thr = Vec.with_capacity_u8(12u64)
+        wire_write_f64(mut bad_thr, 0.0)
+        wire_write_u32(mut bad_thr, 0u32)
+        assert TestNative.test_fire_tracker(bad_thr, mut out) == SM_ERR_INVALID
+
+        // SpaceSlide parity.
+        let slide = spaceman.SpaceSlide.new()
+        let s_ops = Vec.with_capacity_u8(256u64)
+        let s_expected: Vec<u8> = []
+        let frames: [(u64, f64, f64); 10] = [
+            (2u64, 0.50, 0.50),
+            (3u64, 0.50, 0.50),
+            (3u64, 0.505, 0.50),
+            (3u64, 0.50, 0.60),
+            (3u64, 0.55, 0.55),
+            (3u64, 0.55, 0.50),
+            (4u64, 0.55, 0.50),
+            (4u64, 0.60, 0.50),
+            (5u64, 0.60, 0.50),
+            (4u64, 0.90, 0.50),
+        ]
+        for i in 0u64..frames.len() {
+            let f = frames[i]
+            let pts = native_parity_points(f.0, f.1, f.2)
+            wire_write_u8(mut s_ops, 1u8)
+            native_parity_write_points(mut s_ops, pts.view_of())
+            s_expected.push(if slide.frame(pts.view_of()) { 1u8 } else { 0u8 })
+        }
+        wire_write_u8(mut s_ops, 0u8)
+        slide.reset()
+        let after_reset = native_parity_points(4u64, 0.10, 0.50)
+        wire_write_u8(mut s_ops, 1u8)
+        native_parity_write_points(mut s_ops, after_reset.view_of())
+        s_expected.push(if slide.frame(after_reset.view_of()) { 1u8 } else { 0u8 })
+
+        let s_payload = Vec.with_capacity_u8(s_ops.len() + 4u64)
+        wire_write_u32(mut s_payload, 12u32)
+        s_payload.push_bytes(s_ops)
+        let s_rc = TestNative.test_space_slide(s_payload, mut out)
+        assert s_rc == s_expected.len().to_i32()
+        assert native_parity_bytes_equal(out[0u64..s_rc.to_u64()], s_expected)
+        assert TestNative.test_space_slide(s_payload, mut tiny) == SM_ERR_BUFFER_TOO_SMALL
+    }
+}
+
+priv fn native_parity_scrub_frame(
+    mut ops: Vec<u8>,
+    mut expected: Vec<u8>,
+    mut tracker: spaceman.ScrubTracker,
+    at: f64,
+    lift: spaceman.TouchLift,
+    count: u64,
+    x: f64,
+    y: f64,
+) {
+    let pts = native_parity_points(count, x, y)
+    wire_write_u8(mut ops, 4u8)
+    wire_write_f64(mut ops, at)
+    wire_write_u8(mut ops, if lift is .Lifted { 1u8 } else { 0u8 })
+    native_parity_write_points(mut ops, pts.view_of())
+    let (event, released) = tracker.frame_outcome(at, pts.view_of(), lift)
+    let active = tracker.is_scrubbing()
+    let cancelled = (event is .Some(.Cancel)) && !released
+    let bits = (if active { 1u8 } else { 0u8 })
+        | (if released { 2u8 } else { 0u8 })
+        | (if cancelled { 4u8 } else { 0u8 })
+    expected.push(bits)
+}
+
+test "native SmScrubTracker matches Blood ScrubTracker" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let tracker = spaceman.ScrubTracker.new(.Three, spaceman.Swipe.Threshold.normal())
+        let ops = Vec.with_capacity_u8(512u64)
+        let expected: Vec<u8> = []
+
+        // Engage 3-finger horizontal scrub, check is_active, release via empty frame.
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 1.00, .None, 3u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 1.02, .None, 3u64, 0.505, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 1.04, .None, 3u64, 0.56, 0.50)
+        wire_write_u8(mut ops, 5u8)
+        expected.push(if tracker.is_scrubbing() { 1u8 } else { 0u8 })
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 1.06, .None, 3u64, 0.62, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 1.08, .Lifted, 0u64, 0.0, 0.0)
+
+        // Vertical disqualify -> spent until lift.
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 2.00, .None, 3u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 2.02, .None, 3u64, 0.50, 0.60)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 2.04, .None, 3u64, 0.80, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 2.06, .Lifted, 0u64, 0.0, 0.0)
+
+        // Engage, then peel-off with pause > 0.5s: explicit lift releases; without lift cancels.
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 3.00, .None, 3u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 3.02, .None, 3u64, 0.60, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 4.00, .Lifted, 2u64, 0.60, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 4.05, .Lifted, 0u64, 0.0, 0.0)
+
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 5.00, .None, 3u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 5.02, .None, 3u64, 0.60, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 6.00, .None, 2u64, 0.60, 0.50)
+
+        // Reset, engage, extra 4th contact cancels.
+        wire_write_u8(mut ops, 0u8)
+        let _ = tracker.reset()
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 7.00, .None, 3u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 7.02, .None, 3u64, 0.40, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 7.04, .None, 4u64, 0.40, 0.50)
+
+        // Reset, engage, hold(), stale_scrub (> 4s) cancels.
+        wire_write_u8(mut ops, 0u8)
+        let _ = tracker.reset()
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 10.00, .None, 3u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 10.02, .None, 3u64, 0.40, 0.50)
+        wire_write_u8(mut ops, 2u8)
+        wire_write_f64(mut ops, 12.00)
+        tracker.hold(12.00)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 17.00, .None, 3u64, 0.35, 0.50)
+
+        // Engage, set_fingers(3) is a no-op, cancel() spends, set_fingers(4) resets and engages on 4.
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 20.00, .None, 3u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 20.02, .None, 3u64, 0.60, 0.50)
+        wire_write_u8(mut ops, 3u8)
+        wire_write_u8(mut ops, 3u8)
+        let _ = tracker.set_fingers(.Three)
+        wire_write_u8(mut ops, 5u8)
+        expected.push(if tracker.is_scrubbing() { 1u8 } else { 0u8 })
+        wire_write_u8(mut ops, 1u8)
+        let _ = tracker.cancel()
+        wire_write_u8(mut ops, 5u8)
+        expected.push(if tracker.is_scrubbing() { 1u8 } else { 0u8 })
+        wire_write_u8(mut ops, 3u8)
+        wire_write_u8(mut ops, 4u8)
+        let _ = tracker.set_fingers(.Four)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 20.10, .None, 4u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 20.12, .None, 4u64, 0.60, 0.50)
+
+        let payload = Vec.with_capacity_u8(ops.len() + 5u64)
+        wire_write_u8(mut payload, 3u8)
+        wire_write_u32(mut payload, 35u32)
+        payload.push_bytes(ops)
+
+        let out: [u8] = std.slice.new<u8>(64u64, 0u8)
+        let rc = TestNative.test_scrub_tracker(payload, mut out)
+        assert rc == expected.len().to_i32()
+        assert native_parity_bytes_equal(out[0u64..rc.to_u64()], expected)
+
+        let tiny: [u8] = std.slice.new<u8>(1u64, 0u8)
+        assert TestNative.test_scrub_tracker(payload, mut tiny) == SM_ERR_BUFFER_TOO_SMALL
+        let bad_fingers: [u8; 5] = [2u8, 0u8, 0u8, 0u8, 0u8]
+        assert TestNative.test_scrub_tracker(bad_fingers, mut out) == SM_ERR_INVALID
+    }
+}

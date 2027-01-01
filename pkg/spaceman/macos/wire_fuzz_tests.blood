@@ -1326,6 +1326,218 @@ priv fn WireFuzz.random_focus_cues(mut tape: std.Tape) -> spaceman.runtime.UiFoc
     }
 }
 
+priv fn WireFuzz.random_status_snapshot(mut tape: std.Tape) -> StatusItem.Snapshot {
+    let snap = StatusItem.Snapshot.default()
+    snap.visible = tape.bool()
+    snap.automatic = tape.bool()
+    snap.hud_enabled = tape.bool()
+    snap.trusted = tape.bool()
+    snap.login_status = match tape.pick(3u64) {
+        0 => .Disabled
+        1 => .Enabled
+        _ => .RequiresApproval
+    }
+    snap.status_line = WireFuzz.optional_text(mut tape)
+    snap.secure_input_line = WireFuzz.optional_text(mut tape)
+    snap.update_version = WireFuzz.optional_text(mut tape)
+    if tape.bool() {
+        let layout_count = tape.pick(4u64)
+        let layouts: Vec<spaceman.runtime.WorkspaceLayout> = []
+        for _ in 0u64..layout_count {
+            let mode: spaceman.runtime.UiHudEvent.Layout = if tape.bool() {
+                .Fullscreen
+            } else {
+                let tile_count = tape.pick(4u64)
+                let rects: Vec<spaceman.Rect> = []
+                for _ in 0u64..tile_count {
+                    rects.push(WireFuzz.rect(mut tape))
+                }
+                .Split { rects: move rects }
+            }
+            layouts.push(spaceman.runtime.WorkspaceLayout {
+                workspace: WireFuzz.text(mut tape)
+                mode: move mode
+                portrait: tape.bool()
+                display: WireFuzz.optional_text(mut tape)
+            })
+        }
+        snap.set_layouts(layouts.view_of())
+    } else {
+        let num_count = tape.pick(5u64)
+        let labels: Vec<str> = []
+        for _ in 0u64..num_count {
+            labels.push(WireFuzz.text(mut tape))
+        }
+        snap.set_numbers(labels.view_of())
+    }
+    let section_count = tape.pick(3u64)
+    let menu: Vec<spaceman.runtime.DisplayWorkspaces> = []
+    for _ in 0u64..section_count {
+        let row_count = tape.pick(4u64)
+        let rows: Vec<spaceman.runtime.MenuWorkspace> = []
+        for _ in 0u64..row_count {
+            let pid_count = tape.pick(4u64)
+            let apps: Vec<i32> = []
+            for _ in 0u64..pid_count {
+                apps.push(WireFuzz.i32_value(mut tape))
+            }
+            rows.push(spaceman.runtime.MenuWorkspace {
+                workspace: WireFuzz.workspace(mut tape)
+                current: tape.bool()
+                apps: move apps
+            })
+        }
+        menu.push(spaceman.runtime.DisplayWorkspaces {
+            display: WireFuzz.text(mut tape)
+            bind_number_shortcuts: tape.bool()
+            workspaces: move rows
+        })
+    }
+    snap.set_menu(menu.view_of())
+    snap
+}
+
+priv fn WireFuzz.random_switcher_snapshot(mut tape: std.Tape) -> SwitcherWindow.Snapshot {
+    let snap = switcher_test_full_snapshot()
+    snap.appearance = match tape.pick(3u64) { 0 => .System, 1 => .Dark, _ => .Light }
+    snap.reduce_motion = tape.bool()
+    snap.current_only = tape.bool()
+    snap.in_desks = tape.bool()
+    snap.active_workspace = if tape.bool() { .Some(WireFuzz.workspace(mut tape)) } else { .None }
+    snap.focused_visible_workspace = if tape.bool() {
+        .Some(WireFuzz.workspace(mut tape))
+    } else {
+        .None
+    }
+    if tape.bool() { snap.selected = .None }
+    if tape.bool() { snap.apps = [] }
+    if tape.bool() { snap.displays = [] }
+    if tape.bool() {
+        snap.preview_drag = .None
+    } else if tape.bool() {
+        snap.preview_drag = .Some(SwitcherWindow.PreviewDrag {
+            selection: SwitcherWindow.Selection {
+                workspace: WireFuzz.workspace(mut tape)
+                target: .Some(.Window(WireFuzz.u32_value(mut tape)))
+            }
+            bundle_id: WireFuzz.optional_text(mut tape)
+            target: if tape.bool() { .Some(.Float) } else { .None }
+        })
+    }
+    snap
+}
+
+priv fn WireFuzz.random_onboarding_snapshot(mut tape: std.Tape) -> OnboardingWindow.Snapshot {
+    let snap = onboarding_test_full_snapshot()
+    snap.appearance = match tape.pick(3u64) { 0 => .System, 1 => .Dark, _ => .Light }
+    snap.step = match tape.pick(4u64) {
+        0 => .Welcome
+        1 => .Setup
+        2 => .Arrange
+        _ => .TryIt
+    }
+    snap.direction = match tape.pick(3u64) { 0 => .None, 1 => .Forward, _ => .Backward }
+    let step_count = tape.pick(5u64).to_u8()
+    snap.step_count = step_count
+    snap.step_index = if step_count == 0u8 { 0u8 } else { tape.pick(step_count.to_u64()).to_u8() }
+    snap.accessibility = match tape.pick(3u64) { 0 => .Missing, 1 => .Waiting, _ => .Granted }
+    snap.reduce_motion = tape.bool()
+    snap.ready = tape.bool()
+    snap.tiling = tape.bool()
+    snap.can_go_back = tape.bool()
+    snap.manual = tape.bool()
+    snap.launch_at_login = tape.bool()
+    snap.float_window = tape.bool()
+    snap.nothing_to_arrange = tape.bool()
+    snap.login_status = match tape.pick(4u64) {
+        0 => .Off
+        1 => .On
+        2 => .NeedsApproval
+        _ => .Failed { message: WireFuzz.text(mut tape) }
+    }
+    snap.permission_list_name = WireFuzz.text(mut tape)
+    snap.permission_waiting_hint = WireFuzz.text(mut tape)
+    snap.undo_notice = WireFuzz.optional_text(mut tape)
+    if tape.bool() {
+        // Include unencodable entries to verify `onboarding_encode` skips them cleanly.
+        snap.conflicts = [
+            .StageManager,
+            .WindowManager { pid: 1i32, bundle_id: "bobko.aerospace", name: "AeroSpace" },
+            .WindowManager { pid: 99i32, bundle_id: "com.example.empty", name: "" },
+            .WindowManager { pid: 4242i32, bundle_id: WireFuzz.text(mut tape), name: "AeroSpace" },
+        ]
+    } else if tape.bool() {
+        snap.conflicts = []
+    }
+    if tape.bool() { snap.workspaces = [] }
+    if tape.bool() { snap.floating = [] }
+    let lesson_count = tape.pick(ONBOARDING_MAX_LESSONS.to_u64() + 1u64).to_u8()
+    snap.try_it.lesson_count = lesson_count
+    snap.try_it.learned_count = tape.pick(lesson_count.to_u64() + 1u64).to_u8()
+    snap.try_it.prompt_index = tape.pick(lesson_count.to_u64() + 1u64).to_u8()
+    snap.try_it.prompt_title = WireFuzz.text(mut tape)
+    snap.try_it.show_modifier_picker = tape.bool()
+    snap.try_it.shortcut_modifier = WireFuzz.text(mut tape)
+    snap
+}
+
+priv fn WireFuzz.random_window_overlay(
+    mut tape: std.Tape,
+) -> spaceman.runtime.UiWindowOverlay.News {
+    if tape.pick(4u64) == 0u64 {
+        return .Hide
+    }
+    let display_count = tape.pick(10u64)
+    let displays: Vec<spaceman.runtime.UiWindowOverlay.Display> = []
+    for _ in 0u64..display_count {
+        let ws_count = tape.pick(6u64)
+        let workspaces: Vec<spaceman.runtime.UiWindowOverlay.Workspace> = []
+        for _ in 0u64..ws_count {
+            let app_count = tape.pick(6u64)
+            let apps: Vec<str> = []
+            for _ in 0u64..app_count {
+                apps.push(WireFuzz.text(mut tape))
+            }
+            workspaces.push(spaceman.runtime.UiWindowOverlay.Workspace {
+                workspace: WireFuzz.workspace(mut tape)
+                windows: tape.pick(20u64)
+                apps: move apps
+                on_this_display: tape.bool()
+                display: 1u64 + tape.pick(4u64)
+                visible: tape.bool()
+            })
+        }
+        let win_count = tape.pick(6u64)
+        let windows: Vec<spaceman.runtime.UiWindowOverlay.Window> = []
+        for _ in 0u64..win_count {
+            let swaps: Vec<spaceman.Direction> = []
+            if tape.bool() { swaps.push(.Left) }
+            if tape.bool() { swaps.push(.Up) }
+            if tape.bool() { swaps.push(.Down) }
+            if tape.bool() { swaps.push(.Right) }
+            windows.push(spaceman.runtime.UiWindowOverlay.Window {
+                window: WireFuzz.window_id(mut tape)
+                bundle_id: WireFuzz.optional_text(mut tape)
+                frame: WireFuzz.rect(mut tape)
+                workspace: WireFuzz.workspace(mut tape)
+                floating: tape.bool()
+                pinned: tape.bool()
+                focused: tape.bool()
+                swaps: move swaps
+            })
+        }
+        displays.push(spaceman.runtime.UiWindowOverlay.Display {
+            id: WireFuzz.text(mut tape)
+            screen: WireFuzz.rect(mut tape)
+            workspace: WireFuzz.workspace(mut tape)
+            fullscreen: tape.bool()
+            workspaces: move workspaces
+            windows: move windows
+        })
+    }
+    .Show { overlay: spaceman.runtime.UiWindowOverlay { displays: move displays } }
+}
+
 priv fn WireFuzz.probe_native(
     mut tape: std.Tape,
     payload: [u8],
@@ -1347,6 +1559,27 @@ priv fn WireFuzz.probe_native(
     let focus_cues_rc = TestNative.test_focus_cues_decode(payload, mut focus_counts)
     if focus_cues_rc != SM_OK && focus_cues_rc != SM_ERR_INVALID
         && focus_cues_rc != SM_ERR_BUFFER_TOO_SMALL {
+        return false
+    }
+    let status_counts: [u32] = std.slice.new<u32>(if tape.bool() { 9u64 } else { 1u64 }, 0u32)
+    let status_rc = TestNative.test_status_decode(payload, mut status_counts)
+    if status_rc != SM_OK && status_rc != SM_ERR_INVALID && status_rc != SM_ERR_BUFFER_TOO_SMALL {
+        return false
+    }
+    let switcher_counts: [u32] = std.slice.new<u32>(if tape.bool() { 8u64 } else { 1u64 }, 0u32)
+    let switcher_rc = TestNative.test_switcher_decode(payload, mut switcher_counts)
+    if switcher_rc != SM_OK && switcher_rc != SM_ERR_INVALID
+        && switcher_rc != SM_ERR_BUFFER_TOO_SMALL {
+        return false
+    }
+    let ob_counts: [u32] = std.slice.new<u32>(if tape.bool() { 8u64 } else { 1u64 }, 0u32)
+    let ob_rc = TestNative.test_onboarding_decode(payload, mut ob_counts)
+    if ob_rc != SM_OK && ob_rc != SM_ERR_INVALID && ob_rc != SM_ERR_BUFFER_TOO_SMALL {
+        return false
+    }
+    let wo_counts: [u32] = std.slice.new<u32>(if tape.bool() { 6u64 } else { 1u64 }, 0u32)
+    let wo_rc = TestNative.test_wo_decode(payload, mut wo_counts)
+    if wo_rc != SM_OK && wo_rc != SM_ERR_INVALID && wo_rc != SM_ERR_BUFFER_TOO_SMALL {
         return false
     }
     let cls = TestNative.test_classify(payload)
@@ -1439,6 +1672,16 @@ priv fn WireFuzz.native_decoders_trial(mut tape: std.Tape) -> bool needs { TestN
         let encoded = settings_encode(command)
         let counts: [u32] = std.slice.new<u32>(10u64, 0u32)
         if TestNative.test_settings_decode(encoded, mut counts) != SM_OK { return false }
+        let reencoded: [u8] = std.slice.new<u8>(encoded.len() + 16u64, 0u8)
+        let reencoded_len: u64 = 0u64
+        if TestNative.test_settings_decode_fields(encoded, mut reencoded, mut reencoded_len)
+            != SM_OK {
+            return false
+        }
+        if reencoded_len != encoded.len() { return false }
+        for i in 0u64..encoded.len() {
+            if reencoded[i] != encoded[i] { return false }
+        }
         let cut = tape.pick(encoded.len())
         if TestNative.test_settings_decode(encoded[0..cut], mut counts) != SM_ERR_INVALID {
             return false
@@ -1495,7 +1738,116 @@ priv fn WireFuzz.native_decoders_trial(mut tape: std.Tape) -> bool needs { TestN
             return false
         }
         let mutated_focus = WireFuzz.mutate(mut tape, focus_encoded)
-        WireFuzz.probe_native(mut tape, mutated_focus)
+        if !WireFuzz.probe_native(mut tape, mutated_focus) { return false }
+
+        // Valid StatusItem encoded payload must decode with SM_OK, and reject truncation/tail.
+        let status_snap = WireFuzz.random_status_snapshot(mut tape)
+        let status_encoded = present_encode_status_item(status_snap)
+        let status_counts: [u32] = std.slice.new<u32>(9u64, 0u32)
+        if TestNative.test_status_decode(status_encoded, mut status_counts) != SM_OK {
+            return false
+        }
+        let status_cut = tape.pick(status_encoded.len())
+        if TestNative.test_status_decode(status_encoded[0..status_cut], mut status_counts)
+            != SM_ERR_INVALID {
+            return false
+        }
+        let status_tail = WireFuzz.with_trailing(status_encoded, WireFuzz.byte(mut tape))
+        if TestNative.test_status_decode(status_tail, mut status_counts) != SM_ERR_INVALID {
+            return false
+        }
+        let mutated_status = WireFuzz.mutate(mut tape, status_encoded)
+        if !WireFuzz.probe_native(mut tape, mutated_status) { return false }
+
+        // Valid SwitcherWindow encoded payload must decode with SM_OK, and reject truncation/tail.
+        let sw_snap = WireFuzz.random_switcher_snapshot(mut tape)
+        let sw_command: SwitcherWindow.Command = match tape.pick(3u64) {
+            0 => .Show { snapshot: sw_snap }
+            1 => .Update { snapshot: sw_snap }
+            _ => .Hide
+        }
+        let sw_encoded = switcher_encode(sw_command)
+        let sw_counts: [u32] = std.slice.new<u32>(8u64, 0u32)
+        if TestNative.test_switcher_decode(sw_encoded, mut sw_counts) != SM_OK {
+            return false
+        }
+        let sw_cut = tape.pick(sw_encoded.len())
+        if TestNative.test_switcher_decode(sw_encoded[0..sw_cut], mut sw_counts)
+            != SM_ERR_INVALID {
+            return false
+        }
+        let sw_tail = WireFuzz.with_trailing(sw_encoded, WireFuzz.byte(mut tape))
+        if TestNative.test_switcher_decode(sw_tail, mut sw_counts) != SM_ERR_INVALID {
+            return false
+        }
+        let mutated_sw = WireFuzz.mutate(mut tape, sw_encoded)
+        if !WireFuzz.probe_native(mut tape, mutated_sw) { return false }
+
+        // Valid OnboardingWindow encoded payload must decode with SM_OK, and reject truncation/tail.
+        let ob_snap = WireFuzz.random_onboarding_snapshot(mut tape)
+        let ob_command: OnboardingWindow.Command = match tape.pick(3u64) {
+            0 => .Open { snapshot: ob_snap }
+            1 => .Update { snapshot: ob_snap }
+            _ => .Close
+        }
+        let ob_encoded = onboarding_encode(ob_command)
+        let ob_counts: [u32] = std.slice.new<u32>(8u64, 0u32)
+        if TestNative.test_onboarding_decode(ob_encoded, mut ob_counts) != SM_OK {
+            return false
+        }
+        let ob_cut = tape.pick(ob_encoded.len())
+        if TestNative.test_onboarding_decode(ob_encoded[0..ob_cut], mut ob_counts)
+            != SM_ERR_INVALID {
+            return false
+        }
+        let ob_tail = WireFuzz.with_trailing(ob_encoded, WireFuzz.byte(mut tape))
+        if TestNative.test_onboarding_decode(ob_tail, mut ob_counts) != SM_ERR_INVALID {
+            return false
+        }
+        let mutated_ob = WireFuzz.mutate(mut tape, ob_encoded)
+        if !WireFuzz.probe_native(mut tape, mutated_ob) { return false }
+
+        // Valid WindowOverlay encoded payload must decode with SM_OK, and reject truncation/tail.
+        let wo_motion: MotionPolicy = if tape.bool() { .Reduced } else { .Full }
+        let wo_news = WireFuzz.random_window_overlay(mut tape)
+        let wo_encoded = present_encode_window_overlay(wo_news, wo_motion)
+        let wo_counts: [u32] = std.slice.new<u32>(6u64, 0u32)
+        if TestNative.test_wo_decode(wo_encoded, mut wo_counts) != SM_OK {
+            return false
+        }
+        let wo_cut = tape.pick(wo_encoded.len())
+        if TestNative.test_wo_decode(wo_encoded[0..wo_cut], mut wo_counts) != SM_ERR_INVALID {
+            return false
+        }
+        let wo_tail = WireFuzz.with_trailing(wo_encoded, WireFuzz.byte(mut tape))
+        if TestNative.test_wo_decode(wo_tail, mut wo_counts) != SM_ERR_INVALID {
+            return false
+        }
+        let mutated_wo = WireFuzz.mutate(mut tape, wo_encoded)
+        if !WireFuzz.probe_native(mut tape, mutated_wo) { return false }
+
+        // Every ObjC SM_EVENT_SETTINGS_ACTION emitter (1..=42) round-trips into Blood.
+        let emit_out: [u8] = std.slice.new<u8>(SM_EVENT_MAX_PAYLOAD, 0u8)
+        for raw_tag in 1u64..43u64 {
+            let emit_tag = raw_tag.to_u8()
+            let (action_wire, expected_action) = WireFuzz.build_settings_action(mut tape, emit_tag)
+            let emit_len: u64 = 0u64
+            if TestNative.test_settings_emit_action(
+                emit_tag,
+                action_wire[1u64..action_wire.len()],
+                mut emit_out,
+                mut emit_len,
+            ) != SM_OK {
+                return false
+            }
+            let .Ok(decoded_action) = try settings_decode_action(emit_out[0u64..emit_len]) else {
+                return false
+            }
+            if decoded_action != expected_action {
+                return false
+            }
+        }
+        true
     }
 }
 

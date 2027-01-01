@@ -270,13 +270,6 @@ typedef struct SmRaiseContext {
     bool unanswered;
 } SmRaiseContext;
 
-static bool sm_focus_elapsed_unanswered(uint64_t started_ns) {
-    uint64_t now_ns = spaceman_mac_now_ns();
-    return now_ns >= started_ns
-        && (now_ns - started_ns) >= ((uint64_t)SM_AX_UNANSWERED_MS * 1000000ull);
-}
-
-
 typedef struct SmPreflightContext {
     AXUIElementRef window;
 } SmPreflightContext;
@@ -289,7 +282,7 @@ static bool sm_ax_has_frame(void *raw, bool *out_unanswered) {
         *out_unanswered = false;
         return true;
     }
-    *out_unanswered = sm_focus_elapsed_unanswered(started);
+    *out_unanswered = sm_elapsed_unanswered(started);
     return false;
 }
 

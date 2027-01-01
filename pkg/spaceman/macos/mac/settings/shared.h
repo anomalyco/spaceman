@@ -382,6 +382,27 @@ bool sm_settings_emit_u8(uint8_t cmd, uint8_t value);
 void sm_settings_buf_begin(SmBuf *b, uint8_t cmd);
 void sm_settings_buf_put_nsstring(SmBuf *b, NSString *s);
 void sm_settings_buf_put_opt_nsstring(SmBuf *b, NSString *s);
+/* Pure `SM_EVENT_SETTINGS_ACTION` payload builders shared by live emitters and test hooks. */
+void sm_settings_build_u8(SmBuf *b, uint8_t cmd, uint8_t value);
+void sm_settings_build_str(SmBuf *b, uint8_t cmd, NSString *value);
+void sm_settings_build_u8_str(SmBuf *b, uint8_t cmd, uint8_t tag, NSString *value);
+void sm_settings_build_str_u8(SmBuf *b, uint8_t cmd, NSString *value, uint8_t tag);
+void sm_settings_build_toggle_ws_launch(SmBuf *b, uint8_t ws, NSString *bundle_id);
+void sm_settings_build_spacing(
+    SmBuf *b, int32_t inner, int32_t top, int32_t bottom, int32_t left, int32_t right,
+    int32_t max_w, int32_t max_h
+);
+void sm_settings_build_record_shortcut(
+    SmBuf *b, NSString *command, uint16_t key_code, uint8_t mods, NSString *chars
+);
+void sm_settings_build_add_rule(
+    SmBuf *b, NSString *bundle, NSString *title_contains, uint8_t action, uint8_t ws
+);
+void sm_settings_build_update_rule(
+    SmBuf *b, uint32_t index, uint64_t revision, NSString *title_contains,
+    uint8_t action, uint8_t ws, uint8_t keep_title
+);
+void sm_settings_build_remove_rule(SmBuf *b, uint32_t index, uint64_t revision);
 /* Pushes `b` (priority) when valid and frees it. */
 bool sm_settings_buf_send(SmBuf *b);
 

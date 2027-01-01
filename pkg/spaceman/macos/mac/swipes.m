@@ -1363,13 +1363,9 @@ static bool sm_swipe_read_normalized_position(NSTouch *touch, NSPoint *out_pos, 
     if (touch == nil || out_pos == NULL) {
         return false;
     }
+    NSPoint pos = NSZeroPoint;
     @try {
-        NSPoint pos = touch.normalizedPosition;
-        if (!isfinite((double)pos.x) || !isfinite((double)pos.y)) {
-            return false;
-        }
-        *out_pos = pos;
-        return true;
+        pos = touch.normalizedPosition;
     } @catch (NSException *exception) {
         (void)exception;
         if (out_threw != NULL) {
@@ -1377,13 +1373,18 @@ static bool sm_swipe_read_normalized_position(NSTouch *touch, NSPoint *out_pos, 
         }
         return false;
     }
+    if (!isfinite((double)pos.x) || !isfinite((double)pos.y)) {
+        return false;
+    }
+    *out_pos = pos;
+    return true;
 }
 
 /* Reads `ns_event.allTouches`, skipping `NSEventTypeDirectTouch` and catching AppKit's assertion
  * if a converted gesture `CGEvent` maps to an `NSEventType` that does not carry touches. Sets
  * `*out_ok` to `false` when the caller should ignore the event without altering swipe state.
- * `touches` is assigned only after `allTouches` returns, and nothing after it can throw, so an
- * unwind out of `allTouches` leaks no ARC-managed local. */
+ * `touches` is declared outside `@try` (no ARC-managed locals or retained temporaries inside
+ * `@try`, since `package.blood` compiles without `-fobjc-arc-exceptions`). */
 static NSSet<NSTouch *> *sm_swipe_event_touches(
     NSEvent *ns_event,
     bool *out_ok,
@@ -1395,12 +1396,9 @@ static NSSet<NSTouch *> *sm_swipe_event_touches(
     if (ns_event == nil || ns_event.type == NSEventTypeDirectTouch) {
         return nil;
     }
+    NSSet<NSTouch *> *touches = nil;
     @try {
-        NSSet<NSTouch *> *touches = ns_event.allTouches;
-        if (out_ok != NULL) {
-            *out_ok = true;
-        }
-        return touches;
+        touches = ns_event.allTouches;
     } @catch (NSException *exception) {
         (void)exception;
         if (out_threw != NULL) {
@@ -1408,6 +1406,10 @@ static NSSet<NSTouch *> *sm_swipe_event_touches(
         }
         return nil;
     }
+    if (out_ok != NULL) {
+        *out_ok = true;
+    }
+    return touches;
 }
 
 /* Collects indirect (trackpad) touches from `touches`. Skips non-indirect touches before reading
@@ -2391,4 +2393,391 @@ SM_TEST_HOOK int32_t spaceman_mac_test_swipe_collect_touches(void) {
         }
     }
     return 0;
+}
+
+static int32_t sm_swipe_test_emit(
+    uint8_t *out,
+    uint64_t out_cap,
+    uint64_t *written,
+    uint8_t byte
+) {
+    if (*written >= out_cap) {
+        return SM_ERR_BUFFER_TOO_SMALL;
+    }
+    if (out == NULL || *written >= (uint64_t)INT32_MAX) {
+        return SM_ERR_INVALID;
+    }
+    out[(*written)++] = byte;
+    return SM_OK;
+}
+
+static bool sm_swipe_test_read_pts(
+    SmReader *r,
+    SmTouchPt pts[SM_TOUCH_MAX_CONTACTS],
+    size_t *out_count
+) {
+    uint8_t count = 0u;
+    if (!sm_read_u8(r, &count) || count > SM_TOUCH_MAX_CONTACTS) {
+        return false;
+    }
+    for (uint8_t i = 0u; i < count; i++) {
+        if (!sm_read_f64(r, &pts[i].x) || !sm_read_f64(r, &pts[i].y)) {
+            return false;
+        }
+    }
+    *out_count = (size_t)count;
+    return true;
+}
+
+static bool sm_swipe_test_read_ids(
+    SmReader *r,
+    uint64_t ids[SM_TOUCH_MAX_CONTACTS],
+    size_t *out_count
+) {
+    uint8_t count = 0u;
+    if (!sm_read_u8(r, &count) || count > SM_TOUCH_MAX_CONTACTS) {
+        return false;
+    }
+    for (uint8_t i = 0u; i < count; i++) {
+        if (!sm_read_u64(r, &ids[i])) {
+            return false;
+        }
+    }
+    *out_count = (size_t)count;
+    return true;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_touch_filter(
+    const uint8_t *payload,
+    uint64_t payload_len,
+    uint8_t *out,
+    uint64_t out_cap
+) {
+    if (payload_len > 0u && payload == NULL) {
+        return SM_ERR_INVALID;
+    }
+    SmReader r;
+    sm_reader_init(&r, payload, (size_t)payload_len);
+
+    uint32_t op_count = 0u;
+    if (!sm_read_u32(&r, &op_count)
+        || op_count > sm_reader_remaining(&r)
+        || op_count > (uint32_t)INT32_MAX) {
+        return SM_ERR_INVALID;
+    }
+
+    SmTouchFilter filter;
+    sm_filter_reset(&filter);
+    uint64_t ids[SM_TOUCH_MAX_CONTACTS];
+    uint64_t written = 0u;
+
+    for (uint32_t i = 0u; i < op_count; i++) {
+        uint8_t tag = 0u;
+        if (!sm_read_u8(&r, &tag)) {
+            return SM_ERR_INVALID;
+        }
+        switch (tag) {
+            case 0u:
+                sm_filter_reset(&filter);
+                break;
+            case 1u: {
+                double at = 0.0;
+                uint8_t count = 0u;
+                uint8_t began = 0u;
+                double stale_limit = 0.0;
+                size_t id_count = 0u;
+                bool ok = true;
+                if (!sm_read_f64(&r, &at)
+                    || !sm_read_u8(&r, &count)
+                    || count > SM_TOUCH_MAX_CONTACTS
+                    || !sm_read_u8(&r, &began)) {
+                    return SM_ERR_INVALID;
+                }
+                bool lifted = sm_read_bool_ok(&r, &ok);
+                if (!ok
+                    || !sm_read_f64(&r, &stale_limit)
+                    || !sm_swipe_test_read_ids(&r, ids, &id_count)) {
+                    return SM_ERR_INVALID;
+                }
+                bool restart = false;
+                bool accepted = sm_filter_accept(
+                    &filter,
+                    at,
+                    (size_t)count,
+                    (size_t)began,
+                    lifted,
+                    id_count > 0u ? ids : NULL,
+                    id_count,
+                    stale_limit,
+                    &restart
+                );
+                uint8_t code = accepted ? (restart ? 2u : 1u) : 0u;
+                int32_t rc = sm_swipe_test_emit(out, out_cap, &written, code);
+                if (rc != SM_OK) {
+                    return rc;
+                }
+                break;
+            }
+            case 2u: {
+                size_t id_count = 0u;
+                if (!sm_swipe_test_read_ids(&r, ids, &id_count)) {
+                    return SM_ERR_INVALID;
+                }
+                bool all_new = sm_filter_are_all_new(&filter, id_count > 0u ? ids : NULL, id_count);
+                int32_t rc = sm_swipe_test_emit(out, out_cap, &written, all_new ? 1u : 0u);
+                if (rc != SM_OK) {
+                    return rc;
+                }
+                break;
+            }
+            default:
+                return SM_ERR_INVALID;
+        }
+    }
+    if (sm_reader_remaining(&r) != 0u) {
+        return SM_ERR_INVALID;
+    }
+    return (int32_t)written;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_fire_tracker(
+    const uint8_t *payload,
+    uint64_t payload_len,
+    uint8_t *out,
+    uint64_t out_cap
+) {
+    if (payload_len > 0u && payload == NULL) {
+        return SM_ERR_INVALID;
+    }
+    SmReader r;
+    sm_reader_init(&r, payload, (size_t)payload_len);
+
+    double threshold = 0.0;
+    uint32_t op_count = 0u;
+    if (!sm_read_f64(&r, &threshold)
+        || !isfinite(threshold)
+        || threshold <= 0.0
+        || !sm_read_u32(&r, &op_count)
+        || op_count > sm_reader_remaining(&r)
+        || op_count > (uint32_t)INT32_MAX) {
+        return SM_ERR_INVALID;
+    }
+
+    SmFireTracker tracker;
+    sm_fire_reset(&tracker);
+    tracker.threshold = threshold;
+    SmTouchPt pts[SM_TOUCH_MAX_CONTACTS];
+    uint64_t written = 0u;
+
+    for (uint32_t i = 0u; i < op_count; i++) {
+        uint8_t tag = 0u;
+        if (!sm_read_u8(&r, &tag)) {
+            return SM_ERR_INVALID;
+        }
+        switch (tag) {
+            case 0u:
+                sm_fire_reset(&tracker);
+                break;
+            case 1u: {
+                double next = 0.0;
+                if (!sm_read_f64(&r, &next) || !isfinite(next) || next <= 0.0) {
+                    return SM_ERR_INVALID;
+                }
+                tracker.threshold = next;
+                break;
+            }
+            case 2u: {
+                double at = 0.0;
+                if (!sm_read_f64(&r, &at)) {
+                    return SM_ERR_INVALID;
+                }
+                tracker.has_last = true;
+                tracker.last_at = at;
+                break;
+            }
+            case 3u: {
+                double at = 0.0;
+                size_t count = 0u;
+                if (!sm_read_f64(&r, &at) || !sm_swipe_test_read_pts(&r, pts, &count)) {
+                    return SM_ERR_INVALID;
+                }
+                uint8_t fired = sm_fire_frame(&tracker, at, count > 0u ? pts : NULL, count);
+                int32_t rc = sm_swipe_test_emit(out, out_cap, &written, fired);
+                if (rc != SM_OK) {
+                    return rc;
+                }
+                break;
+            }
+            default:
+                return SM_ERR_INVALID;
+        }
+    }
+    if (sm_reader_remaining(&r) != 0u) {
+        return SM_ERR_INVALID;
+    }
+    return (int32_t)written;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_space_slide(
+    const uint8_t *payload,
+    uint64_t payload_len,
+    uint8_t *out,
+    uint64_t out_cap
+) {
+    if (payload_len > 0u && payload == NULL) {
+        return SM_ERR_INVALID;
+    }
+    SmReader r;
+    sm_reader_init(&r, payload, (size_t)payload_len);
+
+    uint32_t op_count = 0u;
+    if (!sm_read_u32(&r, &op_count)
+        || op_count > sm_reader_remaining(&r)
+        || op_count > (uint32_t)INT32_MAX) {
+        return SM_ERR_INVALID;
+    }
+
+    SmSpaceSlide slide;
+    sm_space_slide_reset(&slide);
+    SmTouchPt pts[SM_TOUCH_MAX_CONTACTS];
+    uint64_t written = 0u;
+
+    for (uint32_t i = 0u; i < op_count; i++) {
+        uint8_t tag = 0u;
+        if (!sm_read_u8(&r, &tag)) {
+            return SM_ERR_INVALID;
+        }
+        switch (tag) {
+            case 0u:
+                sm_space_slide_reset(&slide);
+                break;
+            case 1u: {
+                size_t count = 0u;
+                if (!sm_swipe_test_read_pts(&r, pts, &count)) {
+                    return SM_ERR_INVALID;
+                }
+                bool sliding = sm_space_slide_frame(&slide, count > 0u ? pts : NULL, count);
+                int32_t rc = sm_swipe_test_emit(out, out_cap, &written, sliding ? 1u : 0u);
+                if (rc != SM_OK) {
+                    return rc;
+                }
+                break;
+            }
+            default:
+                return SM_ERR_INVALID;
+        }
+    }
+    if (sm_reader_remaining(&r) != 0u) {
+        return SM_ERR_INVALID;
+    }
+    return (int32_t)written;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_scrub_tracker(
+    const uint8_t *payload,
+    uint64_t payload_len,
+    uint8_t *out,
+    uint64_t out_cap
+) {
+    if (payload_len > 0u && payload == NULL) {
+        return SM_ERR_INVALID;
+    }
+    SmReader r;
+    sm_reader_init(&r, payload, (size_t)payload_len);
+
+    uint8_t expected_fingers = 0u;
+    uint32_t op_count = 0u;
+    if (!sm_read_u8(&r, &expected_fingers)
+        || (expected_fingers != 3u && expected_fingers != 4u)
+        || !sm_read_u32(&r, &op_count)
+        || op_count > sm_reader_remaining(&r)
+        || op_count > (uint32_t)INT32_MAX) {
+        return SM_ERR_INVALID;
+    }
+
+    SmScrubTracker tracker;
+    sm_scrub_reset(&tracker);
+    SmTouchPt pts[SM_TOUCH_MAX_CONTACTS];
+    uint64_t written = 0u;
+
+    for (uint32_t i = 0u; i < op_count; i++) {
+        uint8_t tag = 0u;
+        if (!sm_read_u8(&r, &tag)) {
+            return SM_ERR_INVALID;
+        }
+        switch (tag) {
+            case 0u:
+                sm_scrub_reset(&tracker);
+                break;
+            case 1u:
+                sm_scrub_cancel(&tracker);
+                break;
+            case 2u: {
+                double at = 0.0;
+                if (!sm_read_f64(&r, &at)) {
+                    return SM_ERR_INVALID;
+                }
+                tracker.has_last = true;
+                tracker.last_at = at;
+                break;
+            }
+            case 3u: {
+                uint8_t next = 0u;
+                if (!sm_read_u8(&r, &next) || (next != 3u && next != 4u)) {
+                    return SM_ERR_INVALID;
+                }
+                if (next != expected_fingers) {
+                    expected_fingers = next;
+                    sm_scrub_reset(&tracker);
+                }
+                break;
+            }
+            case 4u: {
+                double at = 0.0;
+                if (!sm_read_f64(&r, &at)) {
+                    return SM_ERR_INVALID;
+                }
+                bool ok = true;
+                bool lifted = sm_read_bool_ok(&r, &ok);
+                size_t count = 0u;
+                if (!ok || !sm_swipe_test_read_pts(&r, pts, &count)) {
+                    return SM_ERR_INVALID;
+                }
+                bool released = false;
+                bool cancelled = false;
+                bool active = sm_scrub_frame(
+                    &tracker,
+                    expected_fingers,
+                    at,
+                    count > 0u ? pts : NULL,
+                    count,
+                    lifted,
+                    &released,
+                    &cancelled
+                );
+                uint8_t bits = (uint8_t)((active ? 1u : 0u)
+                                         | (released ? 2u : 0u)
+                                         | (cancelled ? 4u : 0u));
+                int32_t rc = sm_swipe_test_emit(out, out_cap, &written, bits);
+                if (rc != SM_OK) {
+                    return rc;
+                }
+                break;
+            }
+            case 5u: {
+                uint8_t active = (tracker.state == SM_SCRUB_ACTIVE) ? 1u : 0u;
+                int32_t rc = sm_swipe_test_emit(out, out_cap, &written, active);
+                if (rc != SM_OK) {
+                    return rc;
+                }
+                break;
+            }
+            default:
+                return SM_ERR_INVALID;
+        }
+    }
+    if (sm_reader_remaining(&r) != 0u) {
+        return SM_ERR_INVALID;
+    }
+    return (int32_t)written;
 }
