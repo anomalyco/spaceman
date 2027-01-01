@@ -1,2 +1,6 @@
 # Release workflows and their scripts hold the release credentials; changing them needs Dax or Kit.
 /.github/ @thdxr @kitlangton
+
+# The Worker handles requests on the public origin.
+/website/src/worker.ts @thdxr @kitlangton
+/website/src/deepLinks.ts @thdxr @kitlangton
