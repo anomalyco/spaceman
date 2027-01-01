@@ -236,7 +236,7 @@ pub fn Doctor.Summary.top_anomaly(summary: Doctor.Summary) -> Option<(Anomaly.Ki
 
 /// Human-readable summary of journal lines at or after `since_ms`.
 pub fn Doctor.summarize(lines: [JournalLine], since_ms: u64, now_ms: u64, skipped: u64) -> str {
-    Doctor.summarize_inner(lines, since_ms, now_ms, skipped, .None)
+    Doctor.render_report(lines, since_ms, now_ms, skipped, .None)
 }
 
 /// `Doctor.summarize`, with the live Secure Input and shortcut state read where `doctor` runs.
@@ -247,10 +247,10 @@ pub fn Doctor.summarize_with_input(
     skipped: u64,
     live: LiveInput,
 ) -> str {
-    Doctor.summarize_inner(lines, since_ms, now_ms, skipped, .Some(live.clone()))
+    Doctor.render_report(lines, since_ms, now_ms, skipped, .Some(live.clone()))
 }
 
-priv fn Doctor.summarize_inner(
+priv fn Doctor.render_report(
     lines: [JournalLine],
     since_ms: u64,
     now_ms: u64,

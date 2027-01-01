@@ -79,9 +79,9 @@ priv fn run_rules_list(
         fail Error { message: "unexpected argument: ${positional[0]}" }
     }
     let path = resolve_config_path(path_override)?
-    let (doc, _) = ConfigDocument.load_at(path)?
+    let (doc, _) = load_config_document_at(path)?
     if format == .Json {
-        let views = doc.rule_views()
+        let views = rule_views_from_document(doc)
         let w = std.json.Writer.new()
         w.object { w =>
             w.field_str("path", path)
@@ -324,7 +324,7 @@ priv fn apply_rules_add_at(
     let (action_name, workspace) = move action_pair
     let requested_position = options.position
     let format = options.format
-    let rule = RuleDocument {
+    let rule = spaceman.config.RuleDocument {
         bundle_id: move options.app
         title: move options.title
         title_contains: move options.title_contains
@@ -333,7 +333,7 @@ priv fn apply_rules_add_at(
         windows: options.windows
     }
 
-    let display_index = ConfigDocument.edit_locked(path, { mut doc: ConfigDocument =>
+    let display_index = edit_config_document_locked(path, { mut doc: spaceman.config.Document =>
         let insert_at = match requested_position {
             .Some(position) => {
                 let max_position = doc.rules.len() + 1
@@ -470,7 +470,7 @@ priv fn run_rules_remove(
     let (target, format) = parse_rules_remove_args(args)?
     let path = resolve_config_path(path_override)?
 
-    let (removed, remaining) = ConfigDocument.edit_locked_removing(path, { mut doc: ConfigDocument =>
+    let (removed, remaining) = edit_config_document_locked_removing(path, { mut doc: spaceman.config.Document =>
         let removed_views: Vec<RuleView> = []
         let positions: Vec<u64> = []
         match target {
@@ -489,7 +489,7 @@ priv fn run_rules_remove(
             }
             .App(bundle_id) => {
                 let existing = std.mem.replace(mut doc.rules, [])
-                let kept = Vec.with_capacity<RuleDocument>(existing.len())
+                let kept = Vec.with_capacity<spaceman.config.RuleDocument>(existing.len())
                 let index: u64 = 0
                 for rule in move existing {
                     let matches_app = match rule.bundle_id {
@@ -530,7 +530,7 @@ priv fn run_rules_remove(
         to_json_pretty(w.finish())?
     } else if removed.len() == 1 {
         let entry = removed[0]
-        let rule = RuleDocument {
+        let rule = spaceman.config.RuleDocument {
             bundle_id: entry.bundle_id.clone()
             title: entry.title.clone()
             title_contains: entry.title_contains.clone()

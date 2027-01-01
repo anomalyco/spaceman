@@ -1,0 +1,554 @@
+/// Offscreen preview scenes for the status item, HUD, window overlay, drag/ghost/focus cues, and
+/// permission guides.
+namespace spaceman_agent
+
+priv fn preview_tile(
+    key: u64,
+    rect: spaceman.Rect,
+    bundle: str,
+) -> spaceman.runtime.UiHudEvent.Tile {
+    spaceman.runtime.UiHudEvent.Tile {
+        key
+        rect
+        bundle: .Some(bundle.clone())
+    }
+}
+
+priv fn preview_hud_workspaces_standard() -> Vec<spaceman.runtime.UiHudEvent.Workspace> {
+    [
+        spaceman.runtime.UiHudEvent.Workspace {
+            workspace: preview_ws(1u8)
+            fullscreen: false
+            front_tile: .None
+            tiles: [
+                preview_tile(1u64, preview_rect(0, 0, 740, 1100), BUNDLE_SAFARI),
+                preview_tile(2u64, preview_rect(760, 0, 740, 1100), BUNDLE_TERMINAL),
+            ]
+            floating: []
+        },
+        spaceman.runtime.UiHudEvent.Workspace {
+            workspace: preview_ws(2u8)
+            fullscreen: false
+            front_tile: .None
+            tiles: [
+                preview_tile(3u64, preview_rect(0, 0, 860, 1100), BUNDLE_TERMINAL),
+                preview_tile(4u64, preview_rect(880, 0, 620, 540), BUNDLE_SAFARI),
+                preview_tile(5u64, preview_rect(880, 560, 620, 540), BUNDLE_NOTES),
+            ]
+            floating: [BUNDLE_MESSAGES]
+        },
+        spaceman.runtime.UiHudEvent.Workspace {
+            workspace: preview_ws(3u8)
+            fullscreen: false
+            front_tile: .None
+            tiles: [
+                preview_tile(6u64, preview_rect(0, 0, 1500, 1100), BUNDLE_MAIL),
+            ]
+            floating: []
+        },
+        spaceman.runtime.UiHudEvent.Workspace {
+            workspace: preview_ws(4u8)
+            fullscreen: false
+            front_tile: .None
+            tiles: [
+                preview_tile(7u64, preview_rect(0, 0, 740, 1100), BUNDLE_FINDER),
+                preview_tile(8u64, preview_rect(760, 0, 740, 1100), BUNDLE_NOTES),
+            ]
+            floating: []
+        },
+    ]
+}
+
+priv fn preview_hud_command(
+    style: spaceman.HudStyle,
+    focus: spaceman.WorkspaceId,
+    scrub_position: Option<f32>,
+    move workspaces: Vec<spaceman.runtime.UiHudEvent.Workspace>,
+) -> spaceman.macos.Hud.Command {
+    let config = spaceman.macos.Hud.Config {
+        style
+        position: .Bottom
+        motion: .Full
+    }
+    let panel = spaceman.macos.Hud.PanelUpdate {
+        slot: 0u8
+        action: .Show
+        display_id: "studio-display-left"
+        shown: true
+        fresh: false
+        portrait: false
+        scrub_position
+        focus: .Some(focus)
+        workspaces: move workspaces
+    }
+    .SyncDisplays { config, panels: [move panel] }
+}
+
+priv fn preview_status_base() -> spaceman.macos.StatusItem.Snapshot {
+    let snap = spaceman.macos.StatusItem.Snapshot.default()
+    snap.visible = true
+    snap.automatic = true
+    snap.hud_enabled = true
+    snap.trusted = true
+    snap.login_status = .Enabled
+    snap
+}
+
+priv fn preview_status_full_scene() -> PreviewSpec {
+    let snap = preview_status_base()
+    let layouts: Vec<spaceman.runtime.WorkspaceLayout> = [
+        spaceman.runtime.WorkspaceLayout {
+            workspace: "1"
+            mode: .Split {
+                rects: [
+                    preview_rect(0, 0, 740, 1100),
+                    preview_rect(760, 0, 740, 1100),
+                ]
+            }
+            portrait: false
+            display: .Some("Studio Display")
+        },
+        spaceman.runtime.WorkspaceLayout {
+            workspace: "6"
+            mode: .Split {
+                rects: [
+                    preview_rect(0, 0, 860, 1100),
+                    preview_rect(880, 0, 620, 540),
+                    preview_rect(880, 560, 620, 540),
+                ]
+            }
+            portrait: false
+            display: .Some("Studio Display 2")
+        },
+    ]
+    snap.set_layouts(layouts.view_of())
+    PreviewSpec {
+        scene: .StatusItem { snapshot: move snap }
+        width_pt: 320u32
+        height_pt: 64u32
+    }
+}
+
+priv fn preview_status_compact_scene() -> PreviewSpec {
+    let snap = preview_status_base()
+    let labels: Vec<str> = ["1", "6"]
+    snap.set_numbers(labels.view_of())
+    PreviewSpec {
+        scene: .StatusItem { snapshot: move snap }
+        width_pt: 220u32
+        height_pt: 64u32
+    }
+}
+
+priv fn preview_status_paused_scene() -> PreviewSpec {
+    let snap = preview_status_base()
+    snap.set_automatic(.Off)
+    PreviewSpec {
+        scene: .StatusItem { snapshot: move snap }
+        width_pt: 220u32
+        height_pt: 64u32
+    }
+}
+
+priv fn preview_status_portrait_scene() -> PreviewSpec {
+    let snap = preview_status_base()
+    let layouts: Vec<spaceman.runtime.WorkspaceLayout> = [
+        spaceman.runtime.WorkspaceLayout {
+            workspace: "1"
+            mode: .Fullscreen
+            portrait: false
+            display: .Some("Studio Display")
+        },
+        spaceman.runtime.WorkspaceLayout {
+            workspace: "6"
+            mode: .Split {
+                rects: [
+                    preview_rect(0, 0, 1100, 740),
+                    preview_rect(0, 760, 1100, 740),
+                ]
+            }
+            portrait: true
+            display: .Some("Studio Display 2")
+        },
+    ]
+    snap.set_layouts(layouts.view_of())
+    PreviewSpec {
+        scene: .StatusItem { snapshot: move snap }
+        width_pt: 320u32
+        height_pt: 64u32
+    }
+}
+
+priv fn preview_hud_icons_scene() -> PreviewSpec {
+    PreviewSpec {
+        scene: .Hud {
+            command: preview_hud_command(
+                .Icons,
+                preview_ws(2u8),
+                .None,
+                preview_hud_workspaces_standard(),
+            )
+        }
+        width_pt: 760u32
+        height_pt: 200u32
+    }
+}
+
+priv fn preview_hud_layouts_scene() -> PreviewSpec {
+    PreviewSpec {
+        scene: .Hud {
+            command: preview_hud_command(
+                .Layouts,
+                preview_ws(2u8),
+                .None,
+                preview_hud_workspaces_standard(),
+            )
+        }
+        width_pt: 820u32
+        height_pt: 220u32
+    }
+}
+
+priv fn preview_hud_empty_scene() -> PreviewSpec {
+    let rows: Vec<spaceman.runtime.UiHudEvent.Workspace> = [
+        spaceman.runtime.UiHudEvent.Workspace {
+            workspace: preview_ws(1u8)
+            fullscreen: false
+            front_tile: .None
+            tiles: [preview_tile(1u64, preview_rect(0, 0, 1500, 1100), BUNDLE_SAFARI)]
+            floating: []
+        },
+        spaceman.runtime.UiHudEvent.Workspace {
+            workspace: preview_ws(2u8)
+            fullscreen: false
+            front_tile: .None
+            tiles: [preview_tile(2u64, preview_rect(0, 0, 1500, 1100), BUNDLE_TERMINAL)]
+            floating: []
+        },
+        spaceman.runtime.UiHudEvent.Workspace {
+            workspace: preview_ws(3u8)
+            fullscreen: false
+            front_tile: .None
+            tiles: []
+            floating: []
+        },
+    ]
+    PreviewSpec {
+        scene: .Hud {
+            command: preview_hud_command(.Icons, preview_ws(3u8), .None, move rows)
+        }
+        width_pt: 640u32
+        height_pt: 180u32
+    }
+}
+
+priv fn preview_hud_fullscreen_scene() -> PreviewSpec {
+    let rows = preview_hud_workspaces_standard()
+    rows[1].fullscreen = true
+    rows[1].front_tile = .Some(4u64)
+    PreviewSpec {
+        scene: .Hud {
+            command: preview_hud_command(.Layouts, preview_ws(2u8), .None, move rows)
+        }
+        width_pt: 820u32
+        height_pt: 220u32
+    }
+}
+
+priv fn preview_hud_many_scene() -> PreviewSpec {
+    let rows = preview_hud_workspaces_standard()
+    rows.push(spaceman.runtime.UiHudEvent.Workspace {
+        workspace: preview_ws(5u8)
+        fullscreen: false
+        front_tile: .None
+        tiles: [
+            preview_tile(9u64, preview_rect(0, 0, 740, 1100), BUNDLE_MESSAGES),
+            preview_tile(10u64, preview_rect(760, 0, 740, 1100), BUNDLE_MAIL),
+        ]
+        floating: []
+    })
+    rows.push(spaceman.runtime.UiHudEvent.Workspace {
+        workspace: preview_named_ws('D')
+        fullscreen: false
+        front_tile: .None
+        tiles: [
+            preview_tile(11u64, preview_rect(0, 0, 1500, 1100), BUNDLE_FINDER),
+        ]
+        floating: [BUNDLE_NOTES]
+    })
+    PreviewSpec {
+        scene: .Hud {
+            command: preview_hud_command(.Icons, preview_named_ws('D'), .None, move rows)
+        }
+        width_pt: 980u32
+        height_pt: 220u32
+    }
+}
+
+priv fn preview_hud_scrub_scene() -> PreviewSpec {
+    PreviewSpec {
+        scene: .Hud {
+            command: preview_hud_command(
+                .Icons,
+                preview_ws(2u8),
+                .Some(1.45f32),
+                preview_hud_workspaces_standard(),
+            )
+        }
+        width_pt: 760u32
+        height_pt: 200u32
+    }
+}
+
+priv fn preview_hud_toast_paused_scene() -> PreviewSpec {
+    PreviewSpec {
+        scene: .Hud {
+            command: .Toast {
+                config: spaceman.macos.Hud.Config {}
+                shown: true
+                toast: spaceman.runtime.UiHudEvent.Toast.paused("Automatic tiling paused")
+            }
+        }
+        width_pt: 560u32
+        height_pt: 140u32
+    }
+}
+
+priv fn preview_hud_toast_active_scene() -> PreviewSpec {
+    PreviewSpec {
+        scene: .Hud {
+            command: .Toast {
+                config: spaceman.macos.Hud.Config {}
+                shown: true
+                toast: spaceman.runtime.UiHudEvent.Toast.resumed("Automatic tiling resumed")
+            }
+        }
+        width_pt: 560u32
+        height_pt: 140u32
+    }
+}
+
+priv fn preview_overlay_workspaces() -> Vec<spaceman.runtime.UiWindowOverlay.Workspace> {
+    [
+        spaceman.runtime.UiWindowOverlay.Workspace {
+            workspace: preview_ws(1u8)
+            windows: 3u64
+            apps: [BUNDLE_SAFARI, BUNDLE_TERMINAL, BUNDLE_NOTES]
+            on_this_display: true
+            display: 1u64
+            visible: true
+        },
+        spaceman.runtime.UiWindowOverlay.Workspace {
+            workspace: preview_ws(2u8)
+            windows: 1u64
+            apps: [BUNDLE_MAIL]
+            on_this_display: true
+            display: 1u64
+            visible: false
+        },
+        spaceman.runtime.UiWindowOverlay.Workspace {
+            workspace: preview_ws(3u8)
+            windows: 0u64
+            apps: []
+            on_this_display: true
+            display: 1u64
+            visible: false
+        },
+        spaceman.runtime.UiWindowOverlay.Workspace {
+            workspace: preview_ws(6u8)
+            windows: 2u64
+            apps: [BUNDLE_MESSAGES, BUNDLE_FINDER]
+            on_this_display: false
+            display: 2u64
+            visible: true
+        },
+    ]
+}
+
+@derive(Copy, Eq, Show)
+priv enum OverlayPreviewVariant {
+    Standard
+    Fullscreen
+    Pinned
+}
+
+priv fn preview_overlay_scene(variant: OverlayPreviewVariant) -> PreviewSpec {
+    let is_fullscreen = variant is .Fullscreen
+    let has_pinned = variant is .Pinned
+    let screen = preview_rect(0, 0, 1280, 720)
+    let windows: Vec<spaceman.runtime.UiWindowOverlay.Window> = if is_fullscreen {
+        [
+            spaceman.runtime.UiWindowOverlay.Window {
+                window: preview_window_id(501, 101u32)
+                bundle_id: .Some(BUNDLE_SAFARI)
+                frame: preview_rect(16, 40, 1248, 664)
+                workspace: preview_ws(1u8)
+                floating: false
+                pinned: false
+                focused: true
+                swaps: []
+            },
+        ]
+    } else {
+        let list: Vec<spaceman.runtime.UiWindowOverlay.Window> = [
+            spaceman.runtime.UiWindowOverlay.Window {
+                window: preview_window_id(501, 101u32)
+                bundle_id: .Some(BUNDLE_SAFARI)
+                frame: preview_rect(16, 40, 616, 664)
+                workspace: preview_ws(1u8)
+                floating: false
+                pinned: false
+                focused: !has_pinned
+                swaps: [.Right]
+            },
+            spaceman.runtime.UiWindowOverlay.Window {
+                window: preview_window_id(502, 102u32)
+                bundle_id: .Some(BUNDLE_TERMINAL)
+                frame: preview_rect(648, 40, 616, 324)
+                workspace: preview_ws(1u8)
+                floating: false
+                pinned: false
+                focused: false
+                swaps: [.Left, .Down]
+            },
+            spaceman.runtime.UiWindowOverlay.Window {
+                window: preview_window_id(503, 103u32)
+                bundle_id: .Some(BUNDLE_NOTES)
+                frame: preview_rect(648, 380, 616, 324)
+                workspace: preview_ws(1u8)
+                floating: false
+                pinned: false
+                focused: false
+                swaps: [.Left, .Up]
+            },
+        ]
+        if has_pinned {
+            list.push(spaceman.runtime.UiWindowOverlay.Window {
+                window: preview_window_id(504, 104u32)
+                bundle_id: .Some(BUNDLE_MESSAGES)
+                frame: preview_rect(420, 200, 440, 320)
+                workspace: preview_ws(1u8)
+                floating: true
+                pinned: true
+                focused: true
+                swaps: []
+            })
+        }
+        list
+    }
+    let display = spaceman.runtime.UiWindowOverlay.Display {
+        id: "studio-display-left"
+        screen
+        workspace: preview_ws(1u8)
+        fullscreen: is_fullscreen
+        workspaces: preview_overlay_workspaces()
+        windows: move windows
+    }
+    let overlay = spaceman.runtime.UiWindowOverlay { displays: [move display] }
+    PreviewSpec {
+        scene: .WindowOverlay { news: .Show { overlay: move overlay }, motion: .Full }
+        width_pt: 1280u32
+        height_pt: 720u32
+    }
+}
+
+priv fn preview_drag_outline_scene() -> PreviewSpec {
+    PreviewSpec {
+        scene: .DragOutline {
+            outline: spaceman.runtime.UiDragOutline {
+                display_id: "studio-display-left"
+                screen: preview_rect(0, 0, 1280, 720)
+                frame: preview_rect(648, 40, 616, 664)
+            }
+            motion: .Full
+        }
+        width_pt: 1280u32
+        height_pt: 720u32
+    }
+}
+
+priv fn preview_ghost_slots_scene() -> PreviewSpec {
+    PreviewSpec {
+        scene: .GhostSlots {
+            displays: [
+                spaceman.runtime.UiGhostDisplay {
+                    display_id: "studio-display-left"
+                    screen: preview_rect(0, 0, 1280, 720)
+                    workspace: .Some(preview_ws(2u8))
+                    slots: [
+                        spaceman.runtime.UiGhostSlot {
+                            key: 1u64
+                            bundle_id: BUNDLE_SAFARI
+                            frame: preview_rect(16, 40, 740, 664)
+                            single: false
+                        },
+                        spaceman.runtime.UiGhostSlot {
+                            key: 2u64
+                            bundle_id: BUNDLE_TERMINAL
+                            frame: preview_rect(772, 40, 492, 324)
+                            single: false
+                        },
+                        spaceman.runtime.UiGhostSlot {
+                            key: 3u64
+                            bundle_id: BUNDLE_NOTES
+                            frame: preview_rect(772, 380, 492, 324)
+                            single: false
+                        },
+                    ]
+                },
+            ]
+            motion: .Full
+        }
+        width_pt: 1280u32
+        height_pt: 720u32
+    }
+}
+
+priv fn preview_focus_border_scene() -> PreviewSpec {
+    PreviewSpec {
+        scene: .FocusBorder {
+            cues: spaceman.runtime.UiFocusCues {
+                border: .Some(spaceman.runtime.UiFocusBorder {
+                    display_id: "studio-display-left"
+                    window_id: 0u32
+                    screen: preview_rect(0, 0, 1280, 720)
+                    frame: preview_rect(16, 40, 616, 664)
+                })
+                dimmed_displays: []
+            }
+            motion: .Full
+        }
+        width_pt: 1280u32
+        height_pt: 720u32
+    }
+}
+
+priv fn preview_focus_dim_scene() -> PreviewSpec {
+    PreviewSpec {
+        scene: .FocusDim {
+            cues: spaceman.runtime.UiFocusCues {
+                border: .None
+                dimmed_displays: ["studio-display-right"]
+            }
+            motion: .Full
+        }
+        width_pt: 1280u32
+        height_pt: 720u32
+    }
+}
+
+priv fn preview_permission_guide_legacy_scene() -> PreviewSpec {
+    PreviewSpec {
+        scene: .PermissionGuideLegacy
+        width_pt: 600u32
+        height_pt: 460u32
+    }
+}
+
+priv fn preview_permission_guide_protected_scene() -> PreviewSpec {
+    PreviewSpec {
+        scene: .PermissionGuideProtected
+        width_pt: 760u32
+        height_pt: 460u32
+    }
+}

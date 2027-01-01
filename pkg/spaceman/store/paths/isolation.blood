@@ -1,0 +1,181 @@
+/// Dev-bundle Application Support isolation guard and path resolution.
+namespace spaceman.store
+
+@derive(Copy, Eq)
+priv enum GuardCheck {
+    Outside
+    Inside
+    Unresolvable
+}
+
+/// Resolves `path` against the working directory and expands symlinks via `std.path.ResolveWalk`
+/// before folding `..`, keeping missing components (including before `..`) and dangling links.
+/// Returns `.None` (fail closed) on a symlink loop (`ELOOP` / depth limit) or when a relative path
+/// cannot be anchored because the working directory cannot be resolved.
+priv fn resolve_guard_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = if path.is_empty() { "." } else { path.clone() }
+    let base = if std.path.is_abs(raw) {
+        ""
+    } else {
+        match try std.sys.Fs.resolve(".") {
+            .Ok(cwd) => cwd
+            .Err(_) => return .None
+        }
+    }
+    let walk = std.path.resolve_start(base, raw)
+    while std.path.resolve_next(mut walk) is .Some(candidate) {
+        match try std.sys.Fs.read_link(candidate) {
+            .Ok(target) => {
+                if (try std.path.resolve_link(mut walk, target, raw)).is_err() {
+                    return .None
+                }
+            }
+            .Err(error) => {
+                if error.kind is .Other { code } && code == std.os.ELOOP {
+                    return .None
+                }
+            }
+        }
+    }
+    .Some(std.path.normalize(std.path.resolve_finish(walk)))
+}
+
+priv fn guard_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    match try stat_follow(path) {
+        .Ok(meta) => meta.file_id()
+        .Err(_) => .None
+    }
+}
+
+/// Checks whether `candidate` resolves to `directory` or a path inside `directory`, comparing
+/// lowercased normalized paths (for case-insensitive APFS) and existing `FileId` ancestors (for
+/// symlinks, firmlinks, and filesystem-level folding). Returns `.Unresolvable` when either path
+/// cannot be resolved (for example due to a symlink loop) so callers fail closed.
+priv fn check_same_or_inside_dir(candidate: str, directory: str) -> GuardCheck needs { std.sys.Fs } {
+    let .Some(candidate_resolved) = resolve_guard_path(candidate) else {
+        return .Unresolvable
+    }
+    let .Some(directory_resolved) = resolve_guard_path(directory) else {
+        return .Unresolvable
+    }
+    let candidate_folded = std.text.lower(candidate_resolved)
+    let directory_folded = std.text.lower(directory_resolved)
+    if candidate_folded == directory_folded {
+        return .Inside
+    }
+    let prefix = if directory_folded == "/" { "/" } else { "$directory_folded/" }
+    if std.text.starts_with(candidate_folded, prefix) {
+        return .Inside
+    }
+    let directory_id = guard_file_id(directory_resolved)
+    if directory_id.is_none() {
+        return .Outside
+    }
+    let cursor = candidate_resolved
+    loop {
+        if guard_file_id(cursor) == directory_id {
+            return .Inside
+        }
+        let .Ok(parent) = try std.path.parent(cursor) else {
+            break
+        }
+        if parent == cursor || parent.is_empty() {
+            break
+        }
+        cursor = parent
+    }
+    .Outside
+}
+
+/// Resolved, isolation-checked Application Support and `config.toml` paths for a non-release build.
+@derive(Eq, Show)
+pub struct DevPaths {
+    pub support_dir: str
+    pub support_overridden: bool
+    pub config: str
+    pub config_overridden: bool
+    pub home_dir: str
+}
+
+/// Reason `resolve_dev_paths` refused a non-release invocation.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DevPaths.Error.Kind {
+    HomeUnavailable
+    IsolationRefused
+}
+
+/// Failure returned by `resolve_dev_paths`.
+@derive(Eq, Show)
+pub struct DevPaths.Error {
+    pub kind: DevPaths.Error.Kind
+    pub message: str
+}
+
+/// Resolves effective Application Support and `config.toml` paths for a non-release (dev or
+/// unbundled) caller. Fails closed when `HOME` is missing or empty (so the live Application
+/// Support directory cannot be verified) or when either effective destination, including defaults
+/// and symlinked default directories or files, resolves to or inside
+/// `$HOME/Library/Application Support/Spaceman`.
+pub fn resolve_dev_paths(
+    caller_label: str,
+    home: Option<str>,
+    support_override: Option<str>,
+    config_override: Option<str>,
+) -> DevPaths needs { std.sys.Fs } fails { DevPaths.Error } {
+    let support_overridden = support_override.is_some()
+    let config_overridden = config_override.is_some()
+    let home_dir = match home {
+        .Some(dir) if !dir.is_empty() => dir.clone()
+        _ => {
+            if support_overridden || config_overridden {
+                fail DevPaths.Error {
+                    kind: .IsolationRefused
+                    message: "refusing to run $caller_label without HOME because live Application Support cannot be verified"
+                }
+            }
+            fail DevPaths.Error {
+                kind: .HomeUnavailable
+                message: "HOME is unavailable"
+            }
+        }
+    }
+    let live = std.path.join(home_dir, LIVE_SUPPORT_SUFFIX)
+    let support_dir = match support_override {
+        .Some(override_dir) => override_dir.clone()
+        .None => std.path.join(home_dir, DEV_SUPPORT_SUFFIX)
+    }
+    match check_same_or_inside_dir(support_dir, live) {
+        .Outside => {}
+        .Inside => fail DevPaths.Error {
+            kind: .IsolationRefused
+            message: "refusing to run $caller_label against live Application Support ($live)"
+        }
+        .Unresolvable => fail DevPaths.Error {
+            kind: .IsolationRefused
+            message: "refusing to run $caller_label because Application Support could not be verified against live Application Support ($live) (symlink loop or unresolvable path)"
+        }
+    }
+    let config = match config_override {
+        .Some(path) => path.clone()
+        .None => std.path.join(support_dir, "config.toml")
+    }
+    let what = if config_overridden { "SPACEMAN_CONFIG" } else { "config.toml" }
+    match check_same_or_inside_dir(config, live) {
+        .Outside => {}
+        .Inside => fail DevPaths.Error {
+            kind: .IsolationRefused
+            message: "refusing to run $caller_label with $what inside live Application Support ($live)"
+        }
+        .Unresolvable => fail DevPaths.Error {
+            kind: .IsolationRefused
+            message: "refusing to run $caller_label because $what could not be verified against live Application Support ($live) (symlink loop or unresolvable path)"
+        }
+    }
+    DevPaths {
+        support_dir: move support_dir
+        support_overridden
+        config: move config
+        config_overridden
+        home_dir: move home_dir
+    }
+}

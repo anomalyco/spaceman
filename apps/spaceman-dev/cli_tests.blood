@@ -90,11 +90,35 @@ test "parity-cli normalize_root and semantic JSON/TOML equality" {
     assert json_equal(j_a, j_b)
     assert !json_equal(j_a, j_c)
 
-    let t_a = toml.parse_with("version = 1\n[settings]\nhud = false\nlayout = \"columns\"\n", .V1_0)?
-    let t_b = toml.parse_with("[settings]\nlayout = \"columns\"\nhud = false\n\nversion = 1\n", .V1_0)?
-    let t_c = toml.parse_with("version = 1\n[settings]\nlayout = \"columns\"\nhud = false\n", .V1_0)?
+    let t_a = toml.parse_with("version = 1\n[settings]\nhud = false\nlayout = \"columns\"\n", .V1_1)?
+    let t_b = toml.parse_with("[settings]\nlayout = \"columns\"\nhud = false\n\nversion = 1\n", .V1_1)?
+    let t_c = toml.parse_with("version = 1\n[settings]\nlayout = \"columns\"\nhud = false\n", .V1_1)?
     assert !cli_toml_equal(t_a, t_b)
     assert cli_toml_equal(t_a, t_c)
+}
+
+test "parity-cli compares TOML 1.1 inline tables and hex escapes" {
+    let inline_v11 = "version = 1\nsettings = {\n  hud = false,\n  layout = \"\\x63olumns\",\n}\n"
+    let standard = "version = 1\n[settings]\nhud = false\nlayout = \"columns\"\n"
+    let parsed_inline = toml.parse_with(inline_v11, .V1_1)?
+    let parsed_standard = toml.parse_with(standard, .V1_1)?
+    assert cli_toml_equal(parsed_inline, parsed_standard)
+    assert (try toml.parse_with(inline_v11, .V1_0)).is_err()
+
+    let item = CliCase {
+        name: "toml-1-1-inline",
+        args: ["config", "check"],
+        initial_config: .Some(std.bytes.of_str(inline_v11)),
+    }
+    let run = CliRunResult {
+        returncode: 0,
+        stdout: Vec.new(),
+        stderr: Vec.new(),
+        config_bytes: .Some(std.bytes.of_str(inline_v11)),
+    }
+    let outcome = cli_compare_case(item, run, run)
+    assert outcome.ok
+    assert outcome.exact
 }
 
 test "parity-cli catalog has 196 unique cases and valid allowlist" {

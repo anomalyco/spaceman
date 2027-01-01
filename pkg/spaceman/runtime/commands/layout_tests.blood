@@ -1344,6 +1344,47 @@ test "layout: resizing a tile previews its sibling and saves weights on release"
     }
 }
 
+test "layout: no-op resize commit restores siblings from a same-workspace drag preview" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+
+        let _ = LayoutSuite.require_ok(try drop_window_tracked(
+            mut runtime,
+            first,
+            (750, 400),
+            .None,
+            .None,
+            .Preview,
+            test_outputs(),
+        ))
+        assert runtime.gesture.is_some()
+        assert test_frame_of(second) == test_rect(0, 0, 500, 800)
+
+        let _ = LayoutSuite.require_ok(try resize_window(
+            mut runtime,
+            first,
+            test_rect(0, 0, 500, 800),
+            .Commit,
+            test_outputs(),
+        ))
+
+        assert runtime.gesture.is_none()
+        let slots = runtime.workspaces.engine(one).slots()
+        assert runtime.workspaces.engine(one).layout().weight(slots[0].id) == .Some(1u32)
+        assert runtime.workspaces.engine(one).layout().weight(slots[1].id) == .Some(1u32)
+        assert test_frame_of(second) == test_rect(500, 0, 500, 800)
+        assert test_frame_of(first) == test_frame(50)
+    }
+}
+
 test "layout: keyboard resize applies and persists the focused layout" {
     provide { Backend.Memory } {
         let first = test_window(10)

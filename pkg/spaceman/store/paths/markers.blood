@@ -1,0 +1,286 @@
+/// Pause and first-run onboarding marker files under Application Support.
+namespace spaceman.store
+
+/// Marker file recording that the user skipped the first-run setup tour before arranging.
+pub const PAUSED_AFTER_SKIP_FILE: str = "paused-after-skip"
+
+/// One-shot, version-stamped marker keeping a manual pause across Install & restart.
+pub const PAUSED_AFTER_UPDATE_FILE: str = "paused-after-update"
+
+priv const PAUSED_AFTER_UPDATE_MAX_BYTES: u64 = 128
+
+/// Marker file recording the active step of an in-progress first-run setup tour.
+pub const ONBOARDING_STEP_FILE: str = "onboarding-step"
+
+/// Marker file recording that the first-run setup tour has finished (or was skipped on an existing
+/// trusted install).
+pub const ONBOARDING_COMPLETE_FILE: str = "onboarding-complete"
+
+/// Whether the user skipped or dismissed the first-run setup tour before arranging.
+pub fn is_paused_after_skip() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(.Some(path)) = try application_support_path(PAUSED_AFTER_SKIP_FILE) else {
+        return false
+    }
+    let .Ok(directory) = try std.path.parent(path) else { return false }
+    is_paused_after_skip_at(directory)
+}
+
+/// Whether `directory` contains the `paused-after-skip` marker as a regular file.
+pub fn is_paused_after_skip_at(directory: str) -> bool needs { std.sys.Fs } {
+    let marker = std.path.join(directory, PAUSED_AFTER_SKIP_FILE)
+    match try stat_follow(marker) {
+        .Ok(meta) => meta.kind is .File
+        .Err(_) => false
+    }
+}
+
+/// Records the `paused-after-skip` marker in Application Support, logging a warning on failure.
+pub fn record_paused_after_skip() needs { std.sys.Env, std.sys.Fs, std.Log } {
+    let path = match try application_support_path(PAUSED_AFTER_SKIP_FILE) {
+        .Ok(.Some(resolved)) => resolved
+        .Ok(.None) => return
+        .Err(error) => {
+            std.Log.warn("could not record $PAUSED_AFTER_SKIP_FILE: $error")
+            return
+        }
+    }
+    let .Ok(directory) = try std.path.parent(path) else { return }
+    if (try record_paused_after_skip_at(directory)) is .Err(error) {
+        std.Log.warn("could not record $PAUSED_AFTER_SKIP_FILE: $error")
+    }
+}
+
+/// Atomically writes the owner-only (`0600`) `paused-after-skip` marker inside `directory`.
+pub fn record_paused_after_skip_at(directory: str) needs { std.sys.Fs } fails { Error } {
+    let marker = std.path.join(directory, PAUSED_AFTER_SKIP_FILE)
+    try {
+        write_atomic_owner_only(marker, b"1\n")?
+    } catch {
+        error => fail Error { kind: .Write, message: format_os_error(error) }
+    }
+}
+
+/// Removes the `paused-after-skip` marker from Application Support if present.
+pub fn clear_paused_after_skip() needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(.Some(path)) = try application_support_path(PAUSED_AFTER_SKIP_FILE) else { return }
+    let .Ok(directory) = try std.path.parent(path) else { return }
+    clear_paused_after_skip_at(directory)
+}
+
+/// Idempotently removes the `paused-after-skip` marker inside `directory`.
+pub fn clear_paused_after_skip_at(directory: str) needs { std.sys.Fs } {
+    let marker = std.path.join(directory, PAUSED_AFTER_SKIP_FILE)
+    if (try std.sys.Fs.remove(marker)).is_err() {
+        return
+    }
+}
+
+priv fn is_ascii_whitespace_byte(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == 0x0cu8 || byte == '\r'
+}
+
+priv fn trimmed_ascii(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() && is_ascii_whitespace_byte(text.byte(start)) {
+        start += 1
+    }
+    let end: u64 = text.len()
+    while end > start && is_ascii_whitespace_byte(text.byte(end - 1)) {
+        end -= 1
+    }
+    let trimmed: view str = text[start..end]
+    trimmed.to_owned()
+}
+
+priv fn has_whitespace_or_control(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let code: u32 = decoded.c
+        if std.text.is_whitespace(decoded.c)
+            || code <= 0x1fu32
+            || (code >= 0x7fu32 && code <= 0x9fu32)
+        {
+            return true
+        }
+        at += decoded.len
+    }
+    false
+}
+
+/// Atomically writes the owner-only (`0600`) `paused-after-update` marker inside `directory`
+/// stamped with `version`. Rejects empty, oversized (`> 128` bytes), or whitespace/control-bearing
+/// trimmed versions without writing a marker.
+pub fn record_paused_after_update_at(
+    directory: str,
+    version: str,
+) needs { std.sys.Fs } fails { Error } {
+    let trimmed = trimmed_ascii(version)
+    if trimmed.is_empty()
+        || trimmed.len() > PAUSED_AFTER_UPDATE_MAX_BYTES
+        || has_whitespace_or_control(trimmed)
+    {
+        fail Error {
+            kind: .Invalid
+            message: "invalid $PAUSED_AFTER_UPDATE_FILE version"
+        }
+    }
+    let marker = std.path.join(directory, PAUSED_AFTER_UPDATE_FILE)
+    let content = "$trimmed\n"
+    let bytes = std.bytes.of_str(content)
+    try {
+        write_atomic_owner_only(marker, bytes)?
+    } catch {
+        error => fail Error { kind: .Write, message: format_os_error(error) }
+    }
+}
+
+/// Consumes the one-shot `paused-after-update` marker inside `directory` without following
+/// symlinks, returning `true` only when it is a regular file of at most 129 bytes (a 128-byte
+/// version plus trailing newline) whose ASCII-trimmed UTF-8 content is 1..=128 bytes and matches
+/// `build_version`.
+///
+/// Symlinks and regular files (including mismatched, empty, invalid-UTF-8, or oversized ones) are
+/// removed before returning; non-file entries such as directories are left untouched.
+pub fn take_paused_after_update_at(
+    directory: str,
+    build_version: str,
+) -> bool needs { std.sys.Fs } {
+    let marker = std.path.join(directory, PAUSED_AFTER_UPDATE_FILE)
+    let .Ok(meta) = try std.sys.Fs.lstat(marker) else {
+        return false
+    }
+    if meta.kind is .Symlink {
+        match try std.sys.Fs.remove(marker) {
+            .Ok(_) | .Err(_) => {}
+        }
+        return false
+    }
+    if !(meta.kind is .File) {
+        return false
+    }
+    let raw: Option<Vec<u8>> = if meta.len <= PAUSED_AFTER_UPDATE_MAX_BYTES + 1 {
+        (try std.sys.Fs.read(marker)).ok()
+    } else {
+        .None
+    }
+    match try std.sys.Fs.remove(marker) {
+        .Ok(_) | .Err(_) => {}
+    }
+    let .Some(bytes) = raw else {
+        return false
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()) else {
+        return false
+    }
+    let expected = trimmed_ascii(text)
+    !expected.is_empty()
+        && expected.len() <= PAUSED_AFTER_UPDATE_MAX_BYTES
+        && expected == build_version
+}
+
+/// Idempotently removes the `paused-after-update` marker inside `directory`.
+pub fn clear_paused_after_update_at(directory: str) needs { std.sys.Fs } {
+    let marker = std.path.join(directory, PAUSED_AFTER_UPDATE_FILE)
+    match try std.sys.Fs.remove(marker) {
+        .Ok(_) | .Err(_) => {}
+    }
+}
+
+/// Path to the `onboarding-step` marker inside `directory`.
+pub fn onboarding_step_path_at(directory: str) -> str {
+    std.path.join(directory, ONBOARDING_STEP_FILE)
+}
+
+/// Path to the `onboarding-complete` marker inside `directory`.
+pub fn onboarding_complete_path_at(directory: str) -> str {
+    std.path.join(directory, ONBOARDING_COMPLETE_FILE)
+}
+
+/// Reads and parses `onboarding-step` inside `directory`, mapping legacy `rules`/`done` and
+/// `arrange`/`try` onto `.Arrange`. Returns `.None` when missing, unreadable, `"welcome"`, or
+/// unrecognized.
+pub fn read_onboarding_step_at(
+    directory: str,
+) -> Option<spaceman.OnboardingStep> needs { std.sys.Fs } {
+    let path = onboarding_step_path_at(directory)
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()) else { return .None }
+    spaceman.OnboardingStep.parse_saved(text)
+}
+
+/// Atomically writes `step`'s key to the owner-only (`0600`) `onboarding-step` file inside
+/// `directory`.
+pub fn write_onboarding_step_at(
+    directory: str,
+    step: spaceman.OnboardingStep,
+) needs { std.sys.Fs } fails { Error } {
+    let path = onboarding_step_path_at(directory)
+    let bytes = std.bytes.of_str(step.key())
+    try {
+        write_atomic_owner_only(path, bytes)?
+    } catch {
+        error => fail Error { kind: .Write, message: format_os_error(error) }
+    }
+}
+
+/// Idempotently removes the `onboarding-step` marker inside `directory`.
+pub fn clear_onboarding_step_at(directory: str) needs { std.sys.Fs } {
+    let path = onboarding_step_path_at(directory)
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) | .Err(_) => {}
+    }
+}
+
+/// Whether `directory` contains the `onboarding-complete` marker as a regular file.
+pub fn is_onboarding_complete_at(directory: str) -> bool needs { std.sys.Fs } {
+    let marker = onboarding_complete_path_at(directory)
+    match try stat_follow(marker) {
+        .Ok(meta) => meta.kind is .File
+        .Err(_) => false
+    }
+}
+
+/// Atomically writes `"1\n"` to the owner-only (`0600`) `onboarding-complete` marker inside
+/// `directory`, then removes `onboarding-step` if present.
+pub fn mark_onboarding_complete_at(directory: str) needs { std.sys.Fs } fails { Error } {
+    let path = onboarding_complete_path_at(directory)
+    try {
+        write_atomic_owner_only(path, b"1\n")?
+    } catch {
+        error => fail Error { kind: .Write, message: format_os_error(error) }
+    }
+    clear_onboarding_step_at(directory)
+}
+
+/// Decides whether a launch against `directory` opens into the setup tour, and at which step.
+/// Existing trusted installs with no saved `onboarding-step` and no `paused-after-skip` marker
+/// record `onboarding-complete` silently and return `.None` so unattended restarts stay windowless.
+pub fn onboarding_launch_step_at(
+    directory: str,
+    trust: spaceman.AccessibilityTrust,
+) -> Option<spaceman.OnboardingStep> needs { std.sys.Fs } {
+    let completed = is_onboarding_complete_at(directory)
+    let paused_after_skip = !completed && is_paused_after_skip_at(directory)
+    let saved_step: Option<spaceman.OnboardingStep> = if completed || paused_after_skip {
+        .None
+    } else {
+        read_onboarding_step_at(directory)
+    }
+    let state = spaceman.OnboardingLaunchState {
+        completed
+        paused_after_skip
+        saved_step
+        trust
+    }
+    match spaceman.OnboardingFlow.launch_step(state) {
+        .Skip => .None
+        .MarkComplete => {
+            match try mark_onboarding_complete_at(directory) {
+                .Ok(_) | .Err(_) => {}
+            }
+            .None
+        }
+        .Open { step } => .Some(step)
+    }
+}

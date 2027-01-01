@@ -1,0 +1,95 @@
+/// Persistence for the `command-tab.json` native Command-Tab override marker.
+namespace spaceman.store
+
+/// Marker file recording that Spaceman turned native Command-Tab off and which watchdog guards it.
+pub const COMMAND_TAB_MARKER_FILE: str = "command-tab.json"
+
+/// Path to `command-tab.json` inside `directory`.
+pub fn command_tab_marker_path_at(directory: str) -> str {
+    std.path.join(directory, COMMAND_TAB_MARKER_FILE)
+}
+
+/// Path to `command-tab.json` inside Application Support. Fails with `Error.Kind.Invalid` if a
+/// consulted environment variable is not valid UTF-8.
+pub fn command_tab_marker_path() -> Option<str> needs { std.sys.Env } fails { Error } {
+    application_support_path(COMMAND_TAB_MARKER_FILE)?
+}
+
+/// Atomically writes `marker` as owner-only (`0600`) JSON to `path`, matching
+/// `read_command_tab_marker_at`'s exact `{"agent_pid":...,"watchdog_pid":...}` schema.
+pub fn write_command_tab_marker_at(
+    path: str,
+    marker: spaceman.CommandTabMarker,
+) needs { std.sys.Fs } fails { Error } {
+    let json = "{\"agent_pid\":${marker.agent_pid},\"watchdog_pid\":${marker.watchdog_pid}}"
+    let bytes = std.bytes.of_str(json)
+    try {
+        write_atomic_owner_only(path, bytes)?
+    } catch {
+        error => fail Error { kind: .Write, message: format_os_error(error) }
+    }
+}
+
+priv fn decode_command_tab_pid(cursor: std.json.Cursor, key: str) -> Option<u32> {
+    let .Ok(field) = try cursor.field(key) else { return .None }
+    let .Ok(value) = try field.as_u64() else { return .None }
+    if value > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(value.to_u32())
+}
+
+priv fn has_unique_object_keys(cursor: std.json.Cursor) -> bool {
+    let seen = std.BTreeSet.new<str>()
+    let iter = cursor
+    loop {
+        let .Ok(next) = try iter.next_field() else { return false }
+        let .Some(field) = next else { return true }
+        let .Ok(name) = try field.key_str() else { return false }
+        if !seen.insert(move name) {
+            return false
+        }
+    }
+}
+
+/// Reads and parses a `command-tab.json` marker at `path`, returning `.None` when the file is
+/// missing, unreadable, malformed, has duplicate keys, or has missing, negative, or overflowing
+/// PID fields.
+pub fn read_command_tab_marker_at(
+    path: str,
+) -> Option<spaceman.CommandTabMarker> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
+    let raw = bytes.view_of()
+    let scan = std.json.Cursor.new(raw)
+    let .Ok(.Some(_)) = try scan.next_doc() else { return .None }
+    let .Ok(.None) = try scan.next_doc() else { return .None }
+    let root = std.json.Cursor.new(raw)
+    let .Ok(kind) = try root.kind() else { return .None }
+    if !(kind is .Object) || !has_unique_object_keys(root) {
+        return .None
+    }
+    let .Some(agent_pid) = decode_command_tab_pid(root, "agent_pid") else { return .None }
+    let .Some(watchdog_pid) = decode_command_tab_pid(root, "watchdog_pid") else { return .None }
+    .Some(spaceman.CommandTabMarker { agent_pid, watchdog_pid })
+}
+
+/// Reads and parses `command-tab.json` from Application Support, returning `.None` when unavailable
+/// or malformed.
+pub fn read_command_tab_marker(
+) -> Option<spaceman.CommandTabMarker> needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(.Some(path)) = try command_tab_marker_path() else { return .None }
+    read_command_tab_marker_at(path)
+}
+
+/// Idempotently removes the `command-tab.json` marker at `path`.
+pub fn remove_command_tab_marker_at(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) | .Err(_) => {}
+    }
+}
+
+/// Removes the `command-tab.json` marker from Application Support if present.
+pub fn remove_command_tab_marker() needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(.Some(path)) = try command_tab_marker_path() else { return }
+    remove_command_tab_marker_at(path)
+}

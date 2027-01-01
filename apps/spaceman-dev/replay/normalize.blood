@@ -1,0 +1,277 @@
+/// Initial-unresolved candidate normalization and output comparison for `parity-replay`.
+namespace spaceman_dev
+
+priv const REPLAY_PREVIEW_BYTES: u64 = 800
+
+@derive(Copy, std.Eq, std.Ord)
+priv struct ReplayAppKey {
+    priv pid: i64
+    priv launched_at: u64
+}
+
+@derive(Copy, std.Eq, std.Ord)
+priv struct ReplayWindowKey {
+    priv pid: i64
+    priv launched_at: u64
+    priv window_id: u64
+}
+
+priv fn replay_object_set(
+    object: std.json.Value,
+    target_key: str,
+    replacement: std.json.Value,
+) -> std.json.Value {
+    match object {
+        .Object { keys, values } => {
+            let builder = std.json.object()
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                let key = keys[i]
+                if key == target_key {
+                    builder.push(key, replacement)
+                } else {
+                    builder.push(key, values[i])
+                }
+            }
+            std.json.ObjectBuilder.finish(move builder)
+        }
+        _ => object.clone()
+    }
+}
+
+priv fn ReplayAppKey.from_json(value: std.json.Value) -> Option<ReplayAppKey> {
+    let .Ok(pid_val) = try value.get("pid") else { return .None }
+    let .Ok(lat_val) = try value.get("launched_at") else { return .None }
+    let .Some(pid) = pid_val.as_i64() else { return .None }
+    let .Some(launched_at) = lat_val.as_u64() else { return .None }
+    .Some(ReplayAppKey { pid, launched_at })
+}
+
+priv fn ReplayWindowKey.from_json(value: std.json.Value) -> ReplayWindowKey {
+    let app_key = match try value.get("app") {
+        .Ok(app_val) => match ReplayAppKey.from_json(app_val) {
+            .Some(key) => key
+            .None => ReplayAppKey { pid: 0, launched_at: 0 }
+        }
+        .Err(_) => ReplayAppKey { pid: 0, launched_at: 0 }
+    }
+    let window_id = match try value.get("window_id") {
+        .Ok(wid_val) => match wid_val.as_u64() {
+            .Some(wid) => wid
+            .None => 0u64
+        }
+        .Err(_) => 0u64
+    }
+    ReplayWindowKey {
+        pid: app_key.pid,
+        launched_at: app_key.launched_at,
+        window_id,
+    }
+}
+
+priv fn ReplayAppKey.complete_in(observation: std.json.Value) -> std.BTreeSet<ReplayAppKey> {
+    let out = std.BTreeSet.new<ReplayAppKey>()
+    let mouse_down = match try observation.get("mouse_down") {
+        .Ok(flag) => match flag.as_bool() {
+            .Some(value) => value
+            .None => false
+        }
+        .Err(_) => false
+    }
+    if mouse_down {
+        return out
+    }
+    let .Ok(.List { items: apps }) = try observation.get("applications") else {
+        return out
+    }
+    for i in 0..apps.len() {
+        let entry = apps[i]
+        let is_complete = match try entry.get("status") {
+            .Ok(.Str { value }) => value == "complete"
+            _ => false
+        }
+        if !is_complete {
+            continue
+        }
+        let .Ok(app_meta) = try entry.get("app") else { continue }
+        let .Ok(app_id) = try app_meta.get("id") else { continue }
+        if ReplayAppKey.from_json(app_id) is .Some(key) {
+            let _ = out.insert(key)
+        }
+    }
+    out
+}
+
+/// Rust's `HashSet::difference` yields `Unresolved.candidates` in random hash order only when a
+/// slot first enters `Unresolved` (and while carried unchanged through `mouse_down`/unavailable).
+/// Once a subsequent `Complete` observation runs `reconcile_unresolved`, Rust preserves exact
+/// `observation.windows` order, so those steps are compared unsorted.
+priv fn normalize_initial_unresolved(
+    document: std.json.Value,
+    observations: [std.json.Value],
+) -> std.json.Value {
+    let .Ok(.List { items: steps }) = try document.get("steps") else {
+        return document.clone()
+    }
+    let prev_unresolved = std.BTreeSet.new<u64>()
+    let hashset_ordered = std.BTreeSet.new<u64>()
+    let new_steps = Vec.with_capacity<std.json.Value>(steps.len())
+
+    for i in 0..steps.len() {
+        let step = steps[i]
+        if i >= observations.len() {
+            new_steps.push(step.clone())
+            continue
+        }
+        let complete_apps = ReplayAppKey.complete_in(observations[i])
+        let cur_unresolved = std.BTreeSet.new<u64>()
+        let updated_step = normalize_step(
+            step,
+            complete_apps,
+            prev_unresolved,
+            mut cur_unresolved,
+            mut hashset_ordered,
+        )
+        new_steps.push(move updated_step)
+        let kept = std.BTreeSet.new<u64>()
+        for sid in hashset_ordered.to_vec_cloned() {
+            if cur_unresolved.contains(sid) {
+                let _ = kept.insert(sid)
+            }
+        }
+        prev_unresolved = move cur_unresolved
+        hashset_ordered = move kept
+    }
+    replay_object_set(document, "steps", replay_list(new_steps.view_of()))
+}
+
+priv fn normalize_step(
+    step: std.json.Value,
+    complete_apps: std.BTreeSet<ReplayAppKey>,
+    prev_unresolved: std.BTreeSet<u64>,
+    mut cur_unresolved: std.BTreeSet<u64>,
+    mut hashset_ordered: std.BTreeSet<u64>,
+) -> std.json.Value {
+    let .Ok(model) = try step.get("model") else { return step.clone() }
+    let .Ok(workspace) = try model.get("workspace") else { return step.clone() }
+    let .Ok(.List { items: slots }) = try workspace.get("slots") else { return step.clone() }
+
+    let new_slots = Vec.with_capacity<std.json.Value>(slots.len())
+    let changed = false
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        let .Ok(id_val) = try slot.get("id") else {
+            new_slots.push(slot.clone())
+            continue
+        }
+        let .Some(sid) = id_val.as_u64() else {
+            new_slots.push(slot.clone())
+            continue
+        }
+        let .Ok(binding) = try slot.get("binding") else {
+            let _ = hashset_ordered.remove(sid)
+            new_slots.push(slot.clone())
+            continue
+        }
+        let is_unresolved = match try binding.get("state") {
+            .Ok(.Str { value }) => value == "unresolved"
+            _ => false
+        }
+        if !is_unresolved {
+            let _ = hashset_ordered.remove(sid)
+            new_slots.push(slot.clone())
+            continue
+        }
+        let _ = cur_unresolved.insert(sid)
+        let prev_app: Option<ReplayAppKey> = match try binding.get("previous") {
+            .Ok(prev_val) => {
+                let inner: Option<ReplayAppKey> = match try prev_val.get("app") {
+                    .Ok(app_val) => ReplayAppKey.from_json(app_val)
+                    .Err(_) => .None
+                }
+                inner
+            }
+            .Err(_) => .None
+        }
+        if !prev_unresolved.contains(sid) {
+            let _ = hashset_ordered.insert(sid)
+        } else if prev_app is .Some(key) {
+            if complete_apps.contains(key) {
+                let _ = hashset_ordered.remove(sid)
+            }
+        }
+        if hashset_ordered.contains(sid) {
+            if (try binding.get("candidates")) is .Ok(.List { items: candidates }) {
+                let sorted = Vec.with_capacity<std.json.Value>(candidates.len())
+                for k in 0..candidates.len() {
+                    sorted.push(candidates[k].clone())
+                }
+                sorted.sort_by_key { item => ReplayWindowKey.from_json(item) }
+                let new_binding = replay_object_set(binding, "candidates", replay_list(sorted.view_of()))
+                new_slots.push(replay_object_set(slot, "binding", new_binding))
+                changed = true
+                continue
+            }
+        }
+        new_slots.push(slot.clone())
+    }
+    if !changed {
+        return step.clone()
+    }
+    let new_workspace = replay_object_set(workspace, "slots", replay_list(new_slots.view_of()))
+    let new_model = replay_object_set(model, "workspace", new_workspace)
+    replay_object_set(step, "model", new_model)
+}
+
+priv fn replay_preview(text: str) -> str {
+    if text.len() <= REPLAY_PREVIEW_BYTES {
+        return text.clone()
+    }
+    let end = std.text.floor_char_boundary(text, REPLAY_PREVIEW_BYTES)
+    let part: view str = text[0..end]
+    part.to_owned()
+}
+
+priv fn replay_compare_outputs(
+    name: str,
+    oracle_out: [u8],
+    candidate_out: [u8],
+    order: CandidateOrder,
+    observations: [std.json.Value],
+) -> Option<str> {
+    if order is .Exact {
+        if !std.bytes.eq(oracle_out, candidate_out) {
+            let op = replay_preview(std.text.from_utf8_lossy(oracle_out))
+            let bp = replay_preview(std.text.from_utf8_lossy(candidate_out))
+            return .Some("$name: byte mismatch\n--- oracle ---\n$op\n--- blood ---\n$bp")
+        }
+        return .None
+    }
+    let oracle_text = match try std.text.from_utf8_slice(oracle_out) {
+        .Ok(text) => text
+        .Err(bad) => return .Some("$name: oracle stdout is invalid UTF-8: $bad")
+    }
+    let candidate_text = match try std.text.from_utf8_slice(candidate_out) {
+        .Ok(text) => text
+        .Err(bad) => return .Some("$name: blood stdout is invalid UTF-8: $bad")
+    }
+    let oracle_raw = match try std.json.Value.parse(oracle_text) {
+        .Ok(value) => value
+        .Err(bad) => return .Some("$name: failed to parse oracle JSON: $bad")
+    }
+    let candidate_doc = match try std.json.Value.parse(candidate_text) {
+        .Ok(value) => value
+        .Err(bad) => return .Some("$name: failed to parse blood JSON: $bad")
+    }
+    let oracle_doc = normalize_initial_unresolved(oracle_raw, observations)
+    let candidate_normalized = normalize_initial_unresolved(candidate_doc, observations)
+    if !json_equal(candidate_doc, candidate_normalized) {
+        return .Some("$name: blood initial unresolved candidates are not deterministically sorted")
+    }
+    if !json_equal(oracle_doc, candidate_doc) {
+        let op = replay_preview(oracle_doc.encode())
+        let bp = replay_preview(candidate_doc.encode())
+        return .Some("$name: structural mismatch\n--- oracle ---\n$op\n--- blood ---\n$bp")
+    }
+    .None
+}

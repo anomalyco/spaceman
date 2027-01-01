@@ -1,0 +1,131 @@
+/// Round-trip tests confirming every `spaceman.config.Edit` variant survives decoding into the
+/// shared `spaceman.config.Document` and re-rendering through the CLI's pretty TOML writer.
+namespace spaceman_cli
+
+priv fn edit_variant_index(edit: spaceman.config.Edit) -> u64 {
+    match edit {
+        .SetHud => 0
+        .SetHudMode => 1
+        .SetHudPosition => 2
+        .SetMenuBarIcon => 3
+        .SetMouseFollowsFocus => 4
+        .SetPauseOnBuiltinDisplay => 5
+        .SetLayout => 6
+        .SetUpdateChannel => 7
+        .SetSpacing => 8
+        .SetPerDisplayWorkspaces => 9
+        .SetWorkspaceMonitor => 10
+        .ToggleWorkspaceLaunch => 11
+        .SetAppWideRule => 12
+        .AddRule => 13
+        .UpdateRule => 14
+        .RemoveRule => 15
+        .SetDefaultFloat => 16
+        .SetSwipeMode => 17
+        .SetSwipeThreshold => 18
+        .SetLab => 19
+        .SetShortcutModifier => 20
+        .SetShortcutOptionKey => 21
+        .SetShortcut => 22
+        .ResetShortcuts => 23
+    }
+}
+
+priv fn assert_edit_round_trips(
+    mut seen: std.BTreeSet<u64>,
+    source: str,
+    edit: spaceman.config.Edit,
+) -> spaceman.config.EditedConfig fails { Error } {
+    let _ = seen.insert(edit_variant_index(edit))
+    let edited = try {
+        spaceman.config.apply_edit(source, edit)?
+    } catch {
+        error => fail Error { message: error.to_str() }
+    }
+    let document = parse_config_document_from_source("config.toml", .Some(edited.source.clone()))?
+    let rendered = render_config_document_toml(document)?
+    let reparsed = parse_config_document_from_source("config.toml", .Some(rendered.clone()))?
+    assert reparsed == document
+    let reparsed_config = try {
+        spaceman.config.Config.parse(rendered)?
+    } catch {
+        error => fail Error { message: error.to_str() }
+    }
+    assert reparsed_config == edited.config
+    let _ = render_effective_config_toml(document)?
+    edited
+}
+
+test "all 24 spaceman.config.Edit variants round-trip through spaceman.config.Document" {
+    let base = "version = 1\n"
+    let ws_two = spaceman.WorkspaceId.two()
+    let ws_d = spaceman.WorkspaceId.named('D')?
+    let threshold = spaceman.Swipe.Threshold.check(25)?
+    let chord = spaceman.Chord.parse("ctrl+alt+b")?
+    let spacing = spaceman.Spacing {
+        inner: 8
+        top: 12
+        bottom: 10
+        left: 6
+        right: 4
+        single_window_max_width: 1200
+        single_window_max_height: 900
+    }
+    let seen = std.BTreeSet.new<u64>()
+
+    let _ = assert_edit_round_trips(mut seen, base, .SetHud { state: .Off })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetHudMode { mode: .Layouts })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetHudPosition { position: .Top })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetMenuBarIcon { icon: .Compact })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetMouseFollowsFocus { mode: .Window })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetPauseOnBuiltinDisplay { state: .On })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetLayout { mode: .Columns })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetUpdateChannel { channel: .Some(.Dev) })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetSpacing { spacing })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetPerDisplayWorkspaces { state: .On })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetWorkspaceMonitor {
+        workspace: ws_two
+        selector: .Secondary
+    })?
+    let _ = assert_edit_round_trips(mut seen, base, .ToggleWorkspaceLaunch {
+        workspace: ws_two
+        bundle_id: .Some("com.example.Terminal")
+    })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetAppWideRule {
+        bundle_id: "com.example.Notes"
+        action: .Some(.Float)
+    })?
+    let added = assert_edit_round_trips(mut seen, base, .AddRule {
+        bundle_id: "com.example.Browser"
+        title_contains: .Some("Work")
+        action: .Route { workspace: ws_d }
+    })?
+    let updated = assert_edit_round_trips(mut seen, added.source, .UpdateRule {
+        index: 0
+        revision: added.revision
+        title_filter: .Set { value: .Some("Docs") }
+        action: .Pin
+    })?
+    let _ = assert_edit_round_trips(mut seen, updated.source, .RemoveRule {
+        index: 0
+        revision: updated.revision
+    })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetDefaultFloat {
+        bundle_id: "com.apple.Stickies"
+        mode: .Tile
+    })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetSwipeMode { fingers: .Some(.Four) })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetSwipeThreshold { threshold })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetLab { feature: .Scratchpad, state: .On })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetShortcutModifier {
+        modifier: spaceman.Modifiers { control: true, option: true }
+    })?
+    let _ = assert_edit_round_trips(mut seen, base, .SetShortcutOptionKey { option_key: .Left })?
+    let bound = assert_edit_round_trips(mut seen, base, .SetShortcut {
+        command: "balance"
+        chord: .Some(chord)
+    })?
+    let _ = assert_edit_round_trips(mut seen, bound.source, .ResetShortcuts)?
+
+    assert seen.len() == 24
+}

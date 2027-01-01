@@ -1,0 +1,259 @@
+/// Resolved configuration views and JSON encoders for `spaceman` CLI output.
+namespace spaceman_cli
+
+/// Fully resolved `[settings.gaps]` values for `config show`.
+@derive(Copy, Eq, Show)
+pub struct EffectiveGaps {
+    pub inner: i32
+    pub top: i32
+    pub bottom: i32
+    pub left: i32
+    pub right: i32
+}
+
+/// Writes `gaps` as a JSON object.
+pub fn EffectiveGaps.write_json(gaps: EffectiveGaps, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_i64("inner", gaps.inner.to_i64())
+        w.field_i64("top", gaps.top.to_i64())
+        w.field_i64("bottom", gaps.bottom.to_i64())
+        w.field_i64("left", gaps.left.to_i64())
+        w.field_i64("right", gaps.right.to_i64())
+    }
+}
+
+/// Fully resolved `[settings]` values for `config show`.
+@derive(Eq, Show)
+pub struct EffectiveSettings {
+    pub hud: bool
+    pub hud_style: str
+    pub hud_position: str
+    pub layout: str
+    pub update_channel: str
+    pub mouse_follows_focus: str
+    pub trackpad_swipe: bool
+    pub trackpad_swipe_fingers: u8
+    pub trackpad_swipe_threshold: u8
+    pub trackpad_swipe_suppress_scroll: bool
+    pub menu_bar_icon: str
+    pub pause_on_builtin_display: bool
+    pub per_display_workspaces: bool
+    pub float_new_windows: bool
+    pub single_window_max_width: i32
+    pub single_window_max_height: i32
+    pub workspace_order: Vec<spaceman.WorkspaceId>
+    pub gaps: EffectiveGaps
+    pub displays: std.BTreeMap<str, spaceman.config.GapsDocument>
+}
+
+/// Resolves all `[settings]` and `[settings.gaps]` fields of `document` with their defaults.
+pub fn EffectiveSettings.from_document(
+    document: spaceman.config.Document,
+) -> EffectiveSettings {
+    let spacing = document.settings.effective_spacing()
+    let order = match document.settings.workspace_order {
+        .Some(items) => items.clone()
+        .None => []
+    }
+    EffectiveSettings {
+        hud: document.settings.effective_hud()
+        hud_style: document.settings.effective_hud_style().to_str()
+        hud_position: document.settings.effective_hud_position().to_str()
+        layout: document.settings.effective_layout().to_str()
+        update_channel: document.settings.effective_update_channel().to_str()
+        mouse_follows_focus: document.settings.effective_mouse_follows_focus().to_str()
+        trackpad_swipe: document.settings.effective_trackpad_swipe()
+        trackpad_swipe_fingers: document.effective_trackpad_swipe_fingers()
+        trackpad_swipe_threshold: document.settings.effective_trackpad_swipe_threshold()
+        trackpad_swipe_suppress_scroll: document.settings.effective_trackpad_swipe_suppress_scroll()
+        menu_bar_icon: document.settings.effective_menu_bar_icon().to_str()
+        pause_on_builtin_display: document.settings.effective_pause_on_builtin_display()
+        per_display_workspaces: document.settings.effective_per_display_workspaces()
+        float_new_windows: document.settings.effective_float_new_windows()
+        single_window_max_width: spacing.single_window_max_width
+        single_window_max_height: spacing.single_window_max_height
+        workspace_order: move order
+        gaps: EffectiveGaps {
+            inner: spacing.inner
+            top: spacing.top
+            bottom: spacing.bottom
+            left: spacing.left
+            right: spacing.right
+        }
+        displays: document.settings.displays.clone()
+    }
+}
+
+/// Writes `settings` as a JSON object in exact oracle field order.
+pub fn EffectiveSettings.write_json(settings: EffectiveSettings, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_bool("hud", settings.hud)
+        w.field_str("hud_style", settings.hud_style)
+        w.field_str("hud_position", settings.hud_position)
+        w.field_str("layout", settings.layout)
+        w.field_str("update_channel", settings.update_channel)
+        w.field_str("mouse_follows_focus", settings.mouse_follows_focus)
+        w.field_bool("trackpad_swipe", settings.trackpad_swipe)
+        w.field_u64("trackpad_swipe_fingers", settings.trackpad_swipe_fingers.to_u64())
+        w.field_u64("trackpad_swipe_threshold", settings.trackpad_swipe_threshold.to_u64())
+        w.field_bool("trackpad_swipe_suppress_scroll", settings.trackpad_swipe_suppress_scroll)
+        w.field_str("menu_bar_icon", settings.menu_bar_icon)
+        w.field_bool("pause_on_builtin_display", settings.pause_on_builtin_display)
+        w.field_bool("per_display_workspaces", settings.per_display_workspaces)
+        w.field_bool("float_new_windows", settings.float_new_windows)
+        w.field_i64("single_window_max_width", settings.single_window_max_width.to_i64())
+        w.field_i64("single_window_max_height", settings.single_window_max_height.to_i64())
+        w.field_array("workspace_order", { w =>
+            for workspace in settings.workspace_order {
+                workspace.write_json(mut w)
+            }
+        })
+        w.key("gaps")
+        settings.gaps.write_json(mut w)
+        if !settings.displays.is_empty() {
+            let entries = settings.displays.entries_cloned()
+            w.field_object("displays", { w =>
+                for entry in entries {
+                    let selector = entry.0
+                    let gaps = entry.1
+                    w.field_object(selector, { w =>
+                        w.key("gaps")
+                        write_gaps_json(mut w, gaps)
+                    })
+                }
+            })
+        }
+    }
+}
+
+/// Indexed (1-based) rule representation for CLI JSON output.
+@derive(Eq, Show)
+pub struct RuleView {
+    pub index: u64
+    pub bundle_id: Option<str>
+    pub title: Option<str>
+    pub title_contains: Option<str>
+    pub action: str
+    pub workspace: Option<spaceman.WorkspaceId>
+    pub windows: Option<spaceman.RouteWindows>
+}
+
+/// Builds a `RuleView` with 1-based `index` from `rule`.
+pub fn RuleView.from_document(index: u64, rule: spaceman.config.RuleDocument) -> RuleView {
+    RuleView {
+        index
+        bundle_id: rule.bundle_id.clone()
+        title: rule.title.clone()
+        title_contains: rule.title_contains.clone()
+        action: rule.action.clone()
+        workspace: rule.workspace
+        windows: rule.windows
+    }
+}
+
+/// Writes `rule` as a JSON object in exact oracle field order, omitting unset optional fields.
+pub fn RuleView.write_json(rule: RuleView, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_u64("index", rule.index)
+        if rule.bundle_id is .Some(bundle_id) {
+            w.field_str("bundle_id", bundle_id)
+        }
+        if rule.title is .Some(title) {
+            w.field_str("title", title)
+        }
+        if rule.title_contains is .Some(part) {
+            w.field_str("title_contains", part)
+        }
+        w.field_str("action", rule.action)
+        if rule.workspace is .Some(workspace) {
+            w.key("workspace")
+            workspace.write_json(mut w)
+        }
+        if rule.windows is .Some(windows) {
+            w.field_str("windows", windows.to_str())
+        }
+    }
+}
+
+/// Returns 1-based `RuleView` entries for all rules in `document` in order.
+pub fn rule_views_from_document(document: spaceman.config.Document) -> Vec<RuleView> {
+    let out = Vec.with_capacity<RuleView>(document.rules.len())
+    for i in 0..document.rules.len() {
+        out.push(RuleView.from_document(i + 1, document.rules[i]))
+    }
+    out
+}
+
+/// Writes `gaps` as a JSON object, omitting unset keys.
+pub fn write_gaps_json(mut w: std.json.Writer, gaps: spaceman.config.GapsDocument) {
+    w.object { w =>
+        if gaps.inner is .Some(value) {
+            w.field_i64("inner", value)
+        }
+        if gaps.outer is .Some(value) {
+            w.field_i64("outer", value)
+        }
+        if gaps.top is .Some(value) {
+            w.field_i64("top", value)
+        }
+        if gaps.bottom is .Some(value) {
+            w.field_i64("bottom", value)
+        }
+        if gaps.left is .Some(value) {
+            w.field_i64("left", value)
+        }
+        if gaps.right is .Some(value) {
+            w.field_i64("right", value)
+        }
+    }
+}
+
+/// Writes `entry` as a JSON object, omitting unset optional fields.
+pub fn write_workspace_json(mut w: std.json.Writer, entry: spaceman.config.WorkspaceDocument) {
+    w.object { w =>
+        w.key("workspace")
+        entry.workspace.write_json(mut w)
+        if entry.monitor is .Some(monitor) {
+            w.field_str("monitor", monitor)
+        }
+        if entry.launch is .Some(launch) {
+            w.key("launch")
+            launch.write_json(mut w)
+        }
+    }
+}
+
+/// Writes `shortcuts` as a JSON object, omitting unset fields and empty `bindings`.
+pub fn write_shortcuts_json(mut w: std.json.Writer, shortcuts: spaceman.config.ShortcutsDocument) {
+    w.object { w =>
+        if shortcuts.defaults is .Some(flag) {
+            w.field_bool("defaults", flag)
+        }
+        if shortcuts.modifier is .Some(modifier) {
+            w.field_str("modifier", modifier)
+        }
+        if shortcuts.option_key is .Some(option_key) {
+            w.field_str("option_key", option_key)
+        }
+        if shortcuts.option_click_keep_visible is .Some(flag) {
+            w.field_bool("option_click_keep_visible", flag)
+        }
+        if !shortcuts.bindings.is_empty() {
+            let entries = shortcuts.bindings.entries_cloned()
+            w.field_object("bindings", { w =>
+                for entry in entries {
+                    w.field_str(entry.0, entry.1)
+                }
+            })
+        }
+    }
+}
+
+/// Pretty-prints a compact JSON string with 2-space indentation matching `serde_json::to_string_pretty`.
+pub fn to_json_pretty(compact: str) -> str fails { Error } {
+    try {
+        spaceman.format_json_pretty(compact)?
+    } catch {
+        error => fail Error { message: "failed to encode JSON output: $error" }
+    }
+}

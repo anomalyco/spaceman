@@ -1,0 +1,502 @@
+/// JSON fixture builders and the 15 curated differential replay cases for `parity-replay`.
+namespace spaceman_dev
+
+priv fn replay_list(items: [std.json.Value]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items {
+        out.push(item.clone())
+    }
+    .List { items: move out }
+}
+
+priv fn replay_empty_list() -> std.json.Value {
+    .List { items: std.buf.new<std.json.Value>() }
+}
+
+priv fn replay_str_value(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn replay_app(pid: i64, launched_at: u64) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("pid", std.json.Value.from_i64(pid))
+    builder.push("launched_at", std.json.Value.from_u64(launched_at))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn replay_window_id(pid: i64, wid: u64, launched_at: u64) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("app", replay_app(pid, launched_at))
+    builder.push("window_id", std.json.Value.from_u64(wid))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn replay_rect(x: i64, y: i64, width: i64, height: i64) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("x", std.json.Value.from_i64(x))
+    builder.push("y", std.json.Value.from_i64(y))
+    builder.push("width", std.json.Value.from_i64(width))
+    builder.push("height", std.json.Value.from_i64(height))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn replay_observed_window(
+    pid: i64,
+    wid: u64,
+    launched_at: u64,
+    frame: std.json.Value,
+) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("id", replay_window_id(pid, wid, launched_at))
+    builder.push("frame", frame)
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn replay_complete_app(
+    pid: i64,
+    bundle: str,
+    focused: std.json.Value,
+    windows: [std.json.Value],
+    launched_at: u64,
+) -> std.json.Value {
+    let app_meta = std.json.object()
+    app_meta.push("id", replay_app(pid, launched_at))
+    app_meta.push("bundle_id", replay_str_value(bundle))
+    let builder = std.json.object()
+    builder.push("status", replay_str_value("complete"))
+    builder.push("app", std.json.ObjectBuilder.finish(move app_meta))
+    builder.push("focused", focused)
+    builder.push("windows", replay_list(windows))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn replay_unavailable_app(pid: i64, launched_at: u64, error: str) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("status", replay_str_value("unavailable"))
+    builder.push("app", replay_app(pid, launched_at))
+    builder.push("error", replay_str_value(error))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn replay_terminated_app(pid: i64, launched_at: u64) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("status", replay_str_value("terminated"))
+    builder.push("app", replay_app(pid, launched_at))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn replay_observation(
+    cycle: u64,
+    mouse: MouseButton,
+    applications: [std.json.Value],
+) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("cycle", std.json.Value.from_u64(cycle))
+    builder.push("mouse_down", .Bool { value: mouse is .Down })
+    builder.push("applications", replay_list(applications))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn replay_settings_with_output(output: std.json.Value) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("output", output)
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn replay_settings_with_tolerance(output: std.json.Value, tolerance: i64) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("output", output)
+    builder.push("frame_tolerance", std.json.Value.from_i64(tolerance))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn replay_fixture_payload(
+    settings: std.json.Value,
+    observations: [std.json.Value],
+) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("settings", settings)
+    builder.push("observations", replay_list(observations))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn replay_bound_slot(slot_id: u64, pid: i64, wid: u64) -> std.json.Value {
+    let binding = std.json.object()
+    binding.push("state", replay_str_value("bound"))
+    binding.push("app", replay_app(pid, 1000))
+    binding.push("window_id", std.json.Value.from_u64(wid))
+    let slot = std.json.object()
+    slot.push("id", std.json.Value.from_u64(slot_id))
+    slot.push("binding", std.json.ObjectBuilder.finish(move binding))
+    std.json.ObjectBuilder.finish(move slot)
+}
+
+priv fn replay_continuity_entry(pid: i64, previous_focused: std.json.Value) -> std.json.Value {
+    let state = std.json.object()
+    state.push("previous_focused", previous_focused)
+    replay_list([replay_app(pid, 1000), std.json.ObjectBuilder.finish(move state)])
+}
+
+priv fn replay_observations_from_file(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return Vec.new<std.json.Value>() }
+    let .Ok(parsed) = try std.json.Value.parse_bytes(bytes.view_of()) else { return Vec.new<std.json.Value>() }
+    let .Ok(.List { items }) = try parsed.get("observations") else { return Vec.new<std.json.Value>() }
+    let out = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+priv fn replay_build_cases() -> Vec<ReplayCase> {
+    let full = replay_rect(0, 0, 1440, 900)
+    let ghostty = REPLAY_GHOSTTY_BUNDLE
+    let safari = REPLAY_SAFARI_BUNDLE
+    let cases = Vec.with_capacity<ReplayCase>(15)
+
+    // 1. Empty observations
+    cases.push(ReplayCase {
+        name: "empty",
+        order: .Exact,
+        payload: replay_fixture_payload(replay_settings_with_output(full), []),
+        expected: .Succeed,
+    })
+
+    // 2. Multi-window out-of-order insertion + odd inner gap + asymmetric outer padding
+    let spacing_odd = std.json.object()
+    spacing_odd.push("inner", std.json.Value.from_i64(11))
+    spacing_odd.push("top", std.json.Value.from_i64(10))
+    spacing_odd.push("bottom", std.json.Value.from_i64(20))
+    spacing_odd.push("left", std.json.Value.from_i64(15))
+    spacing_odd.push("right", std.json.Value.from_i64(25))
+    spacing_odd.push("single_window_max_width", std.json.Value.from_i64(900))
+    spacing_odd.push("single_window_max_height", std.json.Value.from_i64(600))
+    let settings_odd = std.json.object()
+    settings_odd.push("output", replay_rect(-1440, 25, 1440, 875))
+    settings_odd.push("spacing", std.json.ObjectBuilder.finish(move spacing_odd))
+    cases.push(ReplayCase {
+        name: "spacing_odd_gap_and_order",
+        order: .Exact,
+        payload: replay_fixture_payload(std.json.ObjectBuilder.finish(move settings_odd), [
+            replay_observation(1, .Up, [
+                replay_complete_app(10, safari, replay_window_id(10, 30, 1000), [
+                    replay_observed_window(10, 30, 1000, full),
+                ], 1000),
+            ]),
+            replay_observation(2, .Up, [
+                replay_complete_app(10, safari, replay_window_id(10, 10, 1000), [
+                    replay_observed_window(10, 30, 1000, full),
+                    replay_observed_window(10, 50, 1000, full),
+                    replay_observed_window(10, 10, 1000, full),
+                    replay_observed_window(10, 20, 1000, full),
+                ], 1000),
+            ]),
+        ]),
+        expected: .Succeed,
+    })
+
+    // 3. Outer padding proportional shrink on small display
+    let spacing_shrink = std.json.object()
+    spacing_shrink.push("inner", std.json.Value.from_i64(8))
+    spacing_shrink.push("top", std.json.Value.from_i64(60))
+    spacing_shrink.push("bottom", std.json.Value.from_i64(120))
+    spacing_shrink.push("left", std.json.Value.from_i64(100))
+    spacing_shrink.push("right", std.json.Value.from_i64(100))
+    let settings_shrink = std.json.object()
+    settings_shrink.push("output", replay_rect(0, 0, 360, 260))
+    settings_shrink.push("spacing", std.json.ObjectBuilder.finish(move spacing_shrink))
+    cases.push(ReplayCase {
+        name: "spacing_proportional_shrink",
+        order: .Exact,
+        payload: replay_fixture_payload(std.json.ObjectBuilder.finish(move settings_shrink), [
+            replay_observation(1, .Up, [
+                replay_complete_app(1, safari, .Null, [
+                    replay_observed_window(1, 1, 1000, replay_rect(0, 0, 100, 100)),
+                    replay_observed_window(1, 2, 1000, replay_rect(100, 0, 100, 100)),
+                ], 1000),
+            ]),
+        ]),
+        expected: .Succeed,
+    })
+
+    // 4. Multi-app continuity sorting, unavailable, and terminated
+    cases.push(ReplayCase {
+        name: "multi_app_unavailable_terminated",
+        order: .Exact,
+        payload: replay_fixture_payload(replay_settings_with_tolerance(full, 2), [
+            replay_observation(1, .Up, [
+                replay_complete_app(99, safari, replay_window_id(99, 1, 1000), [
+                    replay_observed_window(99, 1, 1000, full),
+                ], 1000),
+                replay_complete_app(5, ghostty, replay_window_id(5, 2, 1000), [
+                    replay_observed_window(5, 2, 1000, full),
+                ], 1000),
+                replay_complete_app(5, ghostty, replay_window_id(5, 3, 500), [
+                    replay_observed_window(5, 3, 500, full),
+                ], 500),
+            ]),
+            replay_observation(2, .Up, [
+                replay_unavailable_app(5, 1000, "timeout"),
+                replay_terminated_app(99, 1000),
+            ]),
+            replay_observation(3, .Up, [
+                replay_complete_app(5, ghostty, .Null, [
+                    replay_observed_window(5, 2, 1000, replay_rect(0, 0, 720, 900)),
+                ], 1000),
+            ]),
+        ]),
+        expected: .Succeed,
+    })
+
+    // 5. Mouse-down deferral resets settling, then Ghostty ambiguous resolves & expires
+    cases.push(ReplayCase {
+        name: "ghostty_ambiguous_settle_reset_and_expire",
+        order: .SortInitialUnresolved,
+        payload: replay_fixture_payload(replay_settings_with_tolerance(full, 2), [
+            replay_observation(1, .Up, [
+                replay_complete_app(42, ghostty, replay_window_id(42, 1, 1000), [
+                    replay_observed_window(42, 1, 1000, full),
+                ], 1000),
+            ]),
+            replay_observation(2, .Up, [
+                replay_complete_app(42, ghostty, replay_window_id(42, 2, 1000), [
+                    replay_observed_window(42, 3, 1000, replay_rect(100, 100, 500, 500)),
+                    replay_observed_window(42, 2, 1000, full),
+                ], 1000),
+            ]),
+            replay_observation(4, .Down, [
+                replay_complete_app(42, ghostty, replay_window_id(42, 2, 1000), [
+                    replay_observed_window(42, 2, 1000, full),
+                ], 1000),
+            ]),
+            replay_observation(6, .Up, [
+                replay_unavailable_app(42, 1000, "busy"),
+            ]),
+            replay_observation(8, .Up, [
+                replay_complete_app(42, ghostty, .Null, [
+                    replay_observed_window(42, 3, 1000, replay_rect(100, 100, 500, 500)),
+                    replay_observed_window(42, 2, 1000, full),
+                ], 1000),
+            ]),
+            replay_observation(9, .Up, [
+                replay_complete_app(42, ghostty, .Null, [
+                    replay_observed_window(42, 3, 1000, replay_rect(100, 100, 500, 500)),
+                    replay_observed_window(42, 2, 1000, full),
+                ], 1000),
+            ]),
+        ]),
+        expected: .Succeed,
+    })
+
+    // 6. Ghostty ambiguous resolves to single focused matching candidate
+    cases.push(ReplayCase {
+        name: "ghostty_ambiguous_resolves",
+        order: .SortInitialUnresolved,
+        payload: replay_fixture_payload(replay_settings_with_tolerance(full, 2), [
+            replay_observation(1, .Up, [
+                replay_complete_app(42, ghostty, replay_window_id(42, 1, 1000), [
+                    replay_observed_window(42, 1, 1000, full),
+                ], 1000),
+            ]),
+            replay_observation(2, .Up, [
+                replay_complete_app(42, ghostty, .Null, [
+                    replay_observed_window(42, 2, 1000, full),
+                    replay_observed_window(42, 3, 1000, replay_rect(50, 50, 400, 400)),
+                ], 1000),
+            ]),
+            replay_observation(3, .Up, [
+                replay_complete_app(42, ghostty, replay_window_id(42, 2, 1000), [
+                    replay_observed_window(42, 2, 1000, replay_rect(1, -1, 1441, 899)),
+                ], 1000),
+            ]),
+        ]),
+        expected: .Succeed,
+    })
+
+    // 7. Non-Ghostty native tab replaces cleanly when unambiguous, does NOT settle when ambiguous
+    cases.push(ReplayCase {
+        name: "safari_tab_replace_and_no_settle",
+        order: .Exact,
+        payload: replay_fixture_payload(replay_settings_with_tolerance(full, 2), [
+            replay_observation(1, .Up, [
+                replay_complete_app(7, safari, replay_window_id(7, 10, 1000), [
+                    replay_observed_window(7, 10, 1000, replay_rect(0, 0, 1000, 700)),
+                ], 1000),
+            ]),
+            replay_observation(2, .Up, [
+                replay_complete_app(7, safari, .Null, [
+                    replay_observed_window(7, 11, 1000, replay_rect(2, 0, 998, 702)),
+                ], 1000),
+            ]),
+            replay_observation(3, .Up, [
+                replay_complete_app(7, safari, replay_window_id(7, 11, 1000), [
+                    replay_observed_window(7, 12, 1000, full),
+                ], 1000),
+            ]),
+            replay_observation(4, .Up, [
+                replay_complete_app(7, safari, replay_window_id(7, 20, 1000), [
+                    replay_observed_window(7, 21, 1000, full),
+                    replay_observed_window(7, 20, 1000, full),
+                ], 1000),
+            ]),
+        ]),
+        expected: .Succeed,
+    })
+
+    // 8. Seeded initial model + evidence (including unresolved slot & previous_frames)
+    let unresolved_binding = std.json.object()
+    unresolved_binding.push("state", replay_str_value("unresolved"))
+    unresolved_binding.push("previous", replay_window_id(9, 1, 1000))
+    unresolved_binding.push("candidates", replay_list([replay_window_id(9, 2, 1000)]))
+    unresolved_binding.push("since", std.json.Value.from_u64(1))
+    let slot8 = std.json.object()
+    slot8.push("id", std.json.Value.from_u64(8))
+    slot8.push("binding", std.json.ObjectBuilder.finish(move unresolved_binding))
+
+    let seeded_workspace = std.json.object()
+    seeded_workspace.push("slots", replay_list([
+        replay_bound_slot(5, 3, 10),
+        std.json.ObjectBuilder.finish(move slot8),
+    ]))
+    let seeded_model = std.json.object()
+    seeded_model.push("workspace", std.json.ObjectBuilder.finish(move seeded_workspace))
+    seeded_model.push("continuity", replay_list([
+        replay_continuity_entry(3, replay_window_id(3, 10, 1000)),
+        replay_continuity_entry(9, .Null),
+    ]))
+    seeded_model.push("next_slot_id", std.json.Value.from_u64(9))
+
+    let seeded_evidence = std.json.object()
+    seeded_evidence.push("previous_placements", replay_list([
+        replay_list([std.json.Value.from_u64(5), replay_rect(0, 0, 720, 900)]),
+        replay_list([std.json.Value.from_u64(8), replay_rect(720, 0, 720, 900)]),
+    ]))
+    seeded_evidence.push("previous_frames", replay_list([
+        replay_list([std.json.Value.from_u64(5), replay_rect(0, 0, 600, 800)]),
+    ]))
+
+    let seeded_settings = std.json.object()
+    seeded_settings.push("output", full)
+    seeded_settings.push("frame_tolerance", std.json.Value.from_i64(0))
+    seeded_settings.push("layout", replay_str_value("columns"))
+
+    let seeded_payload = std.json.object()
+    seeded_payload.push("model", std.json.ObjectBuilder.finish(move seeded_model))
+    seeded_payload.push("evidence", std.json.ObjectBuilder.finish(move seeded_evidence))
+    seeded_payload.push("settings", std.json.ObjectBuilder.finish(move seeded_settings))
+    seeded_payload.push("observations", replay_list([
+        replay_observation(2, .Up, [
+            replay_complete_app(3, safari, replay_window_id(3, 11, 1000), [
+                replay_observed_window(3, 11, 1000, replay_rect(0, 0, 600, 800)),
+            ], 1000),
+            replay_terminated_app(9, 1000),
+        ]),
+    ]))
+    cases.push(ReplayCase {
+        name: "seeded_model_and_evidence",
+        order: .Exact,
+        payload: std.json.ObjectBuilder.finish(move seeded_payload),
+        expected: .Succeed,
+    })
+
+    // 9. Privacy: title/document present in fixture input must never appear in output
+    let secret_win = std.json.object()
+    secret_win.push("id", replay_window_id(1, 1, 1000))
+    secret_win.push("frame", full)
+    secret_win.push("title", replay_str_value("TOP_SECRET_TITLE"))
+    secret_win.push("document", replay_str_value("file:///secret/doc.txt"))
+    cases.push(ReplayCase {
+        name: "privacy_strips_title_and_document",
+        order: .Exact,
+        payload: replay_fixture_payload(replay_settings_with_output(full), [
+            replay_observation(1, .Up, [
+                replay_complete_app(1, safari, replay_window_id(1, 1, 1000), [
+                    std.json.ObjectBuilder.finish(move secret_win),
+                ], 1000),
+            ]),
+        ]),
+        expected: .Succeed,
+    })
+
+    // 10-15. Error cases (both must exit non-zero with matching exit code)
+    cases.push(ReplayCase {
+        name: "err_zero_width",
+        order: .Exact,
+        payload: replay_fixture_payload(
+            replay_settings_with_output(replay_rect(0, 0, 0, 900)),
+            [],
+        ),
+        expected: .Fail,
+    })
+    cases.push(ReplayCase {
+        name: "err_negative_tolerance",
+        order: .Exact,
+        payload: replay_fixture_payload(replay_settings_with_tolerance(full, -1), []),
+        expected: .Fail,
+    })
+    let spacing_unknown = std.json.object()
+    spacing_unknown.push("outer", std.json.Value.from_i64(8))
+    let settings_unknown = std.json.object()
+    settings_unknown.push("output", full)
+    settings_unknown.push("spacing", std.json.ObjectBuilder.finish(move spacing_unknown))
+    cases.push(ReplayCase {
+        name: "err_unknown_spacing_field",
+        order: .Exact,
+        payload: replay_fixture_payload(std.json.ObjectBuilder.finish(move settings_unknown), []),
+        expected: .Fail,
+    })
+    cases.push(ReplayCase {
+        name: "err_duplicate_slot",
+        order: .Exact,
+        payload: replay_model_error_payload(
+            full,
+            [replay_bound_slot(1, 1, 1), replay_bound_slot(1, 1, 2)],
+            [],
+            2,
+        ),
+        expected: .Fail,
+    })
+    cases.push(ReplayCase {
+        name: "err_duplicate_map_key",
+        order: .Exact,
+        payload: replay_model_error_payload(
+            full,
+            [],
+            [replay_continuity_entry(1, .Null), replay_continuity_entry(1, .Null)],
+            1,
+        ),
+        expected: .Fail,
+    })
+    cases.push(ReplayCase {
+        name: "err_next_slot_id",
+        order: .Exact,
+        payload: replay_model_error_payload(
+            full,
+            [replay_bound_slot(4, 1, 1)],
+            [],
+            4,
+        ),
+        expected: .Fail,
+    })
+
+    cases
+}
+
+priv fn replay_model_error_payload(
+    output: std.json.Value,
+    slots: [std.json.Value],
+    continuity: [std.json.Value],
+    next_slot_id: u64,
+) -> std.json.Value {
+    let workspace = std.json.object()
+    workspace.push("slots", replay_list(slots))
+    let model = std.json.object()
+    model.push("workspace", std.json.ObjectBuilder.finish(move workspace))
+    model.push("continuity", replay_list(continuity))
+    model.push("next_slot_id", std.json.Value.from_u64(next_slot_id))
+    let payload = std.json.object()
+    payload.push("model", std.json.ObjectBuilder.finish(move model))
+    payload.push("settings", replay_settings_with_output(output))
+    payload.push("observations", replay_empty_list())
+    std.json.ObjectBuilder.finish(move payload)
+}

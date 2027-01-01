@@ -95,7 +95,7 @@ priv fn SettingKey.to_str(key: SettingKey) -> str {
 }
 
 /// What the file asks for, every unset key at its default, as text and as JSON.
-priv fn SettingKey.read(key: SettingKey, doc: ConfigDocument) -> (str, JsonScalar) {
+priv fn SettingKey.read(key: SettingKey, doc: spaceman.config.Document) -> (str, JsonScalar) {
     let settings = doc.settings
     match key {
         .Hud => {
@@ -166,7 +166,7 @@ priv fn SettingKey.read(key: SettingKey, doc: ConfigDocument) -> (str, JsonScala
 }
 
 /// Whether the file sets this key at all.
-priv fn SettingKey.is_set(key: SettingKey, settings: SettingsDocument) -> bool {
+priv fn SettingKey.is_set(key: SettingKey, settings: spaceman.config.SettingsDocument) -> bool {
     match key {
         .Hud => settings.hud.is_some()
         .HudStyle => settings.hud_style.is_some()
@@ -188,7 +188,7 @@ priv fn SettingKey.is_set(key: SettingKey, settings: SettingsDocument) -> bool {
 }
 
 /// Removes the key from the file, back to its default.
-priv fn SettingKey.clear(key: SettingKey, mut settings: SettingsDocument) {
+priv fn SettingKey.clear(key: SettingKey, mut settings: spaceman.config.SettingsDocument) {
     match key {
         .Hud => settings.hud = .None
         .HudStyle => settings.hud_style = .None
@@ -243,7 +243,7 @@ pub fn ConfigKey.to_str(key: ConfigKey) -> str {
     }
 }
 
-priv fn ConfigKey.read(key: ConfigKey, doc: ConfigDocument) -> (str, JsonScalar) {
+priv fn ConfigKey.read(key: ConfigKey, doc: spaceman.config.Document) -> (str, JsonScalar) {
     match key {
         .Setting(setting) => setting.read(doc)
         .Lab(feature) => {
@@ -471,10 +471,10 @@ priv fn run_config_show(
         fail Error { message: "unexpected argument: ${positional[0]}" }
     }
     let path = resolve_config_path(path_override)?
-    let (doc, exists) = ConfigDocument.load_at(path)?
+    let (doc, exists) = load_config_document_at(path)?
     if format == .Json {
-        let settings = doc.effective_settings()
-        let rules = doc.rule_views()
+        let settings = EffectiveSettings.from_document(doc)
+        let rules = rule_views_from_document(doc)
         let active_labs: Option<spaceman.config.LabsDocument> = match doc.labs {
             .Some(labs) => labs.active()
             .None => .None
@@ -497,17 +497,17 @@ priv fn run_config_show(
             })
             w.field_array("workspaces", { w =>
                 for workspace in doc.workspaces {
-                    workspace.write_json(mut w)
+                    write_workspace_json(mut w, workspace)
                 }
             })
             if doc.shortcuts is .Some(shortcuts) {
                 w.key("shortcuts")
-                shortcuts.write_json(mut w)
+                write_shortcuts_json(mut w, shortcuts)
             }
         }
         to_json_pretty(w.finish())?
     } else {
-        let rendered = doc.render_effective_toml()?
+        let rendered = render_effective_config_toml(doc)?
         std.text.trim_end(rendered)
     }
 }
@@ -522,7 +522,7 @@ priv fn run_config_get(
     }
     let key = ConfigKey.parse(positional[0])?
     let path = resolve_config_path(path_override)?
-    let (doc, _) = ConfigDocument.load_at(path)?
+    let (doc, _) = load_config_document_at(path)?
     let (text, value) = key.read(doc)
     if format == .Json {
         format_setting_json(.None, key.to_str(), value)?
@@ -532,7 +532,7 @@ priv fn run_config_get(
 }
 
 priv fn apply_setting_value(
-    mut doc: ConfigDocument,
+    mut doc: spaceman.config.Document,
     key_name: str,
     parsed_value: SettingValue,
 ) -> (str, JsonScalar) fails { Error } {
@@ -614,11 +614,19 @@ priv fn apply_setting_value(
             ("set float_new_windows = $shown", .Bool(parsed))
         }
         .Outer(parsed) => {
-            let value = doc.settings.set_outer(parsed)?
+            let value = try {
+                doc.settings.set_outer(parsed)?
+            } catch {
+                error => fail Error { message: error.to_str() }
+            }
             ("set $key_name = $value", .Int(value.to_i64()))
         }
         .Spacing { key: spacing_key, value: parsed } => {
-            let value = doc.settings.set_spacing(spacing_key, parsed)?
+            let value = try {
+                doc.settings.set_spacing(spacing_key, parsed)?
+            } catch {
+                error => fail Error { message: error.to_str() }
+            }
             ("set $key_name = $value", .Int(value.to_i64()))
         }
         .Lab { feature, on } => {
@@ -653,7 +661,7 @@ priv fn apply_config_set_at(
     key_name: str,
     parsed_value: SettingValue,
 ) -> str needs { std.sys.Fs } fails { Error } {
-    let (text, value) = ConfigDocument.edit_locked(path, { mut doc: ConfigDocument =>
+    let (text, value) = edit_config_document_locked(path, { mut doc: spaceman.config.Document =>
         let change: EditChange = .Changed
         match try apply_setting_value(mut doc, key_name, parsed_value) {
             .Ok(output) => .Ok((output, change))
@@ -689,7 +697,7 @@ priv fn run_config_reset(
     let key_name = key.to_str()
     let path = resolve_config_path(path_override)?
 
-    let (text, value) = ConfigDocument.edit_locked(path, { mut doc: ConfigDocument =>
+    let (text, value) = edit_config_document_locked(path, { mut doc: spaceman.config.Document =>
         let changed = match key {
             .Setting(setting) if setting == .TrackpadSwipeFingers => {
                 let had_setting = doc.settings.trackpad_swipe_fingers.is_some()
@@ -797,7 +805,7 @@ priv fn run_config_check(
         }
         true
     } else {
-        let (_, found) = ConfigDocument.load_at(path)?
+        let (_, found) = load_config_document_at(path)?
         found
     }
 

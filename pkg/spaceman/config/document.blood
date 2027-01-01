@@ -1,0 +1,902 @@
+/// Sparse `config.toml` document model and strict TOML decoders shared by `Config.parse` and
+/// the `spaceman` CLI so both enforce one schema and identical unknown-field errors.
+namespace spaceman.config
+
+/// Sparse `config.toml` document as written on disk.
+@derive(Eq, Show)
+pub struct Document {
+    pub version: u32 = 1
+    pub settings: SettingsDocument
+    /// `[labs]`: the Lab switches, edited by `spaceman config set|reset labs.<key>`.
+    pub labs: Option<LabsDocument> = .None
+    pub rules: Vec<RuleDocument> = []
+    pub workspaces: Vec<WorkspaceDocument> = []
+    /// `[shortcuts]`, carried through untouched by CLI edits.
+    pub shortcuts: Option<ShortcutsDocument> = .None
+}
+
+/// Returns the default version-1 empty configuration document.
+pub fn Document.default() -> Document {
+    Document {
+        settings: SettingsDocument.default()
+    }
+}
+
+impl std.Default for Document {
+    fn default() -> Document {
+        Document.default()
+    }
+}
+
+/// Sparse `[shortcuts]` table preserving only explicitly written keys.
+@derive(Eq, Show)
+pub struct ShortcutsDocument {
+    pub defaults: Option<bool> = .None
+    pub modifier: Option<str> = .None
+    pub option_key: Option<str> = .None
+    pub option_click_keep_visible: Option<bool> = .None
+    pub bindings: std.BTreeMap<str, str>
+}
+
+/// Returns an empty `ShortcutsDocument`.
+pub fn ShortcutsDocument.default() -> ShortcutsDocument {
+    ShortcutsDocument {
+        bindings: std.BTreeMap.new()
+    }
+}
+
+impl std.Default for ShortcutsDocument {
+    fn default() -> ShortcutsDocument {
+        ShortcutsDocument.default()
+    }
+}
+
+/// Whether any scalar key under `[shortcuts]` (outside `bindings`) is set.
+pub fn ShortcutsDocument.has_scalars(shortcuts: ShortcutsDocument) -> bool {
+    shortcuts.defaults.is_some()
+        || shortcuts.modifier.is_some()
+        || shortcuts.option_key.is_some()
+        || shortcuts.option_click_keep_visible.is_some()
+}
+
+/// Sparse `[settings.gaps]` table, read wide so out-of-range values get a clear message.
+/// Intentionally not `Copy`: six `Option<i64>` fields exceed 64 bytes.
+@derive(Eq, Show)
+pub struct GapsDocument {
+    pub inner: Option<i64> = .None
+    pub outer: Option<i64> = .None
+    pub top: Option<i64> = .None
+    pub bottom: Option<i64> = .None
+    pub left: Option<i64> = .None
+    pub right: Option<i64> = .None
+}
+
+impl std.Default for GapsDocument {
+    fn default() -> GapsDocument {
+        GapsDocument {}
+    }
+}
+
+/// Whether every gap key is unset.
+pub fn GapsDocument.is_empty(gaps: GapsDocument) -> bool {
+    gaps.inner.is_none()
+        && gaps.outer.is_none()
+        && gaps.top.is_none()
+        && gaps.bottom.is_none()
+        && gaps.left.is_none()
+        && gaps.right.is_none()
+}
+
+/// Sparse `[settings]` table as written: only the keys the file sets.
+@derive(Eq, Show)
+pub struct SettingsDocument {
+    pub hud: Option<bool> = .None
+    pub hud_style: Option<spaceman.HudStyle> = .None
+    pub hud_position: Option<spaceman.HudPosition> = .None
+    pub layout: Option<spaceman.LayoutMode> = .None
+    pub update_channel: Option<spaceman.UpdateChannel> = .None
+    pub mouse_follows_focus: Option<spaceman.MouseFollowsFocus> = .None
+    pub trackpad_swipe: Option<bool> = .None
+    pub trackpad_swipe_fingers: Option<i64> = .None
+    pub trackpad_swipe_threshold: Option<i64> = .None
+    pub trackpad_swipe_suppress_scroll: Option<bool> = .None
+    pub menu_bar_icon: Option<spaceman.MenuBarIcon> = .None
+    pub pause_on_builtin_display: Option<bool> = .None
+    pub per_display_workspaces: Option<bool> = .None
+    pub float_new_windows: Option<bool> = .None
+    pub single_window_max_width: Option<i64> = .None
+    pub single_window_max_height: Option<i64> = .None
+    pub workspace_order: Option<Vec<spaceman.WorkspaceId>> = .None
+    pub gaps: GapsDocument = GapsDocument {}
+    /// `[settings.displays.<selector>.gaps]`, preserving non-empty per-display overrides.
+    pub displays: std.BTreeMap<str, GapsDocument>
+}
+
+/// Returns an empty `[settings]` document.
+pub fn SettingsDocument.default() -> SettingsDocument {
+    SettingsDocument {
+        displays: std.BTreeMap.new()
+    }
+}
+
+impl std.Default for SettingsDocument {
+    fn default() -> SettingsDocument {
+        SettingsDocument.default()
+    }
+}
+
+/// Whether any direct key under `[settings]` (outside `gaps` and `displays`) is set.
+pub fn SettingsDocument.has_direct_fields(settings: SettingsDocument) -> bool {
+    settings.hud.is_some()
+        || settings.hud_style.is_some()
+        || settings.hud_position.is_some()
+        || settings.layout.is_some()
+        || settings.update_channel.is_some()
+        || settings.mouse_follows_focus.is_some()
+        || settings.trackpad_swipe.is_some()
+        || settings.trackpad_swipe_fingers.is_some()
+        || settings.trackpad_swipe_threshold.is_some()
+        || settings.trackpad_swipe_suppress_scroll.is_some()
+        || settings.menu_bar_icon.is_some()
+        || settings.pause_on_builtin_display.is_some()
+        || settings.per_display_workspaces.is_some()
+        || settings.float_new_windows.is_some()
+        || settings.single_window_max_width.is_some()
+        || settings.single_window_max_height.is_some()
+        || settings.workspace_order.is_some()
+}
+
+/// Whether every setting and gap key is unset.
+pub fn SettingsDocument.is_empty(settings: SettingsDocument) -> bool {
+    !settings.has_direct_fields() && settings.gaps.is_empty() && settings.displays.is_empty()
+}
+
+priv fn SettingsDocument.spacing_raw(
+    settings: SettingsDocument,
+    key: spaceman.Spacing.Key,
+) -> Option<i64> {
+    match key {
+        .Inner => settings.gaps.inner
+        .Top => settings.gaps.top
+        .Bottom => settings.gaps.bottom
+        .Left => settings.gaps.left
+        .Right => settings.gaps.right
+        .SingleWindowMaxWidth => settings.single_window_max_width
+        .SingleWindowMaxHeight => settings.single_window_max_height
+    }
+}
+
+priv fn SettingsDocument.write_spacing_slot(
+    mut settings: SettingsDocument,
+    key: spaceman.Spacing.Key,
+    value: Option<i64>,
+) {
+    match key {
+        .Inner => settings.gaps.inner = value
+        .Top => settings.gaps.top = value
+        .Bottom => settings.gaps.bottom = value
+        .Left => settings.gaps.left = value
+        .Right => settings.gaps.right = value
+        .SingleWindowMaxWidth => settings.single_window_max_width = value
+        .SingleWindowMaxHeight => settings.single_window_max_height = value
+    }
+}
+
+priv fn SettingsDocument.outer(settings: SettingsDocument) -> Option<i32> {
+    let .Some(value) = settings.gaps.outer else { return .None }
+    (try spaceman.Spacing.check_outer(value)).ok()
+}
+
+/// `gaps.outer` as the file sets it, whatever the edges are.
+pub fn SettingsDocument.effective_outer(settings: SettingsDocument) -> i32 {
+    settings.outer() ?? 0
+}
+
+/// Sets `gaps.outer` after checking its range; `0` removes it. Edges keep their own keys.
+pub fn SettingsDocument.set_outer(mut settings: SettingsDocument, value: i64) -> i32 fails { Error } {
+    let checked = try {
+        spaceman.Spacing.check_outer(value)?
+    } catch {
+        error => fail Error { kind: .Invalid, message: "$error" }
+    }
+    settings.gaps.outer = if checked != 0 { .Some(checked.to_i64()) } else { .None }
+    checked
+}
+
+/// The spacing the file asks for, every unset key at its fallback.
+pub fn SettingsDocument.effective_spacing(settings: SettingsDocument) -> spaceman.Spacing {
+    let spacing = spaceman.Spacing.none()
+    let outer = settings.outer()
+    for key in spaceman.SPACING_KEYS {
+        let value = match settings.spacing_raw(key) {
+            .Some(raw) => {
+                if raw >= std.i32.MIN.to_i64() && raw <= std.i32.MAX.to_i64() {
+                    raw.to_i32()
+                } else {
+                    0
+                }
+            }
+            .None => key.fallback(outer)
+        }
+        key.set(mut spacing, value)
+    }
+    spacing
+}
+
+/// Whether the file sets this spacing key explicitly.
+pub fn SettingsDocument.has_spacing(
+    settings: SettingsDocument,
+    key: spaceman.Spacing.Key,
+) -> bool {
+    settings.spacing_raw(key).is_some()
+}
+
+/// Removes one spacing key from the file so it falls back to its default (or `gaps.outer`).
+pub fn SettingsDocument.clear_spacing(
+    mut settings: SettingsDocument,
+    key: spaceman.Spacing.Key,
+) {
+    settings.write_spacing_slot(key, .None)
+}
+
+/// Sets one spacing key after checking its range, or removes it when its value needs no key.
+pub fn SettingsDocument.set_spacing(
+    mut settings: SettingsDocument,
+    key: spaceman.Spacing.Key,
+    value: i64,
+) -> i32 fails { Error } {
+    let checked = try {
+        key.check(value)?
+    } catch {
+        error => fail Error { kind: .Invalid, message: "$error" }
+    }
+    let written = key.is_written(checked, settings.outer())
+    let stored: Option<i64> = if written { .Some(checked.to_i64()) } else { .None }
+    settings.write_spacing_slot(key, stored)
+    checked
+}
+
+/// Effective `hud` setting (`true` while unset).
+pub fn SettingsDocument.effective_hud(settings: SettingsDocument) -> bool {
+    settings.hud ?? true
+}
+
+/// Effective `hud_style` setting (`icons` while unset).
+pub fn SettingsDocument.effective_hud_style(settings: SettingsDocument) -> spaceman.HudStyle {
+    settings.hud_style ?? spaceman.HudStyle.default()
+}
+
+/// Effective `hud_position` setting (`bottom` while unset).
+pub fn SettingsDocument.effective_hud_position(settings: SettingsDocument) -> spaceman.HudPosition {
+    settings.hud_position ?? spaceman.HudPosition.default()
+}
+
+/// Effective `layout` setting (`dwindle` while unset).
+pub fn SettingsDocument.effective_layout(settings: SettingsDocument) -> spaceman.LayoutMode {
+    settings.layout ?? spaceman.LayoutMode.default()
+}
+
+/// Effective `update_channel` setting (`stable` while unset).
+pub fn SettingsDocument.effective_update_channel(settings: SettingsDocument) -> spaceman.UpdateChannel {
+    settings.update_channel ?? spaceman.UpdateChannel.default()
+}
+
+/// Effective `mouse_follows_focus` setting (`off` while unset).
+pub fn SettingsDocument.effective_mouse_follows_focus(
+    settings: SettingsDocument,
+) -> spaceman.MouseFollowsFocus {
+    settings.mouse_follows_focus ?? spaceman.MouseFollowsFocus.default()
+}
+
+/// Effective `trackpad_swipe` setting (`true` while unset).
+pub fn SettingsDocument.effective_trackpad_swipe(settings: SettingsDocument) -> bool {
+    settings.trackpad_swipe ?? true
+}
+
+/// Effective `trackpad_swipe_threshold` percentage (`15` while unset).
+pub fn SettingsDocument.effective_trackpad_swipe_threshold(settings: SettingsDocument) -> u8 {
+    if settings.trackpad_swipe_threshold is .Some(value) {
+        if (try spaceman.Swipe.Threshold.check(value)) is .Ok(threshold) {
+            return threshold.percent()
+        }
+    }
+    spaceman.Swipe.Threshold.default().percent()
+}
+
+/// Effective `trackpad_swipe_suppress_scroll` setting (`true` while unset).
+pub fn SettingsDocument.effective_trackpad_swipe_suppress_scroll(
+    settings: SettingsDocument,
+) -> bool {
+    settings.trackpad_swipe_suppress_scroll ?? true
+}
+
+/// Effective `menu_bar_icon` setting (`full` while unset).
+pub fn SettingsDocument.effective_menu_bar_icon(settings: SettingsDocument) -> spaceman.MenuBarIcon {
+    settings.menu_bar_icon ?? spaceman.MenuBarIcon.default()
+}
+
+/// Effective `pause_on_builtin_display` setting (`false` while unset).
+pub fn SettingsDocument.effective_pause_on_builtin_display(settings: SettingsDocument) -> bool {
+    settings.pause_on_builtin_display ?? false
+}
+
+/// Effective `per_display_workspaces` setting (`false` while unset).
+pub fn SettingsDocument.effective_per_display_workspaces(settings: SettingsDocument) -> bool {
+    settings.per_display_workspaces ?? false
+}
+
+/// Effective `float_new_windows` setting (`false` while unset).
+pub fn SettingsDocument.effective_float_new_windows(settings: SettingsDocument) -> bool {
+    settings.float_new_windows ?? false
+}
+
+/// One `[[rules]]` entry as written in `config.toml`.
+@derive(Eq, Show)
+pub struct RuleDocument {
+    pub bundle_id: Option<str> = .None
+    pub title: Option<str> = .None
+    pub title_contains: Option<str> = .None
+    pub action: str
+    pub workspace: Option<spaceman.WorkspaceId> = .None
+    /// Which of the app's new windows a route takes, as the file writes it.
+    pub windows: Option<spaceman.RouteWindows> = .None
+}
+
+/// One `[[workspaces]]` entry as written in `config.toml`.
+@derive(Eq, Show)
+pub struct WorkspaceDocument {
+    pub workspace: spaceman.WorkspaceId
+    pub monitor: Option<str> = .None
+    pub launch: Option<WorkspaceLaunch> = .None
+}
+
+/// Sets or clears a Lab switch in `[labs]`, creating the table when first edited.
+/// Call `prune_labs` afterward to drop an emptied `[labs]` table.
+pub fn Document.set_lab(
+    mut document: Document,
+    feature: spaceman.LabFeature,
+    value: Option<bool>,
+) {
+    let labs = document.labs ?? LabsDocument {}
+    labs.set(feature, value)
+    document.labs = .Some(labs)
+}
+
+/// Drops `[labs]` once it sets no switch, matching an emptied `[settings]` table.
+pub fn Document.prune_labs(mut document: Document) {
+    if document.labs is .Some(labs) {
+        if labs.is_empty() {
+            document.labs = .None
+        }
+    }
+}
+
+/// Effective finger count for workspace swipes: `settings.trackpad_swipe_fingers`, or `4`
+/// when legacy `[labs] four_finger_swipe = true` is set without it, otherwise `3`.
+pub fn Document.effective_trackpad_swipe_fingers(document: Document) -> u8 {
+    if document.settings.trackpad_swipe_fingers is .Some(value) {
+        if (try spaceman.Fingers.check(value)) is .Ok(fingers) {
+            return fingers.count()
+        }
+    }
+    if document.labs is .Some(labs) {
+        if labs.retired("four_finger_swipe") == .Some(true) {
+            return spaceman.Fingers.Four.count()
+        }
+    }
+    spaceman.Fingers.Three.count()
+}
+
+/// Returns the explicitly configured monitor selector string for `workspace`, if any.
+pub fn Document.workspace_monitor(
+    document: Document,
+    workspace: spaceman.WorkspaceId,
+) -> Option<str> {
+    for entry in document.workspaces {
+        if entry.workspace == workspace {
+            return entry.monitor.clone()
+        }
+    }
+    .None
+}
+
+/// Returns the explicitly configured `launch` specification for `workspace`, if any.
+pub fn Document.workspace_launch_spec(
+    document: Document,
+    workspace: spaceman.WorkspaceId,
+) -> Option<WorkspaceLaunch> {
+    for entry in document.workspaces {
+        if entry.workspace == workspace {
+            return entry.launch.clone()
+        }
+    }
+    .None
+}
+
+/// Returns numbered workspaces `1..=10` followed by sorted named workspaces referenced in
+/// `[[workspaces]]` or `[[rules]]`.
+pub fn Document.active_workspaces(document: Document) -> Vec<spaceman.WorkspaceId> {
+    let out = spaceman.WorkspaceId.numbered()
+    let named = std.BTreeSet.new<spaceman.WorkspaceId>()
+    for entry in document.workspaces {
+        if entry.workspace.letter().is_some() {
+            let _ = named.insert(entry.workspace)
+        }
+    }
+    for rule in document.rules {
+        if rule.workspace is .Some(workspace) {
+            if workspace.letter().is_some() {
+                let _ = named.insert(workspace)
+            }
+        }
+    }
+    for workspace in named.to_vec_cloned() {
+        out.push(workspace)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Strict TOML decoding (`deny_unknown_fields`)
+// ---------------------------------------------------------------------------
+
+/// Human-readable TOML value kind name used in config decode error messages.
+priv fn toml_value_kind(value: toml.Value) -> str {
+    match value {
+        .Str(_) => "string"
+        .Int(_) => "integer"
+        .Float(_) => "floating point"
+        .Bool(_) => "boolean"
+        .DateTime => "datetime"
+        .Array(_) => "array"
+        .Table(_) => "table"
+    }
+}
+
+/// Strictly decodes a TOML boolean for `field`.
+priv fn decode_toml_bool(value: toml.Value, field: str) -> bool fails { Error } {
+    match value {
+        .Bool(v) => v
+        _ => {
+            let kind = toml_value_kind(value)
+            fail Error { kind: .Invalid, message: "invalid type for `$field`: expected a boolean, got $kind" }
+        }
+    }
+}
+
+/// Strictly decodes a TOML 64-bit signed integer for `field`.
+priv fn decode_toml_i64(value: toml.Value, field: str) -> i64 fails { Error } {
+    match value {
+        .Int(v) => v
+        _ => {
+            let kind = toml_value_kind(value)
+            fail Error { kind: .Invalid, message: "invalid type for `$field`: expected an integer, got $kind" }
+        }
+    }
+}
+
+/// Strictly decodes a TOML integer in `0..=u32::MAX` for `field`.
+priv fn decode_toml_u32(value: toml.Value, field: str) -> u32 fails { Error } {
+    let raw = decode_toml_i64(value, field)?
+    if raw < 0 || raw > std.u32.MAX.to_i64() {
+        fail Error { kind: .Invalid, message: "invalid value for `$field`: integer $raw out of range for u32" }
+    }
+    raw.to_u32()
+}
+
+/// Strictly decodes a TOML string for `field`.
+priv fn decode_toml_str(value: toml.Value, field: str) -> str fails { Error } {
+    match value {
+        .Str(v) => v.clone()
+        _ => {
+            let kind = toml_value_kind(value)
+            fail Error { kind: .Invalid, message: "invalid type for `$field`: expected a string, got $kind" }
+        }
+    }
+}
+
+/// Strictly decodes a TOML string enum variant for `field` using `parse`.
+priv fn decode_toml_choice<T>(
+    value: toml.Value,
+    field: str,
+    expected: str,
+    parse: str -> Option<T>,
+) -> T fails { Error } {
+    let text = decode_toml_str(value, field)?
+    match parse(text) {
+        .Some(parsed) => parsed
+        .None => fail Error {
+            kind: .Invalid
+            message: "unknown variant `$text` for `$field`, expected $expected"
+        }
+    }
+}
+
+/// Strictly decodes a workspace identifier (`1..=10` integer or `1..=10`/`A..=Z` string).
+priv fn decode_toml_workspace_id(
+    value: toml.Value,
+    field: str,
+) -> spaceman.WorkspaceId fails { Error } {
+    match value {
+        .Int(raw) => {
+            if raw < 0 || raw > std.u8.MAX.to_i64() {
+                fail Error {
+                    kind: .Invalid
+                    message: "workspace must be 1 through 10 or A through Z, got $raw"
+                }
+            }
+            match try spaceman.WorkspaceId.new(raw.to_u8()) {
+                .Ok(id) => id
+                .Err(error) => fail Error { kind: .Invalid, message: error.to_str() }
+            }
+        }
+        .Str(text) => match try spaceman.WorkspaceId.parse(text) {
+            .Ok(id) => id
+            .Err(error) => fail Error { kind: .Invalid, message: error.to_str() }
+        }
+        _ => {
+            let kind = toml_value_kind(value)
+            fail Error {
+                kind: .Invalid
+                message: "invalid type for `$field`: expected a workspace number (1-10) or letter (A-Z), got $kind"
+            }
+        }
+    }
+}
+
+/// Strictly decodes a `gaps` TOML table labeled with `prefix`.
+priv fn GapsDocument.from_toml(value: toml.Value, prefix: str) -> GapsDocument fails { Error } {
+    let .Table(entries) = value else {
+        let kind = toml_value_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for `$prefix`: expected a table, got $kind" }
+    }
+    let gaps = GapsDocument {}
+    for entry in entries {
+        let key = entry.key
+        if key == "inner" {
+            gaps.inner = .Some(decode_toml_i64(entry.value, "$prefix.inner")?)
+        } else if key == "outer" {
+            gaps.outer = .Some(decode_toml_i64(entry.value, "$prefix.outer")?)
+        } else if key == "top" {
+            gaps.top = .Some(decode_toml_i64(entry.value, "$prefix.top")?)
+        } else if key == "bottom" {
+            gaps.bottom = .Some(decode_toml_i64(entry.value, "$prefix.bottom")?)
+        } else if key == "left" {
+            gaps.left = .Some(decode_toml_i64(entry.value, "$prefix.left")?)
+        } else if key == "right" {
+            gaps.right = .Some(decode_toml_i64(entry.value, "$prefix.right")?)
+        } else {
+            fail Error { kind: .Invalid, message: "unknown field `$key`, expected one of `inner`, `outer`, `top`, `bottom`, `left`, `right`" }
+        }
+    }
+    gaps
+}
+
+/// Strictly decodes `[settings.displays]`, retaining only non-empty per-display `gaps` tables
+/// after validating every selector, table type, and field name.
+priv fn decode_toml_display_gaps(
+    value: toml.Value,
+) -> std.BTreeMap<str, GapsDocument> fails { Error } {
+    let .Table(entries) = value else {
+        let kind = toml_value_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for `settings.displays`: expected a table, got $kind" }
+    }
+    let out = std.BTreeMap.new<str, GapsDocument>()
+    for entry in entries {
+        let selector = entry.key
+        if spaceman.trimmed_unicode(selector).is_empty() {
+            fail Error { kind: .Invalid, message: "settings.displays selector cannot be empty" }
+        }
+        let .Table(fields) = entry.value else {
+            let kind = toml_value_kind(entry.value)
+            fail Error {
+                kind: .Invalid
+                message: "invalid type for `settings.displays.$selector`: expected a table, got $kind"
+            }
+        }
+        let gaps = GapsDocument {}
+        for field in fields {
+            let key = field.key
+            if key == "gaps" {
+                gaps = GapsDocument.from_toml(field.value, "settings.displays.$selector.gaps")?
+            } else {
+                fail Error { kind: .Invalid, message: "unknown field `$key`, expected `gaps`" }
+            }
+        }
+        if !gaps.is_empty() {
+            out.insert(selector.clone(), move gaps)
+        }
+    }
+    out
+}
+
+/// Strictly decodes a `[settings]` TOML table.
+priv fn SettingsDocument.from_toml(value: toml.Value) -> SettingsDocument fails { Error } {
+    let .Table(entries) = value else {
+        let kind = toml_value_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for `settings`: expected a table, got $kind" }
+    }
+    let settings = SettingsDocument.default()
+    for entry in entries {
+        let key = entry.key
+        if key == "hud" {
+            settings.hud = .Some(decode_toml_bool(entry.value, "settings.hud")?)
+        } else if key == "hud_style" {
+            settings.hud_style = .Some(decode_toml_choice(
+                entry.value,
+                "settings.hud_style",
+                "`layouts` or `icons`",
+                { text => spaceman.HudStyle.parse(text) },
+            )?)
+        } else if key == "hud_position" {
+            settings.hud_position = .Some(decode_toml_choice(
+                entry.value,
+                "settings.hud_position",
+                "`bottom` or `top`",
+                { text => spaceman.HudPosition.parse(text) },
+            )?)
+        } else if key == "layout" {
+            settings.layout = .Some(decode_toml_choice(
+                entry.value,
+                "settings.layout",
+                "`dwindle` or `columns`",
+                { text => spaceman.LayoutMode.parse(text) },
+            )?)
+        } else if key == "update_channel" {
+            settings.update_channel = .Some(decode_toml_choice(
+                entry.value,
+                "settings.update_channel",
+                "`stable` or `dev`",
+                { text => spaceman.UpdateChannel.parse(text) },
+            )?)
+        } else if key == "mouse_follows_focus" {
+            settings.mouse_follows_focus = .Some(decode_toml_choice(
+                entry.value,
+                "settings.mouse_follows_focus",
+                "one of `off`, `display`, `window`",
+                { text => spaceman.MouseFollowsFocus.parse(text) },
+            )?)
+        } else if key == "trackpad_swipe" {
+            settings.trackpad_swipe = .Some(decode_toml_bool(entry.value, "settings.trackpad_swipe")?)
+        } else if key == "trackpad_swipe_fingers" {
+            settings.trackpad_swipe_fingers =
+                .Some(decode_toml_i64(entry.value, "settings.trackpad_swipe_fingers")?)
+        } else if key == "trackpad_swipe_threshold" {
+            settings.trackpad_swipe_threshold =
+                .Some(decode_toml_i64(entry.value, "settings.trackpad_swipe_threshold")?)
+        } else if key == "trackpad_swipe_suppress_scroll" {
+            settings.trackpad_swipe_suppress_scroll =
+                .Some(decode_toml_bool(entry.value, "settings.trackpad_swipe_suppress_scroll")?)
+        } else if key == "menu_bar_icon" {
+            settings.menu_bar_icon = .Some(decode_toml_choice(
+                entry.value,
+                "settings.menu_bar_icon",
+                "one of `full`, `compact`, `off`",
+                { text => spaceman.MenuBarIcon.parse(text) },
+            )?)
+        } else if key == "pause_on_builtin_display" {
+            settings.pause_on_builtin_display =
+                .Some(decode_toml_bool(entry.value, "settings.pause_on_builtin_display")?)
+        } else if key == "per_display_workspaces" {
+            settings.per_display_workspaces =
+                .Some(decode_toml_bool(entry.value, "settings.per_display_workspaces")?)
+        } else if key == "float_new_windows" {
+            settings.float_new_windows =
+                .Some(decode_toml_bool(entry.value, "settings.float_new_windows")?)
+        } else if key == "single_window_max_width" {
+            settings.single_window_max_width =
+                .Some(decode_toml_i64(entry.value, "settings.single_window_max_width")?)
+        } else if key == "single_window_max_height" {
+            settings.single_window_max_height =
+                .Some(decode_toml_i64(entry.value, "settings.single_window_max_height")?)
+        } else if key == "workspace_order" {
+            let .Array(items) = entry.value else {
+                let kind = toml_value_kind(entry.value)
+                fail Error {
+                    kind: .Invalid
+                    message: "invalid type for `settings.workspace_order`: expected an array, got $kind"
+                }
+            }
+            let order = Vec.with_capacity<spaceman.WorkspaceId>(items.len())
+            for item in items {
+                order.push(decode_toml_workspace_id(item, "settings.workspace_order")?)
+            }
+            settings.workspace_order = .Some(move order)
+        } else if key == "gaps" {
+            settings.gaps = GapsDocument.from_toml(entry.value, "settings.gaps")?
+        } else if key == "displays" {
+            settings.displays = decode_toml_display_gaps(entry.value)?
+        } else {
+            fail Error { kind: .Invalid, message: "unknown field `$key`, expected one of `hud`, `hud_style`, `hud_position`, `layout`, `update_channel`, `mouse_follows_focus`, `trackpad_swipe`, `trackpad_swipe_fingers`, `trackpad_swipe_threshold`, `trackpad_swipe_suppress_scroll`, `menu_bar_icon`, `pause_on_builtin_display`, `per_display_workspaces`, `float_new_windows`, `single_window_max_width`, `single_window_max_height`, `workspace_order`, `gaps`, `displays`" }
+        }
+    }
+    settings
+}
+
+/// Strictly decodes one `[[rules]]` TOML table.
+priv fn RuleDocument.from_toml(value: toml.Value) -> RuleDocument fails { Error } {
+    let .Table(entries) = value else {
+        let kind = toml_value_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for `rules` entry: expected a table, got $kind" }
+    }
+    let bundle_id: Option<str> = .None
+    let title: Option<str> = .None
+    let title_contains: Option<str> = .None
+    let action: Option<str> = .None
+    let workspace: Option<spaceman.WorkspaceId> = .None
+    let windows: Option<spaceman.RouteWindows> = .None
+    for entry in entries {
+        let key = entry.key
+        if key == "bundle_id" {
+            bundle_id = .Some(decode_toml_str(entry.value, "rules.bundle_id")?)
+        } else if key == "title" {
+            title = .Some(decode_toml_str(entry.value, "rules.title")?)
+        } else if key == "title_contains" {
+            title_contains = .Some(decode_toml_str(entry.value, "rules.title_contains")?)
+        } else if key == "action" {
+            action = .Some(decode_toml_str(entry.value, "rules.action")?)
+        } else if key == "workspace" {
+            workspace = .Some(decode_toml_workspace_id(entry.value, "rules.workspace")?)
+        } else if key == "windows" {
+            windows = .Some(decode_toml_choice(
+                entry.value,
+                "rules.windows",
+                "`first` or `all`",
+                { text => spaceman.RouteWindows.parse(text) },
+            )?)
+        } else {
+            fail Error { kind: .Invalid, message: "unknown field `$key` in rules" }
+        }
+    }
+    let .Some(action_value) = move action else {
+        fail Error { kind: .Invalid, message: "missing field `action` in rules" }
+    }
+    RuleDocument {
+        bundle_id: move bundle_id
+        title: move title
+        title_contains: move title_contains
+        action: move action_value
+        workspace
+        windows
+    }
+}
+
+/// Strictly decodes one `[[workspaces]]` TOML table.
+priv fn WorkspaceDocument.from_toml(value: toml.Value) -> WorkspaceDocument fails { Error } {
+    let .Table(entries) = value else {
+        let kind = toml_value_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for `workspaces` entry: expected a table, got $kind" }
+    }
+    let workspace: Option<spaceman.WorkspaceId> = .None
+    let monitor: Option<str> = .None
+    let launch: Option<WorkspaceLaunch> = .None
+    for entry in entries {
+        let key = entry.key
+        if key == "workspace" {
+            workspace = .Some(decode_toml_workspace_id(entry.value, "workspaces.workspace")?)
+        } else if key == "monitor" {
+            monitor = .Some(decode_toml_str(entry.value, "workspaces.monitor")?)
+        } else if key == "launch" {
+            launch = .Some(WorkspaceLaunch.from_toml(entry.value)?)
+        } else {
+            fail Error { kind: .Invalid, message: "unknown field `$key`, expected one of `workspace`, `monitor`, `launch`" }
+        }
+    }
+    let .Some(id) = workspace else {
+        fail Error { kind: .Invalid, message: "missing field `workspace` in workspaces" }
+    }
+    WorkspaceDocument {
+        workspace: id
+        monitor: move monitor
+        launch: move launch
+    }
+}
+
+/// Strictly decodes a `[shortcuts]` TOML table.
+priv fn ShortcutsDocument.from_toml(value: toml.Value) -> ShortcutsDocument fails { Error } {
+    let .Table(entries) = value else {
+        let kind = toml_value_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for `shortcuts`: expected a table, got $kind" }
+    }
+    let shortcuts = ShortcutsDocument.default()
+    for entry in entries {
+        let key = entry.key
+        if key == "defaults" {
+            shortcuts.defaults = .Some(decode_toml_bool(entry.value, "shortcuts.defaults")?)
+        } else if key == "modifier" {
+            shortcuts.modifier = .Some(decode_toml_str(entry.value, "shortcuts.modifier")?)
+        } else if key == "option_key" {
+            shortcuts.option_key = .Some(decode_toml_str(entry.value, "shortcuts.option_key")?)
+        } else if key == "option_click_keep_visible" {
+            shortcuts.option_click_keep_visible =
+                .Some(decode_toml_bool(entry.value, "shortcuts.option_click_keep_visible")?)
+        } else if key == "bindings" {
+            let .Table(binding_entries) = entry.value else {
+                let kind = toml_value_kind(entry.value)
+                fail Error {
+                    kind: .Invalid
+                    message: "invalid type for `shortcuts.bindings`: expected a table, got $kind"
+                }
+            }
+            for binding in binding_entries {
+                let chord = binding.key
+                let command = decode_toml_str(binding.value, "shortcuts.bindings.$chord")?
+                shortcuts.bindings.insert(chord.clone(), move command)
+            }
+        } else {
+            fail Error { kind: .Invalid, message: "unknown field `$key`, expected one of `defaults`, `modifier`, `option_key`, `option_click_keep_visible`, `bindings`" }
+        }
+    }
+    shortcuts
+}
+
+/// Strictly decodes a root `config.toml` TOML table with `deny_unknown_fields` semantics.
+priv fn Document.from_toml(value: toml.Value) -> Document fails { Error } {
+    let .Table(entries) = value else {
+        let kind = toml_value_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for config root: expected a table, got $kind" }
+    }
+    let version: Option<u32> = .None
+    let settings = SettingsDocument.default()
+    let labs: Option<LabsDocument> = .None
+    let rules: Vec<RuleDocument> = []
+    let workspaces: Vec<WorkspaceDocument> = []
+    let shortcuts: Option<ShortcutsDocument> = .None
+    for entry in entries {
+        let key = entry.key
+        if key == "version" {
+            version = .Some(decode_toml_u32(entry.value, "version")?)
+        } else if key == "settings" {
+            settings = SettingsDocument.from_toml(entry.value)?
+        } else if key == "labs" {
+            labs = .Some(LabsDocument.from_toml(entry.value)?)
+        } else if key == "rules" {
+            let .Array(items) = entry.value else {
+                let kind = toml_value_kind(entry.value)
+                fail Error { kind: .Invalid, message: "invalid type for `rules`: expected an array, got $kind" }
+            }
+            let decoded = Vec.with_capacity<RuleDocument>(items.len())
+            for item in items {
+                decoded.push(RuleDocument.from_toml(item)?)
+            }
+            rules = move decoded
+        } else if key == "workspaces" {
+            let .Array(items) = entry.value else {
+                let kind = toml_value_kind(entry.value)
+                fail Error {
+                    kind: .Invalid
+                    message: "invalid type for `workspaces`: expected an array, got $kind"
+                }
+            }
+            let decoded = Vec.with_capacity<WorkspaceDocument>(items.len())
+            for item in items {
+                decoded.push(WorkspaceDocument.from_toml(item)?)
+            }
+            workspaces = move decoded
+        } else if key == "shortcuts" {
+            shortcuts = .Some(ShortcutsDocument.from_toml(entry.value)?)
+        } else {
+            fail Error {
+                kind: .Invalid
+                message: "unknown field `$key`, expected one of `version`, `settings`, `labs`, `rules`, `workspaces`, `shortcuts`"
+            }
+        }
+    }
+    let .Some(parsed_version) = version else {
+        fail Error { kind: .Invalid, message: "missing field `version`" }
+    }
+    Document {
+        version: parsed_version
+        settings: move settings
+        labs
+        rules: move rules
+        workspaces: move workspaces
+        shortcuts: move shortcuts
+    }
+}
+
+/// Strictly parses `source` into a sparse `Document` without running semantic validation.
+pub fn Document.parse(source: str) -> Document fails { Error } {
+    let value = parse_toml(source)?
+    Document.from_toml(value)?
+}

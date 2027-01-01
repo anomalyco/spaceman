@@ -1,0 +1,213 @@
+/// Unit tests for `spaceman-dev parity-replay` unresolved-candidate normalization and comparison.
+namespace spaceman_dev
+
+priv fn replay_test_unresolved_slot(
+    slot_id: u64,
+    prev_pid: i64,
+    prev_wid: u64,
+    candidates: [std.json.Value],
+) -> std.json.Value {
+    let binding = std.json.object()
+    binding.push("state", replay_str_value("unresolved"))
+    binding.push("previous", replay_window_id(prev_pid, prev_wid, 1000))
+    binding.push("candidates", replay_list(candidates))
+    let slot = std.json.object()
+    slot.push("id", std.json.Value.from_u64(slot_id))
+    slot.push("binding", std.json.ObjectBuilder.finish(move binding))
+    std.json.ObjectBuilder.finish(move slot)
+}
+
+priv fn replay_test_step(slots: [std.json.Value]) -> std.json.Value {
+    let workspace = std.json.object()
+    workspace.push("slots", replay_list(slots))
+    let model = std.json.object()
+    model.push("workspace", std.json.ObjectBuilder.finish(move workspace))
+    let step = std.json.object()
+    step.push("model", std.json.ObjectBuilder.finish(move model))
+    std.json.ObjectBuilder.finish(move step)
+}
+
+priv fn replay_test_document(steps: [std.json.Value]) -> std.json.Value {
+    let document = std.json.object()
+    document.push("steps", replay_list(steps))
+    std.json.ObjectBuilder.finish(move document)
+}
+
+test "parity-replay normalize_initial_unresolved sorts first-seen unresolved candidates" {
+    let w_a = replay_window_id(10, 10, 1000)
+    let w_b = replay_window_id(10, 30, 1000)
+    let w_c = replay_window_id(10, 5, 2000)
+    let w_d = replay_window_id(20, 1, 500)
+    let bound = replay_bound_slot(1, 10, 99)
+
+    let unsorted = replay_test_document([
+        replay_test_step([
+            bound.clone(),
+            replay_test_unresolved_slot(2, 10, 1, [w_d.clone(), w_b.clone(), w_c.clone(), w_a.clone()]),
+        ]),
+        // Step beyond `observations.len()` is preserved verbatim.
+        replay_test_step([
+            replay_test_unresolved_slot(3, 10, 2, [w_b.clone(), w_a.clone()]),
+        ]),
+    ])
+    let expected = replay_test_document([
+        replay_test_step([
+            bound,
+            replay_test_unresolved_slot(2, 10, 1, [w_a.clone(), w_b.clone(), w_c, w_d]),
+        ]),
+        replay_test_step([
+            replay_test_unresolved_slot(3, 10, 2, [w_b, w_a]),
+        ]),
+    ])
+    let observations: [std.json.Value; 1] = [
+        replay_observation(1, .Up, [
+            replay_complete_app(10, REPLAY_GHOSTTY_BUNDLE, .Null, [], 1000),
+        ]),
+    ]
+
+    let actual = normalize_initial_unresolved(unsorted, observations)
+    assert json_equal(actual, expected)
+}
+
+test "parity-replay normalize_initial_unresolved holds sort across mouse_down and unavailable" {
+    let w10 = replay_window_id(10, 10, 1000)
+    let w30 = replay_window_id(10, 30, 1000)
+    let raw_step = replay_test_step([
+        replay_test_unresolved_slot(7, 10, 1, [w30.clone(), w10.clone()]),
+    ])
+    let sorted_step = replay_test_step([
+        replay_test_unresolved_slot(7, 10, 1, [w10, w30]),
+    ])
+
+    let input = replay_test_document([raw_step.clone(), raw_step.clone(), raw_step])
+    let expected = replay_test_document([sorted_step.clone(), sorted_step.clone(), sorted_step])
+    let observations: [std.json.Value; 3] = [
+        replay_observation(1, .Up, [
+            replay_complete_app(10, REPLAY_GHOSTTY_BUNDLE, .Null, [], 1000),
+        ]),
+        // `mouse_down` defers reconciliation even when the app reports `complete`.
+        replay_observation(2, .Down, [
+            replay_complete_app(10, REPLAY_GHOSTTY_BUNDLE, .Null, [], 1000),
+        ]),
+        // `unavailable` also carries the initial HashSet-ordered candidates unchanged.
+        replay_observation(3, .Up, [
+            replay_unavailable_app(10, 1000, "timeout"),
+        ]),
+    ]
+
+    let actual = normalize_initial_unresolved(input, observations)
+    assert json_equal(actual, expected)
+}
+
+test "parity-replay normalize_initial_unresolved stops sorting after complete observation" {
+    let w10 = replay_window_id(10, 10, 1000)
+    let w30 = replay_window_id(10, 30, 1000)
+    let raw_step = replay_test_step([
+        replay_test_unresolved_slot(7, 10, 1, [w30.clone(), w10.clone()]),
+    ])
+    let sorted_step = replay_test_step([
+        replay_test_unresolved_slot(7, 10, 1, [w10, w30]),
+    ])
+    let bound_step = replay_test_step([replay_bound_slot(7, 10, 10)])
+
+    let input = replay_test_document([
+        raw_step.clone(),
+        raw_step.clone(),
+        raw_step.clone(),
+        raw_step.clone(),
+        bound_step.clone(),
+        raw_step.clone(),
+    ])
+    let expected = replay_test_document([
+        // 1. First enters unresolved -> sorted.
+        sorted_step.clone(),
+        // 2. Complete observation for a different app (pid 20) -> still sorted.
+        sorted_step.clone(),
+        // 3. Complete observation for owning app (pid 10) with mouse up -> unsorted order kept.
+        raw_step.clone(),
+        // 4. Subsequent unavailable stays unsorted once cleared.
+        raw_step,
+        // 5. Re-bound clears unresolved tracking.
+        bound_step,
+        // 6. Re-entering unresolved sorts again.
+        sorted_step,
+    ])
+    let observations: [std.json.Value; 6] = [
+        replay_observation(1, .Up, [
+            replay_complete_app(10, REPLAY_GHOSTTY_BUNDLE, .Null, [], 1000),
+        ]),
+        replay_observation(2, .Up, [
+            replay_complete_app(20, REPLAY_SAFARI_BUNDLE, .Null, [], 1000),
+        ]),
+        replay_observation(3, .Up, [
+            replay_complete_app(10, REPLAY_GHOSTTY_BUNDLE, .Null, [], 1000),
+        ]),
+        replay_observation(4, .Up, [
+            replay_unavailable_app(10, 1000, "timeout"),
+        ]),
+        replay_observation(5, .Up, [
+            replay_complete_app(10, REPLAY_GHOSTTY_BUNDLE, .Null, [], 1000),
+        ]),
+        replay_observation(6, .Up, [
+            replay_complete_app(10, REPLAY_GHOSTTY_BUNDLE, .Null, [], 1000),
+        ]),
+    ]
+
+    let actual = normalize_initial_unresolved(input, observations)
+    assert json_equal(actual, expected)
+}
+
+test "parity-replay SortInitialUnresolved red witness rejects unsorted and mutated outputs" {
+    let w10 = replay_window_id(10, 10, 1000)
+    let w30 = replay_window_id(10, 30, 1000)
+    let w99 = replay_window_id(10, 99, 1000)
+    let unsorted_step = replay_test_step([
+        replay_test_unresolved_slot(4, 10, 1, [w30.clone(), w10.clone()]),
+    ])
+    let sorted_step = replay_test_step([
+        replay_test_unresolved_slot(4, 10, 1, [w10.clone(), w30]),
+    ])
+    let mutated_step = replay_test_step([
+        replay_test_unresolved_slot(4, 10, 1, [w10, w99]),
+    ])
+
+    let one_obs: [std.json.Value; 1] = [
+        replay_observation(1, .Up, [
+            replay_complete_app(10, REPLAY_GHOSTTY_BUNDLE, .Null, [], 1000),
+        ]),
+    ]
+    let oracle_initial = replay_test_document([unsorted_step.clone()]).encode()
+    let blood_sorted = replay_test_document([sorted_step.clone()]).encode()
+    let blood_unsorted = replay_test_document([unsorted_step.clone()]).encode()
+    let blood_mutated = replay_test_document([mutated_step]).encode()
+
+    assert replay_compare_outputs("ok", oracle_initial, blood_sorted, .SortInitialUnresolved, one_obs) is .None
+
+    let unsorted_diff = replay_compare_outputs("unsorted", oracle_initial, blood_unsorted, .SortInitialUnresolved, one_obs)
+    assert unsorted_diff is .Some
+    if unsorted_diff is .Some(message) {
+        assert std.text.contains(message, "not deterministically sorted")
+    }
+
+    let mutated_diff = replay_compare_outputs("mutated", oracle_initial, blood_mutated, .SortInitialUnresolved, one_obs)
+    assert mutated_diff is .Some
+    if mutated_diff is .Some(message) {
+        assert std.text.contains(message, "structural mismatch")
+    }
+
+    // After a subsequent complete observation, exact observation order is enforced.
+    let two_obs: [std.json.Value; 2] = [
+        replay_observation(1, .Up, [
+            replay_complete_app(10, REPLAY_GHOSTTY_BUNDLE, .Null, [], 1000),
+        ]),
+        replay_observation(2, .Up, [
+            replay_complete_app(10, REPLAY_GHOSTTY_BUNDLE, .Null, [], 1000),
+        ]),
+    ]
+    let oracle_two = replay_test_document([unsorted_step.clone(), unsorted_step.clone()]).encode()
+    let blood_two_ok = replay_test_document([sorted_step.clone(), unsorted_step]).encode()
+    let blood_two_reordered = replay_test_document([sorted_step.clone(), sorted_step]).encode()
+
+    assert replay_compare_outputs("two-ok", oracle_two, blood_two_ok, .SortInitialUnresolved, two_obs) is .None
+    assert replay_compare_outputs("two-reordered", oracle_two, blood_two_reordered, .SortInitialUnresolved, two_obs) is .Some
+}

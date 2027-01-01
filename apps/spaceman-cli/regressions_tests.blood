@@ -645,7 +645,7 @@ test "edit_locked_errors_and_preserves_file_when_comment_preserving_merge_fails"
         let before = "# Keep this comment.\nversion = 1\n\n[[rules]]\nbundle_id = \"com.example.App\"\naction = \"float\"\n"
         write_test_config(dir, path, before)?
 
-        let result: std.Result<(), Error> = try ConfigDocument.edit_locked_removing(path, { doc =>
+        let result: std.Result<(), Error> = try edit_config_document_locked_removing(path, { doc =>
             doc.rules.clear()
             // Out-of-bounds removal position forces comment-preserving merge to fail.
             let positions: Vec<u64> = [99u64]

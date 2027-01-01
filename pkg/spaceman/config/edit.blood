@@ -160,7 +160,7 @@ pub fn apply_edit(source: str, edit: Edit) -> EditedConfig fails { Error } {
             Edit.set_setting(source, "per_display_workspaces", raw)?
         }
         .SetWorkspaceMonitor { workspace, selector, absent_default } =>
-            apply_workspace_monitor(source, workspace, selector, absent_default)?
+            apply_workspace_monitor(source, parsed, workspace, selector, absent_default)?
         .ToggleWorkspaceLaunch { workspace, bundle_id } =>
             Edit.apply_toggle_launch(source, parsed, workspace, bundle_id)?
         .SetAppWideRule { bundle_id, action } =>
@@ -374,7 +374,7 @@ priv fn Edit.apply_toggle_launch(
             has_monitor = items[index].get("monitor").is_some()
         }
     }
-    let keep_named = canonical.letter().is_some() && !routes_to(root, canonical) && !has_monitor
+    let keep_named = canonical.letter().is_some() && !parsed.has_workspace_route(canonical) && !has_monitor
 
     if next.is_empty() {
         let .Some(index) = found_index else {

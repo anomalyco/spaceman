@@ -571,7 +571,13 @@ pub fn run_live_as(
     if !is_stateless_cli_invocation(args) {
         let is_dev_bundle = match try spaceman.macos.Host.bundle_id() {
             .Ok(id) => id == spaceman.store.DEV_BUNDLE_ID
-            .Err(_) => false
+            .Err(error) => match error.kind {
+                .NotFound | .Unsupported => false
+                _ => {
+                    std.sys.Stdio.eprintln("failed to read bundle identifier: ${error.to_str()}")
+                    return 2u8
+                }
+            }
         }
         if is_dev_bundle {
             match prepare_dev_cli_env_patch() {

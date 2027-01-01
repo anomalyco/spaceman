@@ -1,0 +1,418 @@
+/// Offscreen preview scenes for the Settings window panes and overlays.
+namespace spaceman_agent
+
+priv const SETTINGS_PREVIEW_WIDTH_PT: u32 = 860u32
+priv const SETTINGS_PREVIEW_HEIGHT_PT: u32 = 660u32
+
+priv fn preview_settings_shortcuts() -> spaceman.Shortcuts {
+    let raw = spaceman.Shortcuts.Raw.default()
+    let _ = raw.bindings.insert("alt+shift+b", "balance")
+    match try spaceman.Shortcuts.Raw.parse(raw) {
+        .Ok(parsed) => parsed
+        .Err(_) => spaceman.Shortcuts.default()
+    }
+}
+
+priv fn preview_settings_displays() -> Vec<spaceman.macos.SettingsWindow.Display> {
+    [
+        spaceman.macos.SettingsWindow.Display {
+            selector: "main"
+            label: "Main"
+            title: "Studio Display (1)"
+            caption: "Default for 1\u{2013}5"
+            is_builtin: false
+            connected: true
+            width: 2560
+            height: 1440
+        },
+        spaceman.macos.SettingsWindow.Display {
+            selector: "secondary"
+            label: "Secondary"
+            title: "Studio Display (2)"
+            caption: "Default for 6\u{2013}10"
+            is_builtin: false
+            connected: true
+            width: 2560
+            height: 1440
+        },
+    ]
+}
+
+priv fn preview_settings_workspaces(
+    shortcuts: spaceman.Shortcuts,
+) -> Vec<spaceman.macos.SettingsWindow.Workspace> {
+    let out: Vec<spaceman.macos.SettingsWindow.Workspace> = []
+    for raw_n in 1u64..11u64 {
+        let n = raw_n.to_u8()
+        let ws = preview_ws(n)
+        let selector = if n >= 6u8 { "secondary" } else { "main" }
+        let launches: Vec<str> = if n == 1u8 {
+            [BUNDLE_SAFARI]
+        } else if n == 2u8 {
+            [BUNDLE_MAIL, BUNDLE_CALENDAR]
+        } else {
+            []
+        }
+        out.push(spaceman.macos.SettingsWindow.Workspace {
+            workspace: ws
+            label: ws.to_str()
+            is_named: false
+            is_active: n == 1u8 || n == 7u8
+            assigned_selector: selector.clone()
+            default_selector: selector
+            assigned_connected: true
+            switch_hint: spaceman.ShortcutCatalog.workspace_switch_hint(shortcuts, ws)
+            launches
+        })
+    }
+    let ws_m = preview_named_ws('M')
+    out.push(spaceman.macos.SettingsWindow.Workspace {
+        workspace: ws_m
+        label: "M"
+        is_named: true
+        is_active: false
+        assigned_selector: "secondary"
+        default_selector: "main"
+        assigned_connected: true
+        switch_hint: spaceman.ShortcutCatalog.workspace_switch_hint(shortcuts, ws_m)
+        launches: [BUNDLE_MESSAGES]
+    })
+    out
+}
+
+priv fn preview_settings_rules() -> Vec<spaceman.macos.SettingsWindow.Rule> {
+    [
+        spaceman.macos.SettingsWindow.Rule {
+            index: 0u32
+            bundle_id: .Some(BUNDLE_SAFARI)
+            action: .Route { workspace: preview_ws(1u8) }
+        },
+        spaceman.macos.SettingsWindow.Rule {
+            index: 1u32
+            bundle_id: .Some(BUNDLE_SAFARI)
+            title_contains: .Some("Work")
+            action: .Route { workspace: preview_ws(3u8) }
+            every_window: true
+        },
+        spaceman.macos.SettingsWindow.Rule {
+            index: 2u32
+            bundle_id: .Some(BUNDLE_MAIL)
+            action: .Route { workspace: preview_ws(2u8) }
+        },
+        spaceman.macos.SettingsWindow.Rule {
+            index: 3u32
+            bundle_id: .Some(BUNDLE_NOTES)
+            action: .Route { workspace: preview_ws(2u8) }
+        },
+        spaceman.macos.SettingsWindow.Rule {
+            index: 4u32
+            bundle_id: .Some(BUNDLE_TERMINAL)
+            action: .Route { workspace: preview_ws(5u8) }
+        },
+        spaceman.macos.SettingsWindow.Rule {
+            index: 5u32
+            bundle_id: .Some(BUNDLE_MESSAGES)
+            action: .Route { workspace: preview_named_ws('M') }
+        },
+        spaceman.macos.SettingsWindow.Rule {
+            index: 6u32
+            bundle_id: .Some(BUNDLE_FINDER)
+            action: .Route { workspace: preview_ws(4u8) }
+        },
+        spaceman.macos.SettingsWindow.Rule {
+            index: 7u32
+            bundle_id: .Some(BUNDLE_PREVIEW)
+            action: .Float
+        },
+        spaceman.macos.SettingsWindow.Rule {
+            index: 8u32
+            bundle_id: .Some(BUNDLE_CALCULATOR)
+            action: .Pin
+        },
+        spaceman.macos.SettingsWindow.Rule {
+            index: 9u32
+            bundle_id: .Some(BUNDLE_MUSIC)
+            action: .Ignore
+        },
+    ]
+}
+
+priv fn preview_settings_default_floats() -> Vec<spaceman.macos.SettingsWindow.DefaultFloat> {
+    [
+        spaceman.macos.SettingsWindow.DefaultFloat { bundle_id: BUNDLE_STICKIES, state: .Tile },
+        // Matches `settings_build_default_floats`: rule 8 pins Calculator app-wide, so it maps to `.Other`.
+        spaceman.macos.SettingsWindow.DefaultFloat { bundle_id: BUNDLE_CALCULATOR, state: .Other },
+        spaceman.macos.SettingsWindow.DefaultFloat { bundle_id: BUNDLE_SYSTEM_SETTINGS, state: .Float },
+    ]
+}
+
+priv fn preview_settings_activity() -> spaceman.macos.SettingsWindow.Activity {
+    spaceman.macos.SettingsWindow.Activity {
+        read_error: .None
+        total_events: 184u64
+        starts: 1u64
+        restores: 2u64
+        restore_failures: 0u64
+        recalled: 6u64
+        wrong_placements: 1u64
+        anomaly_count: 1u64
+        open_anomalies: 0u64
+        top_anomaly_label: .Some("Misplaced")
+        top_anomaly_count: 1u64
+        last_snapshot_age: .Some("42m ago")
+        preview_rss_bytes: .Some(72u64 * 1_024u64 * 1_024u64)
+        preview_fd_count: .Some(24u32)
+        recent: [
+            spaceman.macos.SettingsWindow.ActivityEntry {
+                tone: .Neutral
+                title: "Recalled Safari to Workspace 1"
+                detail: "Matched remembered tiled placement (com.apple.Safari)"
+                age: "4m ago"
+            },
+            spaceman.macos.SettingsWindow.ActivityEntry {
+                tone: .Ok
+                title: "Resolved misplaced: Terminal"
+                detail: "Settled after 4s"
+                age: "19m ago"
+            },
+            spaceman.macos.SettingsWindow.ActivityEntry {
+                tone: .Neutral
+                title: "Snapshot saved"
+                detail: "Recorded the full arrangement for spaceman doctor."
+                age: "42m ago"
+            },
+            spaceman.macos.SettingsWindow.ActivityEntry {
+                tone: .Warning
+                title: "Hand-moved Notes from 1 to 2"
+                detail: "Originally opened on the active workspace"
+                age: "1h 12m ago"
+            },
+            spaceman.macos.SettingsWindow.ActivityEntry {
+                tone: .Ok
+                title: "Restored 5 parked windows"
+                detail: "Paused automatic tiling"
+                age: "3h 5m ago"
+            },
+            spaceman.macos.SettingsWindow.ActivityEntry {
+                tone: .Neutral
+                title: "Agent started (v0.3.11)"
+                detail: "Resumed saved workspaces · 11 slots, 5 parked, 7 apps in memory"
+                age: "6h 40m ago"
+            },
+        ]
+    }
+}
+
+priv fn preview_settings_base_snapshot() -> spaceman.macos.SettingsWindow.Snapshot {
+    let shortcuts = preview_settings_shortcuts()
+    let named: [spaceman.WorkspaceId; 1] = [preview_named_ws('M')]
+    let labs_config = spaceman.LabsConfig {
+        window_overlay: true
+        scratchpad: false
+        focus_follows_mouse: false
+    }
+    spaceman.macos.SettingsWindow.Snapshot {
+        appearance: .Dark
+        reduce_motion: false
+        accessibility: true
+        automatic: true
+        has_builtin_display: false
+        pause_on_builtin_display: false
+        hud_enabled: true
+        per_display_workspaces: false
+        float_new_windows: false
+        trackpad_swipe: true
+        trackpad_swipe_suppress_scroll: true
+        shortcuts_defaults: true
+        has_custom_shortcuts: true
+        previous_shortcuts_running: false
+        option_click_keep_visible: true
+        has_custom_workspace_order: false
+        preview_overlay: .None
+        version: VERSION
+        config_path: "/Users/alice/Library/Application Support/Spaceman/config.toml"
+        config_display_path: "~/Library/Application Support/Spaceman/config.toml"
+        journal_display_path: "~/Library/Application Support/Spaceman/journal.jsonl"
+        permission_list_name: "Accessibility"
+        banner: .None
+        login_status: .On
+        hud_style: .Icons
+        hud_position: .Bottom
+        menu_bar_icon: .Full
+        mouse_follows_focus: .Off
+        layout_mode: .Dwindle
+        swipe_fingers: .Three
+        swipe_threshold: spaceman.Swipe.Threshold.normal()
+        update_status: .SourceBuild
+        spacing: spaceman.Spacing {
+            inner: 8
+            top: 8
+            bottom: 8
+            left: 8
+            right: 8
+            single_window_max_width: 1680
+            single_window_max_height: 0
+        }
+        rules_revision: 1u64
+        shortcut_modifier: "alt"
+        shortcut_option_key: .Both
+        active_workspaces: [preview_ws(1u8), preview_ws(7u8)]
+        displays: preview_settings_displays()
+        workspaces: preview_settings_workspaces(shortcuts)
+        rules: preview_settings_rules()
+        default_floats: preview_settings_default_floats()
+        shortcuts: settings_build_shortcut_rows(shortcuts, .None, named)
+        labs: settings_build_labs(labs_config, shortcuts.modifier)
+        activity: .None
+    }
+}
+
+priv fn preview_settings_dense_rules() -> Vec<spaceman.macos.SettingsWindow.Rule> {
+    let rules = preview_settings_rules()
+    rules.retain { rule => rule.action != .Route { workspace: preview_ws(5u8) } }
+    let next_index: u32 = 10u32
+    let ws5_ids: [str; 6] = [
+        "com.example.atlas",
+        "com.example.prism",
+        "com.example.pulse",
+        "com.example.pilot",
+        "com.example.runner",
+        "com.example.canvas",
+    ]
+    for bundle_id in ws5_ids {
+        rules.push(spaceman.macos.SettingsWindow.Rule {
+            index: next_index
+            bundle_id: .Some(bundle_id.clone())
+            action: .Route { workspace: preview_ws(5u8) }
+        })
+        next_index += 1u32
+    }
+    let ws6_ids: [str; 9] = [
+        BUNDLE_SAFARI,
+        BUNDLE_TERMINAL,
+        BUNDLE_MAIL,
+        BUNDLE_NOTES,
+        BUNDLE_FINDER,
+        BUNDLE_CALENDAR,
+        "com.example.beacon",
+        "com.example.ledger",
+        "com.example.sketch",
+    ]
+    for bundle_id in ws6_ids {
+        rules.push(spaceman.macos.SettingsWindow.Rule {
+            index: next_index
+            bundle_id: .Some(bundle_id.clone())
+            action: .Route { workspace: preview_ws(6u8) }
+        })
+        next_index += 1u32
+    }
+    rules.push(spaceman.macos.SettingsWindow.Rule {
+        index: next_index
+        title_contains: .Some("Inspector")
+        action: .Route { workspace: preview_ws(6u8) }
+    })
+    rules
+}
+
+priv fn preview_settings_spec_highlighted(
+    pane: spaceman.DeepLink.Pane,
+    move highlight: Option<str>,
+    move snapshot: spaceman.macos.SettingsWindow.Snapshot,
+) -> PreviewSpec {
+    PreviewSpec {
+        scene: .Settings {
+            command: .Open {
+                pane: .Some(pane)
+                highlight: move highlight
+                snapshot: move snapshot
+            }
+        }
+        width_pt: SETTINGS_PREVIEW_WIDTH_PT
+        height_pt: SETTINGS_PREVIEW_HEIGHT_PT
+    }
+}
+
+priv fn preview_settings_spec(
+    pane: spaceman.DeepLink.Pane,
+    move snapshot: spaceman.macos.SettingsWindow.Snapshot,
+) -> PreviewSpec {
+    preview_settings_spec_highlighted(pane, .None, move snapshot)
+}
+
+priv fn preview_settings_pane_scene(pane: spaceman.DeepLink.Pane) -> PreviewSpec {
+    preview_settings_spec(pane, preview_settings_base_snapshot())
+}
+
+priv fn preview_settings_light_scene(pane: spaceman.DeepLink.Pane) -> PreviewSpec {
+    let snapshot = preview_settings_base_snapshot()
+    snapshot.appearance = .Light
+    preview_settings_spec(pane, move snapshot)
+}
+
+priv fn preview_settings_general_untrusted_scene() -> PreviewSpec {
+    let snapshot = preview_settings_base_snapshot()
+    snapshot.accessibility = false
+    snapshot.automatic = false
+    snapshot.has_builtin_display = true
+    snapshot.login_status = .NeedsApproval
+    preview_settings_spec(.General, move snapshot)
+}
+
+priv fn preview_settings_general_update_ready_scene() -> PreviewSpec {
+    let snapshot = preview_settings_base_snapshot()
+    snapshot.version = "0.4.0-beta.1"
+    snapshot.update_channel = .Some(.Beta)
+    snapshot.stamped_channel = .Some(.Beta)
+    snapshot.update_status = .Ready { version: "0.4.0-beta.2" }
+    preview_settings_spec(.General, move snapshot)
+}
+
+priv fn preview_settings_layout_single_scene() -> PreviewSpec {
+    let snapshot = preview_settings_base_snapshot()
+    snapshot.spacing = spaceman.Spacing {
+        inner: 0
+        top: 0
+        bottom: 0
+        left: 0
+        right: 0
+        single_window_max_width: 0
+        single_window_max_height: 0
+    }
+    preview_settings_spec(.Layout, move snapshot)
+}
+
+priv fn preview_settings_rules_dense_scene() -> PreviewSpec {
+    let snapshot = preview_settings_base_snapshot()
+    snapshot.rules = preview_settings_dense_rules()
+    preview_settings_spec(.Rules, move snapshot)
+}
+
+priv fn preview_settings_rules_filter_scene() -> PreviewSpec {
+    let snapshot = preview_settings_base_snapshot()
+    snapshot.preview_overlay = .Some(.Filter)
+    preview_settings_spec(.Rules, move snapshot)
+}
+
+priv fn preview_settings_shortcuts_recording_scene() -> PreviewSpec {
+    let snapshot = preview_settings_base_snapshot()
+    snapshot.preview_overlay = .Some(.Recording)
+    preview_settings_spec(.Shortcuts, move snapshot)
+}
+
+priv fn preview_settings_activity_scene() -> PreviewSpec {
+    let snapshot = preview_settings_base_snapshot()
+    snapshot.activity = .Some(preview_settings_activity())
+    preview_settings_spec(.Activity, move snapshot)
+}
+
+priv fn preview_settings_activity_scrolled_scene() -> PreviewSpec {
+    let snapshot = preview_settings_base_snapshot()
+    snapshot.activity = .Some(preview_settings_activity())
+    preview_settings_spec_highlighted(.Activity, .Some("snapshot"), move snapshot)
+}
+
+priv fn preview_settings_search_scene() -> PreviewSpec {
+    let snapshot = preview_settings_base_snapshot()
+    snapshot.preview_overlay = .Some(.Search)
+    preview_settings_spec(.General, move snapshot)
+}

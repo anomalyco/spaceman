@@ -1,0 +1,119 @@
+/// Debounced anomaly episode tracking for the arrangement journal.
+namespace spaceman
+
+@derive(Eq, Show)
+priv struct Anomaly.Tracker.ActiveEntry {
+    priv anomaly: Anomaly
+    priv began: std.time.Instant
+}
+
+/// Debounces anomalies: one is journaled only after persisting for `anomaly_settle()`,
+/// and its end is journaled with the total duration.
+@derive(Eq, Show)
+pub struct Anomaly.Tracker {
+    priv pending: std.BTreeMap<(Anomaly.Kind, u32), std.time.Instant>
+    priv active: std.BTreeMap<(Anomaly.Kind, u32), Anomaly.Tracker.ActiveEntry>
+}
+
+pub fn Anomaly.Tracker.new() -> Anomaly.Tracker {
+    Anomaly.Tracker {
+        pending: std.BTreeMap.new()
+        active: std.BTreeMap.new()
+    }
+}
+
+pub fn Anomaly.Tracker.default() -> Anomaly.Tracker {
+    Anomaly.Tracker.new()
+}
+
+impl std.Default for Anomaly.Tracker {
+    fn default() -> Anomaly.Tracker { Anomaly.Tracker.new() }
+}
+
+/// Drops unsettled pending anomalies so a brief transient before display sleep
+/// or screen lock cannot bridge the lock period and fire immediately on unlock.
+pub fn Anomaly.Tracker.clear_pending(mut tracker: Anomaly.Tracker) {
+    tracker.pending.clear()
+}
+
+pub fn Anomaly.Tracker.update(
+    mut tracker: Anomaly.Tracker,
+    now: std.time.Instant,
+    move current: Vec<Anomaly>,
+) -> Vec<JournalEvent> {
+    let events: Vec<JournalEvent> = []
+    let present = std.BTreeMap.new<(Anomaly.Kind, u32), Anomaly>()
+    for anomaly in move current {
+        let key = (anomaly.kind, anomaly.window)
+        present.insert(key, move anomaly)
+    }
+
+    let ended_keys: Vec<(Anomaly.Kind, u32)> = []
+    tracker.active.for_each { key, _ =>
+        if !present.contains(key) {
+            ended_keys.push(key)
+        }
+    }
+    for key in move ended_keys {
+        if tracker.active.remove(key) is .Some(entry) {
+            let elapsed_ms = duration_to_ms(elapsed_since(entry.began, now))
+            events.push(.Anomaly {
+                state: .End
+                anomaly: move entry.anomaly
+                duration_ms: .Some(elapsed_ms)
+            })
+        }
+    }
+
+    let stale_pending: Vec<(Anomaly.Kind, u32)> = []
+    tracker.pending.for_each { key, _ =>
+        if !present.contains(key) {
+            stale_pending.push(key)
+        }
+    }
+    for key in move stale_pending {
+        let _ = tracker.pending.remove(key)
+    }
+
+    let settle = anomaly_settle()
+    while present.pop_first() is .Some((key, anomaly)) {
+        if tracker.active.contains(key) {
+            let needs_backfill = !anomaly.bundle_id.is_empty()
+                && match tracker.active.get_view(key) {
+                    .Some(entry) => entry.anomaly.bundle_id.is_empty()
+                    .None => false
+                }
+            if needs_backfill {
+                if tracker.active.remove(key) is .Some(entry) {
+                    entry.anomaly.bundle_id = anomaly.bundle_id.clone()
+                    tracker.active.insert(key, move entry)
+                }
+            }
+            continue
+        }
+        let first_seen = match tracker.pending.get_cloned(key) {
+            .Some(seen) => seen
+            .None => {
+                tracker.pending.insert(key, now)
+                now
+            }
+        }
+        if elapsed_since(first_seen, now) < settle {
+            continue
+        }
+        let _ = tracker.pending.remove(key)
+        // Record how long the disagreement had already persisted before it was journaled,
+        // so a still-open anomaly reports the same duration as a finished one.
+        let elapsed_ms = duration_to_ms(elapsed_since(first_seen, now))
+        events.push(.Anomaly {
+            state: .Begin
+            anomaly: anomaly.clone()
+            duration_ms: .Some(elapsed_ms)
+        })
+        tracker.active.insert(key, Anomaly.Tracker.ActiveEntry {
+            anomaly: move anomaly
+            began: first_seen
+        })
+    }
+    events
+}

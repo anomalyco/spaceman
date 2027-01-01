@@ -1,0 +1,156 @@
+/// Offscreen preview scenes for the onboarding tour window.
+namespace spaceman_agent
+
+priv const ONBOARDING_PREVIEW_WIDTH_PT: u32 = 860u32
+priv const ONBOARDING_PREVIEW_HEIGHT_PT: u32 = 640u32
+
+@derive(Copy, Eq)
+priv enum OnboardingPreviewPermission {
+    Standard
+    WaitingProtected
+}
+
+priv fn preview_onboarding_inventory() -> spaceman.OnboardingPlan.Inventory {
+    let normal = spaceman.OnboardingPlan.Window {
+        resizable: true
+        width: 1200
+        height: 800
+    }
+    let small = spaceman.OnboardingPlan.Window {
+        resizable: false
+        width: 260
+        height: 360
+    }
+    spaceman.OnboardingPlan.Inventory {
+        apps: [
+            spaceman.OnboardingPlan.App {
+                bundle_id: BUNDLE_SAFARI
+                windows: [normal]
+            },
+            spaceman.OnboardingPlan.App {
+                bundle_id: BUNDLE_TERMINAL
+                windows: [normal]
+            },
+            spaceman.OnboardingPlan.App {
+                bundle_id: BUNDLE_MESSAGES
+                windows: [normal]
+            },
+            spaceman.OnboardingPlan.App {
+                bundle_id: BUNDLE_MAIL
+                windows: [normal]
+            },
+            spaceman.OnboardingPlan.App {
+                bundle_id: BUNDLE_NOTES
+                windows: [normal]
+            },
+            spaceman.OnboardingPlan.App {
+                bundle_id: BUNDLE_CALCULATOR
+                windows: [small]
+            },
+        ]
+        main: spaceman.OnboardingPlan.Lane {
+            width: 1512
+            workspaces: [preview_ws(1u8), preview_ws(2u8), preview_ws(3u8), preview_ws(4u8)]
+        }
+        secondary: .None
+    }
+}
+
+priv fn preview_onboarding_snapshot(
+    step: spaceman.OnboardingStep,
+    appearance: spaceman.macos.SettingsWindow.Appearance,
+    complete_demo: spaceman.ToggleState,
+    permission: OnboardingPreviewPermission,
+) -> spaceman.macos.OnboardingWindow.Snapshot {
+    let trusted = match step {
+        .Welcome | .Setup => false
+        .Arrange | .TryIt => true
+    }
+    let tiling = step is .TryIt
+    let status = spaceman.OnboardingSetupState {
+        accessibility: trusted
+        launch_at_login: tiling
+        tiling
+    }
+    let shortcuts = spaceman.Shortcuts.default()
+    let chords = spaceman.OnboardingDemo.chords(shortcuts, [])
+    let tour = spaceman.OnboardingTour.from_launch(.Welcome, status)
+    while tour.flow.step() != step {
+        if (tour.flow.step() is .Setup) && !trusted {
+            break
+        }
+        let _ = tour.flow.apply(.Continue)
+    }
+    if step is .Setup {
+        if permission is .WaitingProtected {
+            let _ = tour.flow.apply(.GrantAccessibility)
+        }
+        tour.conflicts = [
+            .StageManager,
+            .EdgeTiling,
+        ]
+    }
+    if step is .Arrange {
+        tour.board.set_inventory(preview_onboarding_inventory())
+    }
+    if step is .TryIt {
+        tour.note_arranged(chords)
+        if complete_demo.is_on() {
+            let at = std.time.Instant { ns: 1_000_000_000u64 }
+            let moves: [spaceman.OnboardingDemo.Move; 7] = [
+                .There,
+                .Back,
+                .Float,
+                .Float,
+                .Fullscreen,
+                .Back,
+                .Fullscreen,
+            ]
+            for action in moves {
+                let _ = tour.press(action, chords, at)
+            }
+            tour.play.rest()
+        }
+    }
+    let login_result: std.Result<spaceman.runtime.LoginItemStatus, str> =
+        if tiling { .Ok(.Enabled) } else { .Ok(.Disabled) }
+    let trust: spaceman.AccessibilityTrust = if trusted { .Trusted } else { .Untrusted }
+    let controller = onboarding_controller_new(login_result, trust)
+    controller.automatic = tiling
+    controller.tour = .Some(move tour)
+    let permission_list_name = match permission {
+        .Standard => "Accessibility"
+        .WaitingProtected => spaceman.macos.PERMISSION_LIST_27_3
+    }
+    let drag_support: spaceman.macos.PermissionGuide.DragSupport = match permission {
+        .Standard => .Supported
+        .WaitingProtected => .Protected
+    }
+    let permission_waiting_hint = spaceman.macos.PermissionGuide.instructions(
+        permission_list_name,
+        drag_support,
+    )
+    let options = OnboardingSnapshotOptions {
+        appearance
+        reduce_motion: true
+        permission_list_name
+        permission_waiting_hint
+        shortcuts
+        named_workspaces: []
+    }
+    onboarding_controller_build_snapshot(controller, options) ?? spaceman.macos.OnboardingWindow.Snapshot {}
+}
+
+priv fn preview_onboarding_scene(
+    step: spaceman.OnboardingStep,
+    appearance: spaceman.macos.SettingsWindow.Appearance,
+    complete_demo: spaceman.ToggleState,
+    permission: OnboardingPreviewPermission,
+) -> PreviewSpec {
+    let snapshot = preview_onboarding_snapshot(step, appearance, complete_demo, permission)
+    PreviewSpec {
+        scene: .Onboarding { snapshot: move snapshot }
+        width_pt: ONBOARDING_PREVIEW_WIDTH_PT
+        height_pt: ONBOARDING_PREVIEW_HEIGHT_PT
+    }
+}

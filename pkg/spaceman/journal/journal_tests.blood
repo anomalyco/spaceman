@@ -103,6 +103,24 @@ test "diff reports added, removed, and material changes only" {
     let ids = [(change.window, change.before.is_some(), change.after.is_some()) for change in changes]
     assert ids == [(2u32, true, true), (3u32, true, false), (4u32, false, true)]
     assert Arrangement.diff(after, after) == .None
+
+    let resized_displays: Vec<Rect> = [Rect { x: 0, y: 0, width: 1920, height: 1080 }]
+    let with_display = Arrangement {
+        displays: resized_displays.clone()
+        active: after.active.clone()
+        windows: after.windows.clone()
+    }
+    let .Some(.Diff {
+        active: display_active,
+        displays: display_change,
+        changes: display_changes,
+    }) = Arrangement.diff(after, with_display) else {
+        assert false
+        return
+    }
+    assert display_active == .None
+    assert display_change == .Some(resized_displays)
+    assert display_changes.is_empty()
 }
 
 test "anomalies are debounced and report their duration" {
@@ -440,6 +458,10 @@ test "doctor shows live input with an empty journal and hides the section otherw
 
 test "an unended secure input episode counts as still held" {
     let lines = [sample_journal_secure_input(1_000, .Begin, "Ghostty", .Some(1_500))]
+    let summary = Doctor.Summary.new(lines, 0, 31_000)
+    assert summary.secure_input_held.open == 1
+    assert summary.secure_input_held.longest_ms == 31_000
+    assert summary.secure_input_held.total_ms == 31_000
     let report = Doctor.summarize(lines, 0, 31_000, 0)
     assert report.contains("longest 31s, still held (Ghostty (1))")
 }
@@ -715,6 +737,59 @@ test "doctor helpers and formatting edge cases match oracle" {
     assert !report.contains("symbolic_cmd_tab_override:")
     assert report.contains("  secure_input_blocked: 1 (unreported (1))\n")
     assert report.contains("  event_tap_disabled_by_input: 1\n")
+
+    let five_bundles = std.BTreeMap.new<str, u64>()
+    five_bundles.insert("com.example.Alpha", 2)
+    five_bundles.insert("com.example.Beta", 5)
+    five_bundles.insert("com.example.Gamma", 2)
+    five_bundles.insert("com.example.Delta", 3)
+    five_bundles.insert("com.example.Epsilon", 1)
+    assert doctor_top_bundles(five_bundles)
+        == "com.example.Beta (5), com.example.Delta (3), com.example.Alpha (2), com.example.Gamma (2)"
+
+    let ws_one = WorkspaceId.one()
+    let ws_two = WorkspaceId.new(2)?
+    let wrong_lines = [
+        JournalLine {
+            t: 1_000
+            event: .WrongPlacement {
+                bundle_id: "com.example.Alpha"
+                window: 1
+                source: .Active
+                placed: ws_one
+                moved_to: ws_two
+                after_ms: 5_000
+            }
+        },
+        JournalLine {
+            t: 2_000
+            event: .WrongPlacement {
+                bundle_id: "com.example.Alpha"
+                window: 2
+                source: .Active
+                placed: ws_one
+                moved_to: ws_two
+                after_ms: 6_000
+            }
+        },
+        JournalLine {
+            t: 3_000
+            event: .WrongPlacement {
+                bundle_id: "com.example.Beta"
+                window: 3
+                source: .Rule
+                placed: ws_two
+                moved_to: ws_one
+                after_ms: 7_000
+            }
+        },
+    ]
+    let wrong_summary = Doctor.Summary.new(wrong_lines, 0, 10_000)
+    assert wrong_summary.wrong_placements() == 3
+    let wrong_report = Doctor.summarize(wrong_lines, 0, 10_000, 0)
+    assert wrong_report.contains("Wrong placements (moved by hand within 120s of being placed): 3\n")
+    assert wrong_report.contains("    2x opened on the active workspace: com.example.Alpha (2)\n")
+    assert wrong_report.contains("    1x routed by a rule: com.example.Beta (1)\n")
 }
 
 test "journal JSON unknown variant errors match serde OneOf wording" {
@@ -746,6 +821,20 @@ test "journal JSON unknown variant errors match serde OneOf wording" {
         .Ok(_) => ""
     }
     assert role_err == "unknown variant `bogus`, expected one of `tiled`, `floating`, `unowned`, `ignored`"
+
+    let state_cursor = parse_root_cursor(bad_bytes)?
+    let state_err = match try Anomaly.State.from_json_cursor(state_cursor) {
+        .Err(error) => error.message
+        .Ok(_) => ""
+    }
+    assert state_err == "unknown variant `bogus`, expected `begin` or `end`"
+
+    let kind_cursor = parse_root_cursor(bad_bytes)?
+    let kind_err = match try Anomaly.Kind.from_json_cursor(kind_cursor) {
+        .Err(error) => error.message
+        .Ok(_) => ""
+    }
+    assert kind_err == "unknown variant `bogus`, expected one of `leaked`, `stranded`, `parked_visible`, `unadopted`, `misplaced`, `constrained_overlap`, `missing`, `parking_exempt`"
 }
 
 test "describe_command_tab_override matches oracle wording across all states" {
