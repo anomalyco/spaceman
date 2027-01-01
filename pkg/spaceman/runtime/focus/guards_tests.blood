@@ -1,0 +1,584 @@
+/// Tests for guarded Finder-desktop keyboard handoff when closing or quitting the last window on a
+/// workspace (#1098, upstream `c5340e52` / `#1101`).
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct GuardsSuite {
+}
+
+@derive(Copy, Eq, Show)
+priv enum GuardsAppLiveness {
+    Exited
+    Running
+}
+
+priv const GUARDS_FINDER_PID: i32 = 9
+priv const GUARDS_PARKED_PID: i32 = 3
+
+priv fn GuardsSuite.win(pid: i32, id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(pid), id)
+}
+
+priv fn GuardsSuite.observe(
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+) -> spaceman.NativeObservation {
+    let applications: Vec<spaceman.AppObservation> = []
+    for (window, rect) in windows {
+        let single = test_observation_for("com.example.App${window.app.pid}", window, rect)
+        for entry in move single.applications {
+            applications.push(move entry)
+        }
+    }
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }
+}
+
+priv fn GuardsSuite.report(window: spaceman.PhysicalWindowId) needs { Backend.TestControl } {
+    Backend.TestControl.set_focused(.Some(window))
+    Backend.TestControl.set_frontmost(.Some(window.app))
+}
+
+priv fn GuardsSuite.last_key_input(seconds_ago: f64) needs { Backend.TestControl } {
+    fake_update_state { mut s =>
+        s.recent_input = .Some(RecentInput {
+            key_down: seconds_ago
+            mouse_down: 60.0
+            modifiers_changed: seconds_ago
+            command_held: false
+        })
+    }
+}
+
+priv fn GuardsSuite.desktop_focuses() -> Vec<spaceman.PhysicalWindowId> needs {
+    Backend.TestControl,
+} {
+    fake_inspect_state { s => s.desktop_focus_calls.clone() }
+}
+
+priv fn GuardsSuite.focus_calls() -> Vec<spaceman.PhysicalWindowId> needs { Backend.TestControl } {
+    let out: Vec<spaceman.PhysicalWindowId> = []
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Focus { window } {
+            out.push(window)
+        }
+    }
+    out
+}
+
+priv fn GuardsSuite.shows(
+    runtime: WorkspaceRuntime,
+    number: u8,
+    outputs: DisplayOutputs,
+) -> bool {
+    let target = test_ws(number)
+    visible_workspaces(runtime, outputs).any { resolved => resolved.workspace == target }
+}
+
+priv fn GuardsSuite.focused_workspace_id(
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) -> Option<str> needs { Backend } {
+    match runtime_state_snapshot(runtime, outputs).focused_workspace {
+        .Some(entry) => .Some(entry.workspace)
+        .None => .None
+    }
+}
+
+/// Sets up `closing` focused on workspace 1 (beside optional `neighbor`), with `parked` hidden on
+/// workspace 2 (plus any `extra_parked` bound to their owning workspaces before the initial cycle
+/// so `recover_unowned_parked` keeps them parked), and Finder configured as `desktop_app`.
+priv fn GuardsSuite.rig(
+    closing: spaceman.PhysicalWindowId,
+    neighbor: Option<spaceman.PhysicalWindowId>,
+    parked: spaceman.PhysicalWindowId,
+    extra_parked: [(spaceman.PhysicalWindowId, spaceman.WorkspaceId)],
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let shown: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [(closing, test_frame(50))]
+    if neighbor is .Some(other) {
+        shown.push((other, test_frame(50)))
+    }
+    let parked_entries: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> =
+        [(parked, test_frame(50))]
+    for (extra, _) in extra_parked {
+        parked_entries.push((extra, test_frame(50)))
+    }
+    let observation = GuardsSuite.observe(shown.view_of())
+    fake_update_state { mut s =>
+        s.desktop_app = .Some(test_app(GUARDS_FINDER_PID))
+        s.observation = .Some(observation.clone())
+        s.frames.insert(parked, test_main_parked_frame(test_frame(50)))
+        for (extra, _) in extra_parked {
+            s.frames.insert(extra, test_main_parked_frame(test_frame(50)))
+        }
+        for (window, rect) in shown {
+            s.frames.insert(window, rect)
+        }
+    }
+    let runtime = test_runtime_with_parked(parked_entries.view_of())
+    for (window, _) in shown {
+        test_bind(mut runtime, test_ws(1), window)
+    }
+    test_bind(mut runtime, test_ws(2), parked)
+    for (extra, owner) in extra_parked {
+        test_bind(mut runtime, owner, extra)
+    }
+    GuardsSuite.report(closing)
+    GuardsSuite.last_key_input(60.0)
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    assert GuardsSuite.shows(runtime, 1, test_outputs())
+    for (extra, _) in extra_parked {
+        assert park_table_contains(runtime.parked, extra)
+    }
+    let _ = Backend.TestControl.take_calls()
+    runtime
+}
+
+/// Closes `closing` on a key press 50 ms ago; its app exits unless `liveness` is `.Running`.
+priv fn GuardsSuite.close(
+    closing: spaceman.PhysicalWindowId,
+    liveness: GuardsAppLiveness,
+) needs { Backend.TestControl } {
+    Backend.TestControl.advance(spaceman.duration_from_ms(5_000))
+    GuardsSuite.last_key_input(0.05)
+    fake_update_state { mut s =>
+        let _ = s.frames.remove(closing)
+        let running = std.BTreeSet.new<spaceman.AppInstanceId>()
+        s.frames.for_each { window, _ =>
+            let _ = running.insert(window.app)
+        }
+        if liveness is .Running {
+            let _ = running.insert(closing.app)
+        }
+        s.running_apps = .Some(move running)
+        if s.observation.take() is .Some(current) {
+            let kept: Vec<spaceman.AppObservation> = []
+            for entry in move current.applications {
+                let belongs = match entry {
+                    .Complete { app, .. } => app.id == closing.app
+                    _ => false
+                }
+                if !belongs {
+                    kept.push(move entry)
+                }
+            }
+            s.observation = .Some(spaceman.NativeObservation {
+                cycle: current.cycle
+                mouse_down: current.mouse_down
+                applications: move kept
+            })
+        }
+    }
+}
+
+test "guards: quitting last window hands keyboard to desktop once and clears on desktop focus" {
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let finder = test_app(GUARDS_FINDER_PID)
+        let runtime = GuardsSuite.rig(closing, .None, parked, [])
+        GuardsSuite.close(closing, .Exited)
+        GuardsSuite.report(parked)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert park_table_contains(runtime.parked, parked)
+        assert GuardsSuite.desktop_focuses() == [parked]
+        let logs = Backend.TestControl.recorded_logs()
+        assert logs.any { line =>
+            line == "focus follow: no window left to focus; gave the keyboard to the desktop"
+        }
+
+        // Finder's desktop takes focus: stay on workspace 1 and clear the departure guard.
+        fake_update_state { mut s =>
+            s.focused = .None
+            s.frontmost = .Some(finder)
+            s.focus_on_desktop = true
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.focused_workspace_id(runtime, test_outputs()) == .Some("1")
+        assert focus_tracker_guard(runtime.focus).is_none()
+
+        // Choosing the parked window later switches to workspace 2.
+        fake_update_state { mut s =>
+            s.focus_on_desktop = false
+        }
+        GuardsSuite.report(parked)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 2, test_outputs())
+    }
+}
+
+test "guards: delayed window report after quit waits for concrete holder before desktop focus" {
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let runtime = GuardsSuite.rig(closing, .None, parked, [])
+        GuardsSuite.close(closing, .Exited)
+
+        // App activates before Accessibility reports its focused window.
+        Backend.TestControl.set_focused(.None)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        Backend.TestControl.advance_ms(50)
+        GuardsSuite.last_key_input(0.1)
+        Backend.TestControl.set_frontmost(.Some(parked.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.desktop_focuses().is_empty()
+
+        GuardsSuite.report(parked)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.desktop_focuses() == [parked]
+    }
+}
+
+test "guards: delayed window report from multi-workspace app hands off once holder arrives" {
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let parked_other = GuardsSuite.win(GUARDS_PARKED_PID, 31)
+        let runtime = GuardsSuite.rig(closing, .None, parked, [(parked_other, test_ws(3))])
+        GuardsSuite.close(closing, .Exited)
+
+        Backend.TestControl.set_focused(.None)
+        Backend.TestControl.set_frontmost(.Some(parked.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.desktop_focuses().is_empty()
+
+        GuardsSuite.report(parked)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.desktop_focuses() == [parked]
+    }
+}
+
+test "guards: quitting beside another visible window focuses neighbor instead of desktop" {
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let neighbor = GuardsSuite.win(2, 20)
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let runtime = GuardsSuite.rig(closing, .Some(neighbor), parked, [])
+        GuardsSuite.close(closing, .Exited)
+        GuardsSuite.report(parked)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert test_focused() == .Some(neighbor)
+        assert GuardsSuite.desktop_focuses().is_empty()
+    }
+}
+
+test "guards: same-app close of last visible window hands keyboard to desktop" {
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let parked = GuardsSuite.win(1, 11)
+        let runtime = GuardsSuite.rig(closing, .None, parked, [])
+        GuardsSuite.close(closing, .Running)
+        GuardsSuite.report(parked)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.desktop_focuses() == [parked]
+    }
+}
+
+test "guards: same-app minimize or hide keeps workspace without focusing desktop" {
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let parked = GuardsSuite.win(1, 11)
+        let runtime = GuardsSuite.rig(closing, .None, parked, [])
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(closing)
+        }
+        GuardsSuite.report(parked)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.desktop_focuses().is_empty()
+    }
+}
+
+test "guards: skips desktop focus when Finder owns a parked window" {
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let finder_win = GuardsSuite.win(GUARDS_FINDER_PID, 90)
+        let runtime = GuardsSuite.rig(closing, .None, parked, [(finder_win, test_ws(3))])
+        GuardsSuite.close(closing, .Exited)
+        GuardsSuite.report(parked)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert park_table_contains(runtime.parked, finder_win)
+        assert GuardsSuite.desktop_focuses().is_empty()
+    }
+
+    // Also exercise the `runtime.parked` check directly when Finder's parked window has no
+    // workspace binding (before `recover_unowned_parked` could run).
+    provide { Backend.Memory } {
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let finder_win = GuardsSuite.win(GUARDS_FINDER_PID, 95)
+        fake_update_state { mut s =>
+            s.desktop_app = .Some(finder_win.app)
+        }
+        let runtime = test_runtime_with_parked([
+            (parked, test_frame(50)),
+            (finder_win, test_frame(50)),
+        ])
+        assert !runtime.workspaces.app_owns_windows(finder_win.app)
+        assert focus_requests_app_owns_tracked_window(runtime, finder_win.app)
+        focus_requests_leave_focus_to_desktop(mut runtime, parked)
+        assert GuardsSuite.desktop_focuses().is_empty()
+    }
+}
+
+test "guards: skips desktop focus when Finder owns a tiled, floating, pinned, or scratchpad window" {
+    // Tiled on another workspace (not parked).
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let finder_win = GuardsSuite.win(GUARDS_FINDER_PID, 91)
+        let runtime = GuardsSuite.rig(closing, .None, parked, [])
+        test_bind(mut runtime, test_ws(3), finder_win)
+        GuardsSuite.close(closing, .Exited)
+        GuardsSuite.report(parked)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.focus_calls().is_empty()
+        assert GuardsSuite.desktop_focuses().is_empty()
+    }
+
+    // Floating on another workspace (not parked).
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let finder_win = GuardsSuite.win(GUARDS_FINDER_PID, 92)
+        let runtime = GuardsSuite.rig(closing, .None, parked, [])
+        runtime.workspaces.float(finder_win, test_ws(3), .Manual)
+        GuardsSuite.close(closing, .Exited)
+        GuardsSuite.report(parked)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.focus_calls().is_empty()
+        assert GuardsSuite.desktop_focuses().is_empty()
+    }
+
+    // Pinned float on another workspace (set aside so it is not chosen as a fallback on ws 1).
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let finder_win = GuardsSuite.win(GUARDS_FINDER_PID, 93)
+        let runtime = GuardsSuite.rig(closing, .None, parked, [])
+        runtime.workspaces.float(finder_win, test_ws(3), .Manual)
+        assert runtime.workspaces.pin(finder_win)
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(finder_win)
+        }
+        GuardsSuite.close(closing, .Exited)
+        GuardsSuite.report(parked)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.focus_calls().is_empty()
+        assert GuardsSuite.desktop_focuses().is_empty()
+    }
+
+    // Hidden scratchpad window (not in `runtime.parked`).
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let finder_win = GuardsSuite.win(GUARDS_FINDER_PID, 94)
+        let runtime = GuardsSuite.rig(closing, .None, parked, [])
+        assert runtime.workspaces.stash(finder_win, .None)
+        GuardsSuite.close(closing, .Exited)
+        GuardsSuite.report(parked)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.focus_calls().is_empty()
+        assert GuardsSuite.desktop_focuses().is_empty()
+    }
+}
+
+test "guards: skips desktop focus when desktop_application is None" {
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let runtime = GuardsSuite.rig(closing, .None, parked, [])
+        fake_update_state { mut s =>
+            s.desktop_app = .None
+        }
+        GuardsSuite.close(closing, .Exited)
+        GuardsSuite.report(parked)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.desktop_focuses().is_empty()
+    }
+}
+
+test "guards: skips desktop focus when holder is not parked" {
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let unparked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let observation = GuardsSuite.observe([(closing, test_frame(50))])
+        fake_update_state { mut s =>
+            s.desktop_app = .Some(test_app(GUARDS_FINDER_PID))
+            s.observation = .Some(observation.clone())
+            s.frames.insert(closing, test_frame(50))
+            s.frames.insert(unparked, test_main_parked_frame(test_frame(50)))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, test_ws(1), closing)
+        GuardsSuite.report(closing)
+        GuardsSuite.last_key_input(60.0)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        // Bind `unparked` on hidden workspace 2 after the setup cycle so it is not in `parked`
+        // when `settle_cycle_focus` guards the exit handoff.
+        test_bind(mut runtime, test_ws(2), unparked)
+        assert !park_table_contains(runtime.parked, unparked)
+        GuardsSuite.close(closing, .Exited)
+        GuardsSuite.report(unparked)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.desktop_focuses().is_empty()
+    }
+}
+
+test "guards: still-running app closing its window follows newly activated app" {
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let runtime = GuardsSuite.rig(closing, .None, parked, [])
+        GuardsSuite.close(closing, .Running)
+        GuardsSuite.report(parked)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 2, test_outputs())
+        assert GuardsSuite.desktop_focuses().is_empty()
+    }
+}
+
+test "guards: dual-display emptied workspace keeps focused_workspace after desktop handoff" {
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let secondary = GuardsSuite.win(4, 40)
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let finder = test_app(GUARDS_FINDER_PID)
+        let secondary_frame = test_frame(1050)
+        let observation = GuardsSuite.observe([
+            (closing, test_frame(50)),
+            (secondary, secondary_frame),
+        ])
+        fake_update_state { mut s =>
+            s.desktop_app = .Some(finder)
+            s.observation = .Some(observation.clone())
+            s.frames.insert(closing, test_frame(50))
+            s.frames.insert(secondary, secondary_frame)
+            s.frames.insert(parked, test_main_parked_frame(test_frame(50)))
+        }
+        let runtime = test_runtime_with_parked([(parked, test_frame(50))])
+        test_bind(mut runtime, test_ws(1), closing)
+        test_bind(mut runtime, test_ws(6), secondary)
+        test_bind(mut runtime, test_ws(2), parked)
+        GuardsSuite.report(closing)
+        GuardsSuite.last_key_input(60.0)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.shows(runtime, 6, test_outputs())
+
+        GuardsSuite.close(closing, .Exited)
+        GuardsSuite.report(parked)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.shows(runtime, 6, test_outputs())
+        assert GuardsSuite.desktop_focuses() == [parked]
+        assert GuardsSuite.focused_workspace_id(runtime, test_outputs()) == .Some("1")
+
+        fake_update_state { mut s =>
+            s.focused = .None
+            s.frontmost = .Some(finder)
+            s.focus_on_desktop = true
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.shows(runtime, 6, test_outputs())
+        assert GuardsSuite.focused_workspace_id(runtime, test_outputs()) == .Some("1")
+    }
+}
+
+test "guards: failed desktop focus does not log or retry on later cycles" {
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let runtime = GuardsSuite.rig(closing, .None, parked, [])
+        fake_update_state { mut s =>
+            s.focus_desktop_succeeds = false
+        }
+        GuardsSuite.close(closing, .Exited)
+        GuardsSuite.report(parked)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.desktop_focuses() == [parked]
+        for line in Backend.TestControl.recorded_logs() {
+            assert !line.contains("gave the keyboard to the desktop")
+        }
+    }
+}
+
+test "guards: foreign-homed pinned float standing on emptied workspace takes focus before desktop" {
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let parked = GuardsSuite.win(GUARDS_PARKED_PID, 30)
+        let pin = GuardsSuite.win(5, 50)
+        let runtime = GuardsSuite.rig(closing, .None, parked, [])
+        let pin_rect = test_frame(200)
+        runtime.workspaces.float(pin, test_ws(3), .Manual)
+        assert runtime.workspaces.pin(pin)
+        let obs = GuardsSuite.observe([(closing, test_frame(50)), (pin, pin_rect)])
+        fake_update_state { mut s =>
+            s.frames.insert(pin, pin_rect)
+            s.observation = .Some(obs.clone())
+        }
+        GuardsSuite.close(closing, .Exited)
+        GuardsSuite.report(parked)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.focus_calls() == [pin]
+        assert GuardsSuite.desktop_focuses().is_empty()
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((pin, test_ws(1)))
+    }
+}
+
+test "guards: same-app delayed window report hands off to desktop once sibling arrives" {
+    provide { Backend.Memory } {
+        let closing = GuardsSuite.win(1, 10)
+        let sibling = GuardsSuite.win(1, 11)
+        let runtime = GuardsSuite.rig(closing, .None, sibling, [])
+        GuardsSuite.close(closing, .Running)
+
+        Backend.TestControl.set_focused(.None)
+        Backend.TestControl.set_frontmost(.Some(sibling.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.desktop_focuses().is_empty()
+
+        GuardsSuite.report(sibling)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert GuardsSuite.shows(runtime, 1, test_outputs())
+        assert GuardsSuite.desktop_focuses() == [sibling]
+    }
+}

@@ -915,6 +915,8 @@ uint32_t spaceman_mac_set_window_frame(
 );
 uint8_t spaceman_mac_raise_window(const SmWindowId *window);
 uint8_t spaceman_mac_focus_window(const SmWindowId *window);
+int32_t spaceman_mac_desktop_app(SmAppId *out_app);
+uint8_t spaceman_mac_focus_desktop(const SmWindowId *holder);
 uint8_t spaceman_mac_warp_pointer(const SmPoint *point);
 uint8_t spaceman_mac_window_has_multiple_tabs(const SmWindowId *window);
 int32_t spaceman_mac_detach_tab(

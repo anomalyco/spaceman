@@ -15,6 +15,9 @@ priv struct PlatformSpyState {
     priv restore_writes: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>
     priv observation: Option<spaceman.NativeObservation>
     priv focused: Option<spaceman.PhysicalWindowId>
+    priv desktop_app: Option<spaceman.AppInstanceId>
+    priv focus_desktop_result: bool
+    priv desktop_focus_calls: Vec<spaceman.PhysicalWindowId>
 }
 
 priv fn platform_spy_state_new() -> PlatformSpyState {
@@ -30,6 +33,9 @@ priv fn platform_spy_state_new() -> PlatformSpyState {
         restore_writes: []
         observation: .None
         focused: .None
+        desktop_app: .None
+        focus_desktop_result: false
+        desktop_focus_calls: []
     }
 }
 
@@ -297,6 +303,15 @@ priv layer Platform.Spy(
     }
     fn raise_window(_window: spaceman.PhysicalWindowId) -> bool { false }
     fn focus_window(_window: spaceman.PhysicalWindowId) -> bool { false }
+    fn desktop_application() -> Option<spaceman.AppInstanceId> {
+        state.with_mutex { s => s.desktop_app }
+    }
+    fn focus_desktop(holder: spaceman.PhysicalWindowId) -> bool {
+        state.with_mutex { mut s =>
+            s.desktop_focus_calls.push(holder)
+            s.focus_desktop_result
+        }
+    }
     fn warp_pointer(_point: (i32, i32)) -> bool { false }
     fn window_has_multiple_tabs(_window: spaceman.PhysicalWindowId) -> bool { false }
     fn detach_tab(_window: spaceman.PhysicalWindowId) -> spaceman.runtime.TabDetachResult {
@@ -536,6 +551,45 @@ test "backend_live_logs_slow_parked_write_and_flush_timeout" {
         let logged = test_read_text(log_path) ?? ""
         assert count_lines_containing(logged, "slow parked-window state write:") == 1u64
         assert count_lines_containing(logged, "state writes still pending after 5s") == 1u64
+    }
+}
+
+test "backend_live_forwards_desktop_focus" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-be-desktop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        let log_path = paths.agent_log.clone()
+        let (writer, runner) = StateWriter.new("")
+        let finder = spaceman.AppInstanceId.new(9, 100u64)
+        let holder = spaceman.PhysicalWindowId.new(spaceman.AppInstanceId.new(42, 99u64), 7u32)
+        let initial = platform_spy_state_new()
+        initial.desktop_app = .Some(finder)
+        initial.focus_desktop_result = true
+        let spy = std.sync.Shared.new_mutex<PlatformSpyState>(move initial)
+        let spy_for_layer = spy.share()
+
+        let (reported_finder, accepted) = provide {
+            Platform.Spy(move spy_for_layer),
+            Log.AgentFile(move log_path),
+            Backend.Live(move paths, move writer),
+        } {
+            let app = spaceman.runtime.Backend.desktop_application()
+            let ok = spaceman.runtime.Backend.focus_desktop(holder)
+            (app, ok)
+        }
+        StateWriter.release_runner(move runner)
+
+        let calls = spy.with_mutex { s => s.desktop_focus_calls.clone() }
+        std.sync.Shared.release_mutex(move spy)
+        assert reported_finder == .Some(finder)
+        assert accepted
+        assert calls == [holder]
     }
 }
 

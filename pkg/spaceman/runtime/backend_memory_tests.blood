@@ -99,6 +99,12 @@ pub struct FakeBackendState {
     priv frontmost: Option<spaceman.AppInstanceId>
     /// The frontmost app's focus is Finder's desktop (a desktop item selected).
     priv focus_on_desktop: bool
+    /// Running Finder instance returned by `Backend.desktop_application`.
+    priv desktop_app: Option<spaceman.AppInstanceId>
+    /// Whether `Backend.focus_desktop` reports success.
+    priv focus_desktop_succeeds: bool
+    /// Holders passed to `Backend.focus_desktop`, in order.
+    priv desktop_focus_calls: Vec<spaceman.PhysicalWindowId>
     priv observation: Option<spaceman.NativeObservation>
     /// Optional FIFO queue of observations consumed before falling back to `observation`.
     priv snapshot_queue: Vec<spaceman.NativeObservation>
@@ -272,6 +278,9 @@ priv fn fake_backend_state_new() -> FakeBackendState {
         focused: .None
         frontmost: .None
         focus_on_desktop: false
+        desktop_app: .None
+        focus_desktop_succeeds: true
+        desktop_focus_calls: []
         observation: .None
         snapshot_queue: []
         snapshot_error: .None
@@ -1310,6 +1319,17 @@ pub layer Backend.Memory: Backend, Backend.TestControl {
                 s.frontmost = .Some(window.app)
                 true
             }
+        }
+    }
+
+    fn desktop_application() -> Option<spaceman.AppInstanceId> {
+        state.with_mutex { s => s.desktop_app }
+    }
+
+    fn focus_desktop(holder: spaceman.PhysicalWindowId) -> bool {
+        state.with_mutex { mut s =>
+            s.desktop_focus_calls.push(holder)
+            s.focus_desktop_succeeds
         }
     }
 

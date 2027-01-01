@@ -213,6 +213,8 @@ pub shareable service Platform {
     ) -> Vec<spaceman.runtime.ApplyResult>
     fn raise_window(window: spaceman.PhysicalWindowId) -> bool
     fn focus_window(window: spaceman.PhysicalWindowId) -> bool
+    fn desktop_application() -> Option<spaceman.AppInstanceId>
+    fn focus_desktop(holder: spaceman.PhysicalWindowId) -> bool
     fn warp_pointer(point: (i32, i32)) -> bool
     fn window_has_multiple_tabs(window: spaceman.PhysicalWindowId) -> bool
     fn detach_tab(window: spaceman.PhysicalWindowId) -> spaceman.runtime.TabDetachResult
@@ -1225,6 +1227,21 @@ pub layer Platform.Live: Platform needs { WorkerNative } {
     fn focus_window(window: spaceman.PhysicalWindowId) -> bool {
         if !(std.os.target() is .MacOs) { return false }
         WorkerNative.focus_window(abi_window_from(window)) != 0u8
+    }
+
+    fn desktop_application() -> Option<spaceman.AppInstanceId> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let out = abi_app_zero()
+        if WorkerNative.desktop_app(mut out) == SM_OK {
+            .Some(abi_app_to(out))
+        } else {
+            .None
+        }
+    }
+
+    fn focus_desktop(holder: spaceman.PhysicalWindowId) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.focus_desktop(abi_window_from(holder)) != 0u8
     }
 
     fn warp_pointer(point: (i32, i32)) -> bool {

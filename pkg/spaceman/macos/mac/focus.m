@@ -738,6 +738,319 @@ uint8_t spaceman_mac_focus_window(const SmWindowId *window) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* Finder desktop focus handoff (`apply/desktop.rs`, #1098)                  */
+/* ------------------------------------------------------------------------- */
+
+/* Minimum width and height (points) for a Finder-owned layer-0 WindowServer
+ * entry to count as a real window on another Space. Idle Finder registers
+ * small/strip layer-0 surfaces (e.g. 64x64 and menu-bar-height strips) even
+ * with zero open windows; on the active Space `AXWindows` already catches
+ * Finder windows of any size. */
+#define SM_FINDER_MIN_WINDOW_EXTENT 100.0
+
+static NSRunningApplication *sm_running_finder(void) {
+    return [NSRunningApplication
+        runningApplicationsWithBundleIdentifier:@"com.apple.finder"].firstObject;
+}
+
+/* Finder lists its desktop as an `AXScrollArea`, not always with the
+ * `AXDesktop` subrole. An entry whose role is unreadable may be a window. */
+static bool sm_is_finder_desktop_entry(CFStringRef role, CFStringRef subrole) {
+    if (role != NULL
+        && CFStringCompare(role, CFSTR("AXScrollArea"), 0) == kCFCompareEqualTo) {
+        return true;
+    }
+    return sm_ax_is_desktop_role(role, subrole);
+}
+
+/* Whether a `CGWindowListCopyWindowInfo` dictionary (never reading
+ * `kCGWindowName`) represents a Finder-owned window that should block desktop
+ * activation. Fails closed on Finder-owned entries with missing or malformed
+ * layer or bounds, and treats missing alpha as 1.0 via `sm_ws_alpha`. */
+static bool sm_finder_window_blocks_desktop(CFDictionaryRef entry, int32_t finder_pid) {
+    if (entry == NULL || finder_pid <= 0) {
+        return false;
+    }
+    int64_t owner_pid = 0;
+    if (!sm_dict_i64(entry, kCGWindowOwnerPID, &owner_pid)
+        || owner_pid != (int64_t)finder_pid) {
+        return false;
+    }
+    int64_t layer = 0;
+    if (!sm_dict_i64(entry, kCGWindowLayer, &layer)) {
+        return true;
+    }
+    if (layer != SM_LAYER_NORMAL) {
+        return false;
+    }
+    double alpha = sm_ws_alpha(entry);
+    if (!isfinite(alpha) || alpha < 0.0) {
+        return true;
+    }
+    if (alpha == 0.0) {
+        return false;
+    }
+    const void *bounds_raw = CFDictionaryGetValue(entry, kCGWindowBounds);
+    if (bounds_raw == NULL || CFGetTypeID((CFTypeRef)bounds_raw) != CFDictionaryGetTypeID()) {
+        return true;
+    }
+    CGRect rect = CGRectZero;
+    if (!CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)bounds_raw, &rect)) {
+        return true;
+    }
+    if (!isfinite(rect.origin.x) || !isfinite(rect.origin.y)
+        || !isfinite(rect.size.width) || !isfinite(rect.size.height)
+        || rect.size.width < 0.0 || rect.size.height < 0.0) {
+        return true;
+    }
+    return rect.size.width >= SM_FINDER_MIN_WINDOW_EXTENT
+        && rect.size.height >= SM_FINDER_MIN_WINDOW_EXTENT;
+}
+
+/* Returns true (fail closed) when `list` is NULL or contains any blocking
+ * Finder-owned window across any Space (onscreen or offscreen). */
+static bool sm_finder_cg_list_has_blocking_window(CFArrayRef list, int32_t finder_pid) {
+    if (list == NULL) {
+        return true;
+    }
+    CFIndex count = CFArrayGetCount(list);
+    for (CFIndex i = 0; i < count; i++) {
+        const void *raw = CFArrayGetValueAtIndex(list, i);
+        if (raw == NULL || CFGetTypeID((CFTypeRef)raw) != CFDictionaryGetTypeID()) {
+            continue;
+        }
+        if (sm_finder_window_blocks_desktop((CFDictionaryRef)raw, finder_pid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether Finder answers `AXWindows` and every entry is its desktop. An empty
+ * `AXWindows` array with `kAXErrorSuccess` counts as desktop-only; any failure
+ * or unexpected element fails closed. */
+static bool sm_finder_lists_only_desktop(AXUIElementRef finder_el) {
+    if (finder_el == NULL) {
+        return false;
+    }
+    AXError err = kAXErrorSuccess;
+    CFTypeRef raw = sm_ax_copy_attr(finder_el, CFSTR("AXWindows"), &err);
+    if (err != kAXErrorSuccess || raw == NULL || CFGetTypeID(raw) != CFArrayGetTypeID()) {
+        if (raw != NULL) {
+            CFRelease(raw);
+        }
+        return false;
+    }
+    CFArrayRef windows = (CFArrayRef)raw;
+    CFIndex count = CFArrayGetCount(windows);
+    bool only_desktop = true;
+    for (CFIndex i = 0; i < count; i++) {
+        const void *item = CFArrayGetValueAtIndex(windows, i);
+        if (item == NULL || CFGetTypeID((CFTypeRef)item) != AXUIElementGetTypeID()) {
+            only_desktop = false;
+            break;
+        }
+        AXUIElementRef entry = (AXUIElementRef)item;
+        sm_ax_set_timeout(entry, SM_AX_TIMEOUT_DEFAULT_SEC);
+        AXError role_err = kAXErrorSuccess;
+        CFTypeRef role_raw = sm_ax_copy_attr(entry, CFSTR("AXRole"), &role_err);
+        AXError sub_err = kAXErrorSuccess;
+        CFTypeRef sub_raw = sm_ax_copy_attr(entry, CFSTR("AXSubrole"), &sub_err);
+        CFStringRef role = (role_err == kAXErrorSuccess
+            && role_raw != NULL
+            && CFGetTypeID(role_raw) == CFStringGetTypeID())
+            ? (CFStringRef)role_raw
+            : NULL;
+        CFStringRef subrole = (sub_err == kAXErrorSuccess
+            && sub_raw != NULL
+            && CFGetTypeID(sub_raw) == CFStringGetTypeID())
+            ? (CFStringRef)sub_raw
+            : NULL;
+        bool is_desktop = sm_is_finder_desktop_entry(role, subrole);
+        if (role_raw != NULL) {
+            CFRelease(role_raw);
+        }
+        if (sub_raw != NULL) {
+            CFRelease(sub_raw);
+        }
+        if (!is_desktop) {
+            only_desktop = false;
+            break;
+        }
+    }
+    CFRelease(windows);
+    return only_desktop;
+}
+
+typedef struct SmDesktopFocusOps {
+    bool (*finder_ready)(void *context, int32_t *out_pid);
+    bool (*ax_lists_only_desktop)(void *context);
+    bool (*cg_has_no_blocking_window)(void *context, int32_t finder_pid);
+    bool (*focused_window)(void *context, SmWindowId *out_window);
+    bool (*finder_still_ready)(void *context);
+    bool (*set_frontmost)(void *context);
+    bool (*activate_app)(void *context);
+    void *context;
+} SmDesktopFocusOps;
+
+static bool sm_focus_desktop_with(
+    const SmWindowId *holder,
+    int32_t own_pid,
+    const SmDesktopFocusOps *ops
+) {
+    if (holder == NULL || ops == NULL
+        || holder->pid <= 0 || holder->window_id == 0u
+        || (own_pid > 0 && holder->pid == own_pid)) {
+        return false;
+    }
+    int32_t finder_pid = 0;
+    if (!ops->finder_ready(ops->context, &finder_pid)
+        || finder_pid <= 0
+        || finder_pid == holder->pid
+        || (own_pid > 0 && finder_pid == own_pid)) {
+        return false;
+    }
+    if (!ops->ax_lists_only_desktop(ops->context)) {
+        return false;
+    }
+    if (!ops->cg_has_no_blocking_window(ops->context, finder_pid)) {
+        return false;
+    }
+    SmWindowId current = { 0, 0, 0 };
+    if (!ops->focused_window(ops->context, &current) || !sm_win_id_equal(current, *holder)) {
+        return false;
+    }
+    if (!ops->finder_still_ready(ops->context)) {
+        return false;
+    }
+    /* Both ways, as for a window: macOS 14+ honors `AXFrontmost`, and AppKit
+     * activation with empty options avoids raising or reopening windows. */
+    bool frontmost = ops->set_frontmost(ops->context);
+    bool activated = ops->activate_app(ops->context);
+    return frontmost || activated;
+}
+
+typedef struct SmLiveDesktopContext {
+    __unsafe_unretained NSRunningApplication *finder;
+    AXUIElementRef app_el;
+    int32_t pid;
+} SmLiveDesktopContext;
+
+static bool sm_live_desktop_finder_ready(void *raw, int32_t *out_pid) {
+    SmLiveDesktopContext *state = (SmLiveDesktopContext *)raw;
+    NSRunningApplication *finder = state->finder;
+    if (finder == nil || finder.hidden || finder.terminated) {
+        return false;
+    }
+    int32_t pid = (int32_t)finder.processIdentifier;
+    if (pid <= 0 || sm_is_own_pid(pid)) {
+        return false;
+    }
+    state->pid = pid;
+    *out_pid = pid;
+    return true;
+}
+
+static bool sm_live_desktop_ax_only(void *raw) {
+    SmLiveDesktopContext *state = (SmLiveDesktopContext *)raw;
+    if (state->app_el == NULL) {
+        state->app_el = sm_ax_create_app(state->pid, SM_AX_TIMEOUT_DEFAULT_SEC);
+    }
+    return sm_finder_lists_only_desktop(state->app_el);
+}
+
+static bool sm_live_desktop_cg_clear(void *raw, int32_t finder_pid) {
+    (void)raw;
+    CFArrayRef list = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    bool blocked = sm_finder_cg_list_has_blocking_window(list, finder_pid);
+    if (list != NULL) {
+        CFRelease(list);
+    }
+    return !blocked;
+}
+
+static bool sm_live_desktop_focused_window(void *raw, SmWindowId *out_window) {
+    (void)raw;
+    return spaceman_mac_focused_window(out_window) == SM_OK;
+}
+
+static bool sm_live_desktop_finder_still_ready(void *raw) {
+    SmLiveDesktopContext *state = (SmLiveDesktopContext *)raw;
+    NSRunningApplication *finder = state->finder;
+    return finder != nil && !finder.hidden && !finder.terminated;
+}
+
+static bool sm_live_desktop_set_frontmost(void *raw) {
+    SmLiveDesktopContext *state = (SmLiveDesktopContext *)raw;
+    if (state->app_el == NULL) {
+        return false;
+    }
+    return AXUIElementSetAttributeValue(state->app_el, CFSTR("AXFrontmost"), kCFBooleanTrue)
+        == kAXErrorSuccess;
+}
+
+static bool sm_live_desktop_activate_app(void *raw) {
+    SmLiveDesktopContext *state = (SmLiveDesktopContext *)raw;
+    if (state->finder == nil) {
+        return false;
+    }
+    return [state->finder activateWithOptions:(NSApplicationActivationOptions)0] != NO;
+}
+
+int32_t spaceman_mac_desktop_app(SmAppId *out_app) {
+    if (out_app == NULL) {
+        return SM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        NSRunningApplication *finder = sm_running_finder();
+        if (finder == nil || finder.terminated) {
+            return SM_ERR_NOT_FOUND;
+        }
+        int32_t pid = (int32_t)finder.processIdentifier;
+        if (pid <= 0 || sm_is_own_pid(pid)) {
+            return SM_ERR_NOT_FOUND;
+        }
+        out_app->launched_at = sm_launch_time_for_app(finder, pid);
+        out_app->pid = pid;
+        out_app->reserved = 0;
+        return SM_OK;
+    }
+}
+
+uint8_t spaceman_mac_focus_desktop(const SmWindowId *holder) {
+    if (holder == NULL || holder->pid <= 0 || holder->window_id == 0u
+        || sm_is_own_pid(holder->pid)) {
+        return 0u;
+    }
+    @autoreleasepool {
+        __attribute__((objc_precise_lifetime)) NSRunningApplication *finder = sm_running_finder();
+        SmLiveDesktopContext state = {
+            .finder = finder,
+            .app_el = NULL,
+            .pid = 0,
+        };
+        SmDesktopFocusOps ops = {
+            .finder_ready = sm_live_desktop_finder_ready,
+            .ax_lists_only_desktop = sm_live_desktop_ax_only,
+            .cg_has_no_blocking_window = sm_live_desktop_cg_clear,
+            .focused_window = sm_live_desktop_focused_window,
+            .finder_still_ready = sm_live_desktop_finder_still_ready,
+            .set_frontmost = sm_live_desktop_set_frontmost,
+            .activate_app = sm_live_desktop_activate_app,
+            .context = &state,
+        };
+        bool ok = sm_focus_desktop_with(holder, (int32_t)getpid(), &ops);
+        if (state.app_el != NULL) {
+            CFRelease(state.app_el);
+        }
+        return ok ? 1u : 0u;
+    }
+}
+
+/* ------------------------------------------------------------------------- */
 /* Pure parity test hooks (`focus.m`)                                        */
 /* ------------------------------------------------------------------------- */
 
@@ -1183,4 +1496,301 @@ SM_TEST_HOOK int32_t spaceman_mac_test_focus_sequence(
     out_info[4] = state.all_sleeps_equal_poll ? 1u : 0u;
     out_info[5] = reasserts;
     return (int32_t)state.call_count;
+}
+
+typedef struct SmMockDesktopState {
+    bool finder_present;
+    bool finder_hidden;
+    bool finder_terminated;
+    int32_t finder_pid;
+    bool ax_only_desktop;
+    bool cg_clear;
+    bool has_focused;
+    SmWindowId focused;
+    bool finder_still_ready;
+    bool frontmost_ok;
+    bool activate_ok;
+    uint32_t frontmost_calls;
+    uint32_t activate_calls;
+    uint32_t ax_calls;
+    uint32_t cg_calls;
+} SmMockDesktopState;
+
+static bool sm_mock_desktop_finder_ready(void *raw, int32_t *out_pid) {
+    SmMockDesktopState *s = (SmMockDesktopState *)raw;
+    if (!s->finder_present || s->finder_hidden || s->finder_terminated) {
+        return false;
+    }
+    *out_pid = s->finder_pid;
+    return true;
+}
+
+static bool sm_mock_desktop_ax_only(void *raw) {
+    SmMockDesktopState *s = (SmMockDesktopState *)raw;
+    s->ax_calls++;
+    return s->ax_only_desktop;
+}
+
+static bool sm_mock_desktop_cg_clear(void *raw, int32_t finder_pid) {
+    SmMockDesktopState *s = (SmMockDesktopState *)raw;
+    (void)finder_pid;
+    s->cg_calls++;
+    return s->cg_clear;
+}
+
+static bool sm_mock_desktop_focused(void *raw, SmWindowId *out_window) {
+    SmMockDesktopState *s = (SmMockDesktopState *)raw;
+    if (!s->has_focused) {
+        return false;
+    }
+    *out_window = s->focused;
+    return true;
+}
+
+static bool sm_mock_desktop_still_ready(void *raw) {
+    SmMockDesktopState *s = (SmMockDesktopState *)raw;
+    return s->finder_still_ready;
+}
+
+static bool sm_mock_desktop_set_frontmost(void *raw) {
+    SmMockDesktopState *s = (SmMockDesktopState *)raw;
+    s->frontmost_calls++;
+    return s->frontmost_ok;
+}
+
+static bool sm_mock_desktop_activate(void *raw) {
+    SmMockDesktopState *s = (SmMockDesktopState *)raw;
+    s->activate_calls++;
+    return s->activate_ok;
+}
+
+static SmMockDesktopState sm_mock_desktop_default(SmWindowId holder) {
+    SmMockDesktopState s;
+    memset(&s, 0, sizeof(s));
+    s.finder_present = true;
+    s.finder_pid = 500;
+    s.ax_only_desktop = true;
+    s.cg_clear = true;
+    s.has_focused = true;
+    s.focused = holder;
+    s.finder_still_ready = true;
+    s.frontmost_ok = true;
+    s.activate_ok = true;
+    return s;
+}
+
+static NSDictionary *sm_mock_cg_window(
+    int32_t pid,
+    int64_t layer,
+    double alpha,
+    double width,
+    double height,
+    NSNumber *onscreen
+) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    d[(id)kCGWindowOwnerPID] = @(pid);
+    d[(id)kCGWindowLayer] = @(layer);
+    d[(id)kCGWindowAlpha] = @(alpha);
+    d[(id)kCGWindowBounds] = @{
+        @"X": @(0.0),
+        @"Y": @(0.0),
+        @"Width": @(width),
+        @"Height": @(height),
+    };
+    if (onscreen != nil) {
+        d[(id)kCGWindowIsOnscreen] = onscreen;
+    }
+    return d;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_focus_desktop(void) {
+    @autoreleasepool {
+        /* 1..7: sm_is_finder_desktop_entry */
+        if (!sm_is_finder_desktop_entry(CFSTR("AXScrollArea"), CFSTR("AXDesktop"))) return 1;
+        if (!sm_is_finder_desktop_entry(CFSTR("AXScrollArea"), NULL)) return 2;
+        if (!sm_is_finder_desktop_entry(CFSTR("AXDesktop"), NULL)) return 3;
+        if (sm_is_finder_desktop_entry(CFSTR("AXWindow"), CFSTR("AXStandardWindow"))) return 4;
+        if (sm_is_finder_desktop_entry(NULL, NULL)) return 5;
+        if (!sm_is_finder_desktop_entry(CFSTR("AXWindow"), CFSTR("AXDesktop"))) return 6;
+        if (sm_is_finder_desktop_entry(CFSTR("AXWindow"), NULL)) return 7;
+
+        /* 10..28, 51..57: sm_finder_window_blocks_desktop & CG list helper */
+        const int32_t fpid = 500;
+        NSDictionary *on_real = sm_mock_cg_window(fpid, 0, 1.0, 800.0, 600.0, @YES);
+        NSDictionary *off_real = sm_mock_cg_window(fpid, 0, 1.0, 100.0, 100.0, nil);
+        NSDictionary *off_false = sm_mock_cg_window(fpid, 0, 0.5, 400.0, 300.0, @NO);
+        NSDictionary *other_layer = sm_mock_cg_window(fpid, 25, 1.0, 800.0, 600.0, @YES);
+        NSDictionary *zero_alpha = sm_mock_cg_window(fpid, 0, 0.0, 800.0, 600.0, @YES);
+        NSDictionary *tiny_square = sm_mock_cg_window(fpid, 0, 1.0, 64.0, 64.0, nil);
+        NSDictionary *menubar_strip = sm_mock_cg_window(fpid, 0, 1.0, 1728.0, 33.0, nil);
+        NSDictionary *narrow_strip = sm_mock_cg_window(fpid, 0, 1.0, 99.0, 600.0, @YES);
+        NSDictionary *other_pid = sm_mock_cg_window(501, 0, 1.0, 800.0, 600.0, @YES);
+        NSDictionary *missing_pid = @{ (id)kCGWindowLayer: @0 };
+        NSDictionary *missing_layer = @{ (id)kCGWindowOwnerPID: @(fpid) };
+        NSDictionary *missing_bounds = @{
+            (id)kCGWindowOwnerPID: @(fpid),
+            (id)kCGWindowLayer: @0,
+            (id)kCGWindowAlpha: @1.0,
+        };
+        NSDictionary *bad_bounds = @{
+            (id)kCGWindowOwnerPID: @(fpid),
+            (id)kCGWindowLayer: @0,
+            (id)kCGWindowBounds: @"not-a-dict",
+        };
+        NSDictionary *missing_alpha = @{
+            (id)kCGWindowOwnerPID: @(fpid),
+            (id)kCGWindowLayer: @0,
+            (id)kCGWindowBounds: @{ @"X": @0, @"Y": @0, @"Width": @200, @"Height": @200 },
+        };
+        NSDictionary *nan_bounds = sm_mock_cg_window(fpid, 0, 1.0, NAN, 200.0, nil);
+
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)on_real, fpid)) return 10;
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)off_real, fpid)) return 11;
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)off_false, fpid)) return 12;
+        if (sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)other_layer, fpid)) return 13;
+        if (sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)zero_alpha, fpid)) return 14;
+        if (sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)tiny_square, fpid)) return 15;
+        if (sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)menubar_strip, fpid)) return 16;
+        if (sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)narrow_strip, fpid)) return 17;
+        if (sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)other_pid, fpid)) return 18;
+        if (sm_finder_window_blocks_desktop(NULL, fpid)) return 19;
+        if (sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)missing_pid, fpid)) return 20;
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)missing_layer, fpid)) return 21;
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)missing_bounds, fpid)) return 22;
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)bad_bounds, fpid)) return 23;
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)missing_alpha, fpid)) return 24;
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)nan_bounds, fpid)) return 25;
+
+        if (!sm_finder_cg_list_has_blocking_window(NULL, fpid)) return 26;
+        NSArray *idle_list = @[ tiny_square, menubar_strip, other_pid, other_layer, zero_alpha ];
+        if (sm_finder_cg_list_has_blocking_window((__bridge CFArrayRef)idle_list, fpid)) return 27;
+        NSArray *blocked_list = @[ tiny_square, off_real ];
+        if (!sm_finder_cg_list_has_blocking_window((__bridge CFArrayRef)blocked_list, fpid)) return 28;
+
+        NSDictionary *nan_alpha = sm_mock_cg_window(fpid, 0, NAN, 200.0, 200.0, nil);
+        NSDictionary *neg_inf_alpha = sm_mock_cg_window(fpid, 0, -INFINITY, 200.0, 200.0, nil);
+        NSDictionary *pos_inf_alpha = sm_mock_cg_window(fpid, 0, INFINITY, 200.0, 200.0, nil);
+        NSDictionary *neg_alpha = sm_mock_cg_window(fpid, 0, -0.25, 200.0, 200.0, nil);
+        NSDictionary *neg_width = sm_mock_cg_window(fpid, 0, 1.0, -200.0, 200.0, nil);
+        NSDictionary *neg_height = sm_mock_cg_window(fpid, 0, 1.0, 200.0, -200.0, nil);
+        NSDictionary *null_rect = @{
+            (id)kCGWindowOwnerPID: @(fpid),
+            (id)kCGWindowLayer: @0,
+            (id)kCGWindowAlpha: @1.0,
+            (id)kCGWindowBounds: @{
+                @"X": @(INFINITY), @"Y": @(INFINITY), @"Width": @0, @"Height": @0,
+            },
+        };
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)nan_alpha, fpid)) return 51;
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)neg_inf_alpha, fpid)) return 52;
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)pos_inf_alpha, fpid)) return 53;
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)neg_alpha, fpid)) return 54;
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)neg_width, fpid)) return 55;
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)neg_height, fpid)) return 56;
+        if (!sm_finder_window_blocks_desktop((__bridge CFDictionaryRef)null_rect, fpid)) return 57;
+
+        /* 30..50: sm_focus_desktop_with */
+        const int32_t own_pid = 999;
+        const SmWindowId holder = { .launched_at = 1234ull, .pid = 42, .window_id = 77u };
+        SmMockDesktopState s = sm_mock_desktop_default(holder);
+        SmDesktopFocusOps ops = {
+            .finder_ready = sm_mock_desktop_finder_ready,
+            .ax_lists_only_desktop = sm_mock_desktop_ax_only,
+            .cg_has_no_blocking_window = sm_mock_desktop_cg_clear,
+            .focused_window = sm_mock_desktop_focused,
+            .finder_still_ready = sm_mock_desktop_still_ready,
+            .set_frontmost = sm_mock_desktop_set_frontmost,
+            .activate_app = sm_mock_desktop_activate,
+            .context = &s,
+        };
+
+        /* Invalid holders */
+        if (sm_focus_desktop_with(NULL, own_pid, &ops)) return 30;
+        SmWindowId bad_pid = { .launched_at = 1ull, .pid = 0, .window_id = 77u };
+        if (sm_focus_desktop_with(&bad_pid, own_pid, &ops)) return 31;
+        SmWindowId bad_wid = { .launched_at = 1ull, .pid = 42, .window_id = 0u };
+        if (sm_focus_desktop_with(&bad_wid, own_pid, &ops)) return 32;
+        SmWindowId own_holder = { .launched_at = 1ull, .pid = own_pid, .window_id = 77u };
+        if (sm_focus_desktop_with(&own_holder, own_pid, &ops)) return 33;
+        if (s.ax_calls != 0u || s.frontmost_calls != 0u || s.activate_calls != 0u) return 34;
+
+        /* Missing / hidden / terminated / own-pid Finder */
+        s = sm_mock_desktop_default(holder);
+        s.finder_present = false;
+        if (sm_focus_desktop_with(&holder, own_pid, &ops) || s.frontmost_calls != 0u) return 35;
+        s = sm_mock_desktop_default(holder);
+        s.finder_hidden = true;
+        if (sm_focus_desktop_with(&holder, own_pid, &ops) || s.frontmost_calls != 0u) return 36;
+        s = sm_mock_desktop_default(holder);
+        s.finder_terminated = true;
+        if (sm_focus_desktop_with(&holder, own_pid, &ops) || s.frontmost_calls != 0u) return 37;
+        s = sm_mock_desktop_default(holder);
+        s.finder_pid = own_pid;
+        if (sm_focus_desktop_with(&holder, own_pid, &ops) || s.frontmost_calls != 0u) return 38;
+        s = sm_mock_desktop_default(holder);
+        s.finder_pid = holder.pid;
+        if (sm_focus_desktop_with(&holder, own_pid, &ops)
+            || s.ax_calls != 0u || s.frontmost_calls != 0u || s.activate_calls != 0u) return 50;
+
+        /* AXWindows failure / non-desktop entry */
+        s = sm_mock_desktop_default(holder);
+        s.ax_only_desktop = false;
+        if (sm_focus_desktop_with(&holder, own_pid, &ops)
+            || s.cg_calls != 0u || s.frontmost_calls != 0u || s.activate_calls != 0u) return 39;
+
+        /* Cross-Space CG window present or NULL list */
+        s = sm_mock_desktop_default(holder);
+        s.cg_clear = false;
+        if (sm_focus_desktop_with(&holder, own_pid, &ops)
+            || s.frontmost_calls != 0u || s.activate_calls != 0u) return 40;
+
+        /* Holder changed before activation (missing, window_id, pid, launched_at) */
+        s = sm_mock_desktop_default(holder);
+        s.has_focused = false;
+        if (sm_focus_desktop_with(&holder, own_pid, &ops)
+            || s.frontmost_calls != 0u || s.activate_calls != 0u) return 41;
+        s = sm_mock_desktop_default(holder);
+        s.focused.window_id = 78u;
+        if (sm_focus_desktop_with(&holder, own_pid, &ops)
+            || s.frontmost_calls != 0u || s.activate_calls != 0u) return 42;
+        s = sm_mock_desktop_default(holder);
+        s.focused.pid = 43;
+        if (sm_focus_desktop_with(&holder, own_pid, &ops)
+            || s.frontmost_calls != 0u || s.activate_calls != 0u) return 43;
+        s = sm_mock_desktop_default(holder);
+        s.focused.launched_at = 9999ull;
+        if (sm_focus_desktop_with(&holder, own_pid, &ops)
+            || s.frontmost_calls != 0u || s.activate_calls != 0u) return 44;
+
+        /* Finder hid/terminated between checks */
+        s = sm_mock_desktop_default(holder);
+        s.finder_still_ready = false;
+        if (sm_focus_desktop_with(&holder, own_pid, &ops)
+            || s.frontmost_calls != 0u || s.activate_calls != 0u) return 45;
+
+        /* Both activation paths run once when all guards pass */
+        s = sm_mock_desktop_default(holder);
+        s.frontmost_ok = true;
+        s.activate_ok = false;
+        if (!sm_focus_desktop_with(&holder, own_pid, &ops)
+            || s.frontmost_calls != 1u || s.activate_calls != 1u) return 46;
+
+        s = sm_mock_desktop_default(holder);
+        s.frontmost_ok = false;
+        s.activate_ok = true;
+        if (!sm_focus_desktop_with(&holder, own_pid, &ops)
+            || s.frontmost_calls != 1u || s.activate_calls != 1u) return 47;
+
+        s = sm_mock_desktop_default(holder);
+        s.frontmost_ok = false;
+        s.activate_ok = false;
+        if (sm_focus_desktop_with(&holder, own_pid, &ops)
+            || s.frontmost_calls != 1u || s.activate_calls != 1u) return 48;
+
+        s = sm_mock_desktop_default(holder);
+        if (!sm_focus_desktop_with(&holder, own_pid, &ops)
+            || s.frontmost_calls != 1u || s.activate_calls != 1u) return 49;
+
+        return 0;
+    }
 }

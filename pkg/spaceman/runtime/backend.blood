@@ -41,7 +41,7 @@ pub fn WindowOwners.empty() -> WindowOwners {
 
 /// Everything `WorkspaceRuntime` reads from or writes to the host OS and durable storage.
 ///
-/// All 60 operations are abstract so `Backend.Memory` drives the entire runtime deterministically
+/// All 62 operations are abstract so `Backend.Memory` drives the entire runtime deterministically
 /// on Linux while `Backend.Live` in `apps/spaceman-agent` wires `spaceman.macos` and
 /// `spaceman.store`.
 pub service Backend {
@@ -146,6 +146,11 @@ pub service Backend {
     // Focus, tab, app, and pointer actions
     fn raise_window(window: spaceman.PhysicalWindowId) -> bool
     fn focus_window(window: spaceman.PhysicalWindowId) -> bool
+    /// Finder, which owns the desktop; `.None` when it is not known to run.
+    fn desktop_application() -> Option<spaceman.AppInstanceId>
+    /// Gives the keyboard to Finder's desktop while `holder` still has it and Finder is visible
+    /// with no window of its own to bring forward.
+    fn focus_desktop(holder: spaceman.PhysicalWindowId) -> bool
     fn window_has_multiple_tabs(window: spaceman.PhysicalWindowId) -> bool
     fn detach_tab(window: spaceman.PhysicalWindowId) -> TabDetachResult
     fn launch_application(bundle_id: str) -> bool

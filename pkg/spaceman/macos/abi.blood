@@ -910,6 +910,8 @@ pub shareable extern service WorkerNative {
     ) -> u32 = "spaceman_mac_set_window_frame"
     priv fn raise_window(window: SmWindowId) -> u8 = "spaceman_mac_raise_window"
     priv fn focus_window(window: SmWindowId) -> u8 = "spaceman_mac_focus_window"
+    priv fn desktop_app(mut out_app: SmAppId) -> i32 = "spaceman_mac_desktop_app"
+    priv fn focus_desktop(holder: SmWindowId) -> u8 = "spaceman_mac_focus_desktop"
     priv fn warp_pointer(point: SmPoint) -> u8 = "spaceman_mac_warp_pointer"
     priv fn window_has_multiple_tabs(window: SmWindowId) -> u8 = "spaceman_mac_window_has_multiple_tabs"
     priv fn detach_tab(
