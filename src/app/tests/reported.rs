@@ -78,6 +78,7 @@ mod step_dragged_pin;
 mod strip_keeps_escalating;
 mod tall_float_round_trip;
 mod unhide_multi_window_app;
+mod unreachable_display_repark;
 mod verify_drag_gap_reload;
 mod verify_paused_drop;
 mod verify_resize_previews;
