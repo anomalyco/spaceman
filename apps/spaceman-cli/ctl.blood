@@ -125,6 +125,19 @@ priv fn run_ctl_subscribe() needs {
     stream_subscription(move subscription)?
 }
 
+priv fn join_control_arguments(arguments: [str]) -> str {
+    let out = ""
+    let first = true
+    for argument in arguments {
+        if !first {
+            out.push(" ")
+        }
+        out.push(argument)
+        first = false
+    }
+    out
+}
+
 /// Sends `spaceman ctl <args...>` over the local control socket, returning `.None` when
 /// `subscribe` streamed its own newline-delimited output directly to stdout.
 priv fn run_ctl(
@@ -139,14 +152,18 @@ priv fn run_ctl(
     std.sys.Stdio,
     spaceman.macos.Platform,
 } fails { Error } {
-    if arguments.len() == 1 && arguments[0] == "subscribe" {
-        run_ctl_subscribe()?
-        return .None
+    let command = match try spaceman.control.parse_command(join_control_arguments(arguments)) {
+        .Ok(parsed) => parsed
+        .Err(error) => fail Error { message: error.to_str() }
     }
-    if arguments.len() == 1 && arguments[0] == "restore-command-tab" {
-        return .Some(restore_command_tab(arguments)?)
+    match command {
+        .Subscribe => {
+            run_ctl_subscribe()?
+            .None
+        }
+        .RestoreCommandTab => .Some(restore_command_tab(["restore-command-tab"])?)
+        _ => .Some(send_control(arguments)?)
     }
-    .Some(send_control(arguments)?)
 }
 
 /// Parses a `spaceman://` URL or shorthand target and forwards its canonical URL to the agent.

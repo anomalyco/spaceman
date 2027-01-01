@@ -78,6 +78,14 @@ priv fn find_field(cursor: std.json.Cursor, key: str) -> Option<std.json.Cursor>
     try { cursor.get_field(key)? } catch { bad => fail json_bad(bad) }
 }
 
+priv fn json_find_non_null_field(
+    cursor: std.json.Cursor,
+    key: str,
+) -> Option<std.json.Cursor> fails { JsonError } {
+    let .Some(field) = find_field(cursor, key)? else { return .None }
+    if read_kind(field)? is .Null { .None } else { .Some(field) }
+}
+
 priv fn read_bool(cursor: std.json.Cursor) -> bool fails { JsonError } {
     try { cursor.as_bool()? } catch { bad => fail json_bad(bad) }
 }
@@ -127,18 +135,18 @@ priv fn read_str(cursor: std.json.Cursor) -> str fails { JsonError } {
 }
 
 priv fn read_optional_str(cursor: std.json.Cursor, key: str) -> Option<str> fails { JsonError } {
-    let .Some(field) = find_field(cursor, key)? else { return .None }
-    if read_kind(field)? is .Null { .None } else { .Some(read_str(field)?) }
+    let .Some(field) = json_find_non_null_field(cursor, key)? else { return .None }
+    .Some(read_str(field)?)
 }
 
 priv fn read_optional_u64(cursor: std.json.Cursor, key: str) -> Option<u64> fails { JsonError } {
-    let .Some(field) = find_field(cursor, key)? else { return .None }
-    if read_kind(field)? is .Null { .None } else { .Some(read_u64(field)?) }
+    let .Some(field) = json_find_non_null_field(cursor, key)? else { return .None }
+    .Some(read_u64(field)?)
 }
 
 priv fn read_optional_bool(cursor: std.json.Cursor, key: str) -> Option<bool> fails { JsonError } {
-    let .Some(field) = find_field(cursor, key)? else { return .None }
-    if read_kind(field)? is .Null { .None } else { .Some(read_bool(field)?) }
+    let .Some(field) = json_find_non_null_field(cursor, key)? else { return .None }
+    .Some(read_bool(field)?)
 }
 
 pub fn Axis.write_json(axis: Axis, mut w: std.json.Writer) {

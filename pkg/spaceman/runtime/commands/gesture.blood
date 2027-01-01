@@ -329,8 +329,8 @@ priv fn resize_window(
         let layout = layout_workspace(mut runtime, workspace, output)
         return runtime_status(runtime, prev_failed + layout.failed, outputs)
     }
-    let had_resize_preview = match runtime.gesture {
-        .Some(gesture) => gesture.workspace == workspace && gesture.kind is .Resize
+    let had_workspace_preview = match runtime.gesture {
+        .Some(gesture) => gesture.workspace == workspace
         .None => false
     }
     let prev_failed =
@@ -359,7 +359,7 @@ priv fn resize_window(
     let changed = runtime.workspaces.with_engine(workspace) { engine =>
         engine.resize_window(window, frame, settings, minimums)
     }
-    let failed: u64 = if changed || had_resize_preview {
+    let failed: u64 = if changed || had_workspace_preview {
         if changed {
             departed_spaces_forget_active_return(
                 mut runtime.space_transition.departed_layouts,

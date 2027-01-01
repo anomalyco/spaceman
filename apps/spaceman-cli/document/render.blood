@@ -1,0 +1,399 @@
+/// Pretty TOML rendering for `spaceman.config.Document` matching Rust `toml` 1.x `to_string_pretty`.
+namespace spaceman_cli
+
+/// Renders the sparse document in Rust `toml::to_string_pretty` format and validates it against
+/// `spaceman.config.Config.parse`.
+pub fn render_config_document_toml(
+    document: spaceman.config.Document,
+) -> str fails { Error } {
+    let out = "version = ${document.version}\n"
+    if !document.settings.is_empty() {
+        append_settings_toml(mut out, document.settings)
+    }
+    if document.labs is .Some(labs) {
+        append_labs_toml(mut out, labs)
+    }
+    append_rules_toml(mut out, document.rules.view_of())
+    append_workspaces_toml(mut out, document.workspaces.view_of())
+    if document.shortcuts is .Some(shortcuts) {
+        append_shortcuts_toml(mut out, shortcuts)
+    }
+    try {
+        let _ = spaceman.config.Config.parse(out)?
+    } catch {
+        error => fail Error { message: "refusing to write invalid config.toml: ${error.to_str()}" }
+    }
+    out
+}
+
+/// Renders the effective document (with resolved settings and active-only `[labs]`) in Rust
+/// `toml::to_string_pretty` format and validates it against `spaceman.config.Config.parse`.
+pub fn render_effective_config_toml(
+    document: spaceman.config.Document,
+) -> str fails { Error } {
+    let out = "version = ${document.version}\n"
+    let settings = EffectiveSettings.from_document(document)
+    append_effective_settings_toml(mut out, settings)
+    if document.labs is .Some(labs) {
+        if labs.active() is .Some(active) {
+            append_labs_toml(mut out, active)
+        }
+    }
+    append_rules_toml(mut out, document.rules.view_of())
+    append_workspaces_toml(mut out, document.workspaces.view_of())
+    if document.shortcuts is .Some(shortcuts) {
+        append_shortcuts_toml(mut out, shortcuts)
+    }
+    try {
+        let _ = spaceman.config.Config.parse(out)?
+    } catch {
+        error => fail Error { message: "config.toml failed validation: ${error.to_str()}" }
+    }
+    out
+}
+
+priv fn append_toml_bool_option(mut out: str, key: str, value: Option<bool>) {
+    if value is .Some(flag) {
+        let rendered = if flag { "true" } else { "false" }
+        out.push("$key = $rendered\n")
+    }
+}
+
+priv fn append_toml_i64_option(mut out: str, key: str, value: Option<i64>) {
+    if value is .Some(number) {
+        out.push("$key = $number\n")
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TomlStringEncoding {
+    Basic
+    Literal
+    MultilineBasic
+    MultilineLiteral
+}
+
+priv fn is_toml_bare_key_byte(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z')
+        || (byte >= 'A' && byte <= 'Z')
+        || (byte >= '0' && byte <= '9')
+        || byte == '-'
+        || byte == '_'
+}
+
+priv fn is_toml_subset(bytes: [u8]) -> bool {
+    for byte in bytes {
+        if !(is_toml_bare_key_byte(byte) || byte == '.' || byte == '/' || byte == ' ' || byte == ':') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn upper_hex_digit(nibble: u8) -> u8 {
+    if nibble < 10u8 { 0x30u8 + nibble } else { 0x41u8 + (nibble - 10u8) }
+}
+
+/// Formats `decoded` as a TOML string value using `toml_writer`'s `TomlStringBuilder::as_default`
+/// selection order: basic-pretty, literal, multi-line basic-pretty, multi-line literal, then
+/// escaped multi-line basic (when containing `\n`) or escaped basic. Kept distinct from
+/// `toml.format_toml_string`, which always emits a single-line escaped basic string.
+priv fn format_toml_string(decoded: str) -> str {
+    let bytes: [u8] = decoded
+    if is_toml_subset(bytes) {
+        let out = std.bytes.Bytes.with_capacity(bytes.len() + 2)
+        out.push_byte('"')
+        out.push_str(decoded)
+        out.push_byte('"')
+        return out.into_str_lossy()
+    }
+
+    let prev_single: u8 = 0u8
+    let prev_double: u8 = 0u8
+    let max_single: u8 = 0u8
+    let max_double: u8 = 0u8
+    let escape_codes = false
+    let has_backslash = false
+    let has_newline = false
+    for byte in bytes {
+        if byte == '\'' {
+            if prev_single < 255u8 { prev_single += 1u8 }
+            if prev_single > max_single { max_single = prev_single }
+        } else {
+            prev_single = 0u8
+        }
+        if byte == '"' {
+            if prev_double < 255u8 { prev_double += 1u8 }
+            if prev_double > max_double { max_double = prev_double }
+        } else {
+            prev_double = 0u8
+        }
+        if byte == '\\' {
+            has_backslash = true
+        } else if byte == '\t' {
+            // Always allowed; remains neutral for encoding selection.
+        } else if byte == '\n' {
+            has_newline = true
+        } else if byte <= 0x1fu8 || byte == 0x7fu8 {
+            escape_codes = true
+        }
+    }
+
+    let encoding: TomlStringEncoding =
+        if !escape_codes && !has_backslash && max_double == 0u8 && !has_newline {
+            .Basic
+        } else if !escape_codes && max_single == 0u8 && !has_newline {
+            .Literal
+        } else if !escape_codes && !has_backslash && max_double <= 2u8 {
+            .MultilineBasic
+        } else if !escape_codes && max_single <= 2u8 {
+            .MultilineLiteral
+        } else if has_newline {
+            .MultilineBasic
+        } else {
+            .Basic
+        }
+
+    let delimiter = match encoding {
+        .Basic => "\""
+        .Literal => "'"
+        .MultilineBasic => "\"\"\""
+        .MultilineLiteral => "'''"
+    }
+    let is_multiline = encoding == .MultilineBasic || encoding == .MultilineLiteral
+    let is_escaped = encoding == .Basic || encoding == .MultilineBasic
+
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 8)
+    out.push_str(delimiter)
+    if has_newline && is_multiline {
+        out.push_byte('\n')
+    }
+    if is_escaped {
+        let max_seq_double: u8 = if is_multiline { 2u8 } else { 0u8 }
+        let seq_double: u8 = 0u8
+        for byte in bytes {
+            if byte == '"' {
+                seq_double += 1u8
+                if seq_double > max_seq_double {
+                    out.push_str("\\\"")
+                    seq_double = 0u8
+                } else {
+                    out.push_byte('"')
+                }
+                continue
+            }
+            seq_double = 0u8
+            if byte == 0x08u8 {
+                out.push_str("\\b")
+            } else if byte == 0x09u8 {
+                out.push_str("\\t")
+            } else if byte == 0x0au8 {
+                if is_multiline {
+                    out.push_byte('\n')
+                } else {
+                    out.push_str("\\n")
+                }
+            } else if byte == 0x0cu8 {
+                out.push_str("\\f")
+            } else if byte == 0x0du8 {
+                out.push_str("\\r")
+            } else if byte == 0x5cu8 {
+                out.push_str("\\\\")
+            } else if byte <= 0x1fu8 || byte == 0x7fu8 {
+                out.push_str("\\u00")
+                out.push_byte(upper_hex_digit(byte >> 4u8))
+                out.push_byte(upper_hex_digit(byte & 0x0fu8))
+            } else {
+                out.push_byte(byte)
+            }
+        }
+    } else {
+        out.push_str(decoded)
+    }
+    out.push_str(delimiter)
+    out.into_str_lossy()
+}
+
+priv fn append_toml_str_line(mut out: str, key: str, value: str) {
+    let quoted = format_toml_string(value)
+    out.push("$key = $quoted\n")
+}
+
+priv fn append_toml_str_option(mut out: str, key: str, value: Option<str>) {
+    if value is .Some(text) {
+        append_toml_str_line(mut out, key, text)
+    }
+}
+
+priv fn format_workspace_order_pretty(order: [spaceman.WorkspaceId]) -> str {
+    if order.is_empty() {
+        return "[]"
+    }
+    let out = "[\n"
+    for workspace in order {
+        let literal = spaceman.config.format_workspace_literal(workspace)
+        out.push("    $literal,\n")
+    }
+    out.push("]")
+    out
+}
+
+priv fn format_launch_pretty(launch: spaceman.config.WorkspaceLaunch) -> str {
+    let bundle_ids = launch.to_vec()
+    if bundle_ids.len() == 1 {
+        return format_toml_string(bundle_ids[0])
+    }
+    if bundle_ids.is_empty() {
+        return "[]"
+    }
+    let out = "[\n"
+    for bundle_id in bundle_ids {
+        let quoted = format_toml_string(bundle_id)
+        out.push("    $quoted,\n")
+    }
+    out.push("]")
+    out
+}
+
+priv fn append_settings_toml(mut out: str, settings: spaceman.config.SettingsDocument) {
+    if settings.has_direct_fields() {
+        out.push("\n[settings]\n")
+        append_toml_bool_option(mut out, "hud", settings.hud)
+        if settings.hud_style is .Some(style) {
+            append_toml_str_line(mut out, "hud_style", style.to_str())
+        }
+        if settings.hud_position is .Some(position) {
+            append_toml_str_line(mut out, "hud_position", position.to_str())
+        }
+        if settings.layout is .Some(layout) {
+            append_toml_str_line(mut out, "layout", layout.to_str())
+        }
+        if settings.update_channel is .Some(channel) {
+            append_toml_str_line(mut out, "update_channel", channel.to_str())
+        }
+        if settings.mouse_follows_focus is .Some(mode) {
+            append_toml_str_line(mut out, "mouse_follows_focus", mode.to_str())
+        }
+        append_toml_bool_option(mut out, "trackpad_swipe", settings.trackpad_swipe)
+        append_toml_i64_option(mut out, "trackpad_swipe_fingers", settings.trackpad_swipe_fingers)
+        append_toml_i64_option(mut out, "trackpad_swipe_threshold", settings.trackpad_swipe_threshold)
+        append_toml_bool_option(mut out, "trackpad_swipe_suppress_scroll", settings.trackpad_swipe_suppress_scroll)
+        if settings.menu_bar_icon is .Some(icon) {
+            append_toml_str_line(mut out, "menu_bar_icon", icon.to_str())
+        }
+        append_toml_bool_option(mut out, "pause_on_builtin_display", settings.pause_on_builtin_display)
+        append_toml_bool_option(mut out, "per_display_workspaces", settings.per_display_workspaces)
+        append_toml_bool_option(mut out, "float_new_windows", settings.float_new_windows)
+        append_toml_i64_option(mut out, "single_window_max_width", settings.single_window_max_width)
+        append_toml_i64_option(mut out, "single_window_max_height", settings.single_window_max_height)
+        if settings.workspace_order is .Some(order) {
+            let rendered = format_workspace_order_pretty(order.view_of())
+            out.push("workspace_order = $rendered\n")
+        }
+    }
+    append_gaps_toml(mut out, "settings.gaps", settings.gaps)
+    append_display_gaps_toml(mut out, settings.displays)
+}
+
+priv fn append_gaps_toml(mut out: str, header: str, gaps: spaceman.config.GapsDocument) {
+    if gaps.is_empty() {
+        return
+    }
+    out.push("\n[$header]\n")
+    append_toml_i64_option(mut out, "inner", gaps.inner)
+    append_toml_i64_option(mut out, "outer", gaps.outer)
+    append_toml_i64_option(mut out, "top", gaps.top)
+    append_toml_i64_option(mut out, "bottom", gaps.bottom)
+    append_toml_i64_option(mut out, "left", gaps.left)
+    append_toml_i64_option(mut out, "right", gaps.right)
+}
+
+priv fn append_display_gaps_toml(mut out: str, displays: std.BTreeMap<str, spaceman.config.GapsDocument>) {
+    for entry in displays.entries_cloned() {
+        let key = spaceman.config.format_toml_key(entry.0)
+        append_gaps_toml(mut out, "settings.displays.$key.gaps", entry.1)
+    }
+}
+
+priv fn append_effective_settings_toml(mut out: str, settings: EffectiveSettings) {
+    out.push("\n[settings]\n")
+    append_toml_bool_option(mut out, "hud", .Some(settings.hud))
+    append_toml_str_line(mut out, "hud_style", settings.hud_style)
+    append_toml_str_line(mut out, "hud_position", settings.hud_position)
+    append_toml_str_line(mut out, "layout", settings.layout)
+    append_toml_str_line(mut out, "update_channel", settings.update_channel)
+    append_toml_str_line(mut out, "mouse_follows_focus", settings.mouse_follows_focus)
+    append_toml_bool_option(mut out, "trackpad_swipe", .Some(settings.trackpad_swipe))
+    out.push("trackpad_swipe_fingers = ${settings.trackpad_swipe_fingers}\n")
+    out.push("trackpad_swipe_threshold = ${settings.trackpad_swipe_threshold}\n")
+    append_toml_bool_option(mut out, "trackpad_swipe_suppress_scroll", .Some(settings.trackpad_swipe_suppress_scroll))
+    append_toml_str_line(mut out, "menu_bar_icon", settings.menu_bar_icon)
+    append_toml_bool_option(mut out, "pause_on_builtin_display", .Some(settings.pause_on_builtin_display))
+    append_toml_bool_option(mut out, "per_display_workspaces", .Some(settings.per_display_workspaces))
+    append_toml_bool_option(mut out, "float_new_windows", .Some(settings.float_new_windows))
+    out.push("single_window_max_width = ${settings.single_window_max_width}\n")
+    out.push("single_window_max_height = ${settings.single_window_max_height}\n")
+    let order = format_workspace_order_pretty(settings.workspace_order.view_of())
+    out.push("workspace_order = $order\n")
+
+    out.push("\n[settings.gaps]\n")
+    out.push("inner = ${settings.gaps.inner}\n")
+    out.push("top = ${settings.gaps.top}\n")
+    out.push("bottom = ${settings.gaps.bottom}\n")
+    out.push("left = ${settings.gaps.left}\n")
+    out.push("right = ${settings.gaps.right}\n")
+    append_display_gaps_toml(mut out, settings.displays)
+}
+
+priv fn append_labs_toml(mut out: str, labs: spaceman.config.LabsDocument) {
+    out.push("\n[labs]\n")
+    out.push(labs.to_toml_str())
+}
+
+priv fn append_rules_toml(mut out: str, rules: [spaceman.config.RuleDocument]) {
+    for rule in rules {
+        out.push("\n[[rules]]\n")
+        append_toml_str_option(mut out, "bundle_id", rule.bundle_id)
+        append_toml_str_option(mut out, "title", rule.title)
+        append_toml_str_option(mut out, "title_contains", rule.title_contains)
+        append_toml_str_line(mut out, "action", rule.action)
+        if rule.workspace is .Some(workspace) {
+            let literal = spaceman.config.format_workspace_literal(workspace)
+            out.push("workspace = $literal\n")
+        }
+        if rule.windows is .Some(windows) {
+            append_toml_str_line(mut out, "windows", windows.to_str())
+        }
+    }
+}
+
+priv fn append_workspaces_toml(mut out: str, workspaces: [spaceman.config.WorkspaceDocument]) {
+    for entry in workspaces {
+        out.push("\n[[workspaces]]\n")
+        let literal = spaceman.config.format_workspace_literal(entry.workspace)
+        out.push("workspace = $literal\n")
+        append_toml_str_option(mut out, "monitor", entry.monitor)
+        if entry.launch is .Some(launch) {
+            let rendered = format_launch_pretty(launch)
+            out.push("launch = $rendered\n")
+        }
+    }
+}
+
+priv fn append_shortcuts_toml(mut out: str, shortcuts: spaceman.config.ShortcutsDocument) {
+    if shortcuts.has_scalars() || shortcuts.bindings.is_empty() {
+        out.push("\n[shortcuts]\n")
+        append_toml_bool_option(mut out, "defaults", shortcuts.defaults)
+        append_toml_str_option(mut out, "modifier", shortcuts.modifier)
+        append_toml_str_option(mut out, "option_key", shortcuts.option_key)
+        append_toml_bool_option(mut out, "option_click_keep_visible", shortcuts.option_click_keep_visible)
+    }
+    if !shortcuts.bindings.is_empty() {
+        out.push("\n[shortcuts.bindings]\n")
+        for entry in shortcuts.bindings.entries_cloned() {
+            let key = spaceman.config.format_toml_key(entry.0)
+            let value = format_toml_string(entry.1)
+            out.push("$key = $value\n")
+        }
+    }
+}

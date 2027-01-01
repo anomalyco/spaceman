@@ -440,6 +440,7 @@ priv fn set_workspace_monitor_in(
 /// comments, blank lines, and formatting.
 priv fn apply_workspace_monitor(
     source: str,
+    parsed: Config,
     workspace: spaceman.WorkspaceId,
     selector: spaceman.DisplaySelector,
     absent_default: Edit.AbsentWorkspace,
@@ -453,8 +454,8 @@ priv fn apply_workspace_monitor(
         workspace,
         selector,
         WorkspaceMonitorContext {
-            has_route: routes_to(root, workspace)
-            has_launch: has_launch(root, workspace)
+            has_route: parsed.has_workspace_route(workspace)
+            has_launch: parsed.workspace_launch(workspace).is_some()
             keep_absent: absent_default == .KeepAbsent && !has_entry
         },
     )
@@ -1032,28 +1033,4 @@ priv fn find_workspace_entry(items: [toml.Value], workspace: spaceman.WorkspaceI
         }
     }
     .None
-}
-
-priv fn has_launch(root: toml.Value, workspace: spaceman.WorkspaceId) -> bool {
-    let .Some(.Array(items)) = root.get("workspaces") else { return false }
-    for item in items {
-        if item.get("workspace") is .Some(workspace_value) {
-            if workspace_of_value(workspace_value) == .Some(workspace) && item.get("launch").is_some() {
-                return true
-            }
-        }
-    }
-    false
-}
-
-priv fn routes_to(root: toml.Value, workspace: spaceman.WorkspaceId) -> bool {
-    let .Some(.Array(rules)) = root.get("rules") else { return false }
-    for rule in rules {
-        if rule.get("workspace") is .Some(workspace_value) {
-            if workspace_of_value(workspace_value) == .Some(workspace) {
-                return true
-            }
-        }
-    }
-    false
 }

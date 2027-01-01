@@ -1,0 +1,75 @@
+/// First-run `config.toml` seeding for keyboard layouts that use Option for punctuation.
+namespace spaceman.store
+
+/// State files whose presence marks an existing Spaceman install so first-run seeding stays quiet.
+pub const FIRST_RUN_MARKERS: [str; 8] = [
+    "onboarding-complete"
+    "onboarding-step"
+    "paused-after-skip"
+    "workspace-state.json"
+    "parked-windows.json"
+    "window-memory.json"
+    "journal.jsonl"
+    "journal.jsonl.1"
+]
+
+/// Default `config.toml` seeded on a brand-new install whose layout uses Option for punctuation.
+pub const FIRST_RUN_CTRL_ALT_CONFIG: str =
+    "# Spaceman configuration.\nversion = 1\n\n[shortcuts]\nmodifier = \"ctrl+alt\"\n"
+
+priv fn is_brand_new_install(support_dir: str, config_file: str) -> bool needs { std.sys.Fs } {
+    if !path_is_missing(config_file) {
+        return false
+    }
+    for marker in FIRST_RUN_MARKERS {
+        if !path_is_missing(std.path.join(support_dir, marker)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn write_first_run_config(config_file: str) needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.of_str(FIRST_RUN_CTRL_ALT_CONFIG)
+    try {
+        write_atomic_owner_only(config_file, bytes)?
+    } catch {
+        error => fail Error { kind: .Write, message: format_os_error(error) }
+    }
+}
+
+/// Seeds `config_file` with `modifier = "ctrl+alt"` (mode `0600`) when neither `config_file`
+/// (including dangling symlinks) nor any `FIRST_RUN_MARKERS` entry exists in `support_dir`, and
+/// `option_types_punctuation` returns `true`.
+pub fn seed_first_run_config_at(
+    support_dir: str,
+    config_file: str,
+    option_types_punctuation: () -> bool,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if !is_brand_new_install(support_dir, config_file) || !option_types_punctuation() {
+        return false
+    }
+    write_first_run_config(config_file)?
+    true
+}
+
+/// Seeds the default Application Support `config.toml` on a brand-new install when the active
+/// keyboard layout uses Option for ASCII punctuation. Returns `false` if `SPACEMAN_CONFIG` is set.
+pub fn seed_first_run_config(
+    option_types_punctuation: () -> bool,
+) -> bool needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if std.sys.Env.var_bytes("SPACEMAN_CONFIG").is_some() {
+        return false
+    }
+    let .Some(config_file) = application_support_path("config.toml")? else {
+        return false
+    }
+    let .Ok(support_dir) = try std.path.parent(config_file) else {
+        return false
+    }
+    if !is_brand_new_install(support_dir, config_file) || !option_types_punctuation() {
+        return false
+    }
+    write_first_run_config(config_file)?
+    true
+}

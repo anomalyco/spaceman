@@ -1,0 +1,100 @@
+/// Locked, atomic, comment-preserving `config.toml` edits for the `spaceman` CLI.
+namespace spaceman_cli
+
+/// Acquires an exclusive config lock, reads the latest document from `path`, runs `edit`, and
+/// writes atomically when `edit` reports `.Changed`, preserving comments, order, and formatting.
+pub fn edit_config_document_locked<T>(
+    path: str,
+    edit: (mut spaceman.config.Document) -> std.Result<(T, EditChange), Error>,
+) -> T needs { std.sys.Fs } fails { Error } {
+    edit_config_document_locked_removing(path, { mut document: spaceman.config.Document =>
+        match edit(mut document) {
+            .Ok((result, change)) => {
+                let removed: Option<Vec<u64>> = match change {
+                    .Changed => .Some([])
+                    .Unchanged => .None
+                }
+                .Ok((result, move removed))
+            }
+            .Err(error) => .Err(error)
+        }
+    })?
+}
+
+/// `edit_config_document_locked` for an edit that removes rules: `edit` returns the zero-based
+/// positions, in the file as read, of the removed rules (`.None` for no change). Those entries
+/// leave the file with their own attached comments even when another rule holds equal values.
+pub fn edit_config_document_locked_removing<T>(
+    path: str,
+    edit: (mut spaceman.config.Document) -> std.Result<(T, Option<Vec<u64>>), Error>,
+) -> T needs { std.sys.Fs } fails { Error } {
+    let lock = try {
+        spaceman.store.ConfigLock.acquire(path)?
+    } catch {
+        error => fail Error { kind: .Io, message: "failed to lock $path: ${spaceman.store.format_config_error(error)}" }
+    }
+    defer spaceman.store.ConfigLock.release(move lock)
+
+    let source = read_config_source(path)?
+    let document = parse_config_document_from_source(path, source)?
+    let (result, removed_rules) = match edit(mut document) {
+        .Ok(pair) => pair
+        .Err(error) => fail error
+    }
+    if removed_rules is .Some(positions) {
+        commit_config_document_edit(path, source, document, positions.view_of())?
+    }
+    result
+}
+
+priv fn commit_config_document_edit(
+    path: str,
+    source: Option<str>,
+    document: spaceman.config.Document,
+    removed_rules: [u64],
+) needs { std.sys.Fs } fails { Error } {
+    let rendered = render_config_document_toml(document)?
+    let text = match source {
+        .None => rendered
+        .Some(existing) => {
+            let merged: Option<str> = if removed_rules.is_empty() {
+                merge_config_document(existing, rendered)
+            } else {
+                match remove_entries(existing, "rules", removed_rules) {
+                    .Some(trimmed) => merge_config_document(trimmed, rendered)
+                    .None => .None
+                }
+            }
+            let .Some(preserved) = merged else {
+                fail Error {
+                    message: "refused to rewrite $path because comments and formatting could not be preserved"
+                }
+            }
+            preserved
+        }
+    }
+    let unchanged = match source {
+        .Some(existing) => existing == text
+        .None => false
+    }
+    if !unchanged {
+        let bytes = std.bytes.of_str(text)
+        try {
+            spaceman.store.write_config_atomic(path, bytes)?
+        } catch {
+            error => fail Error { kind: .Io, message: "failed to write $path: ${spaceman.store.format_config_error(error)}" }
+        }
+    }
+}
+
+/// `source` edited to hold `rendered`'s content when valid and reading back as exactly `rendered`;
+/// otherwise `.None` so callers refuse to overwrite the file and strip its comments.
+priv fn merge_config_document(source: str, rendered: str) -> Option<str> {
+    let .Some(merged) = merge_into(source, rendered) else { return .None }
+    let .Ok(reread) = (try spaceman.config.Document.parse(merged)) else { return .None }
+    if (try spaceman.config.Config.from_document(reread.clone())).is_err() {
+        return .None
+    }
+    let .Ok(rerendered) = (try render_config_document_toml(reread)) else { return .None }
+    if rerendered == rendered { .Some(merged) } else { .None }
+}

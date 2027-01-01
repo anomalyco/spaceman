@@ -227,6 +227,65 @@ test "hud ANSI frame renders displays, tiles, focus marker, and directional targ
     assert rendered == expected
 }
 
+test "hud ANSI frame renders real DebugSnapshot.to_json_str output without fallbacks" {
+    let app_one = spaceman.AppInstanceId { pid: 101, launched_at: 10 }
+    let app_two = spaceman.AppInstanceId { pid: 202, launched_at: 20 }
+    let app_three = spaceman.AppInstanceId { pid: 303, launched_at: 30 }
+    let win_one = spaceman.PhysicalWindowId { app: app_one, window_id: 11 }
+    let win_two = spaceman.PhysicalWindowId { app: app_two, window_id: 12 }
+    let win_three = spaceman.PhysicalWindowId { app: app_three, window_id: 13 }
+    let ws_one = spaceman.WorkspaceId.one()
+    let ws_d = spaceman.WorkspaceId.named('D')?
+    let main_frame = spaceman.Rect.new(0, 25, 1440, 875)
+    let side_frame = spaceman.Rect.new(1440, 0, 1080, 1920)
+    let left_tile = spaceman.Rect.new(0, 25, 720, 875)
+    let right_tile = spaceman.Rect.new(720, 25, 720, 875)
+    let snapshot = spaceman.runtime.DebugSnapshot {
+        frontmost: .Some(app_one)
+        focused: .Some(win_one)
+        active_workspaces: [ws_one, ws_d]
+        displays: [
+            spaceman.runtime.DebugSnapshot.Display {
+                id: "main-1"
+                name: "Primary"
+                frame: main_frame
+                workspace: ws_one
+                axis: .Horizontal
+                fullscreen_layout: false
+                layout: [left_tile, right_tile]
+            },
+            spaceman.runtime.DebugSnapshot.Display {
+                id: "side-2"
+                name: "Portrait"
+                frame: side_frame
+                workspace: ws_d
+                axis: .Vertical
+                fullscreen_layout: false
+                layout: [side_frame]
+            },
+        ]
+        tiles: [
+            spaceman.NavigationTile { window: win_one, frame: left_tile, workspace: ws_one },
+            spaceman.NavigationTile { window: win_two, frame: right_tile, workspace: ws_one },
+            spaceman.NavigationTile { window: win_three, frame: side_frame, workspace: ws_d },
+        ]
+        floating: []
+        parking_exempt: []
+        targets: spaceman.runtime.DebugSnapshot.Targets {
+            left: .None
+            down: .None
+            up: .None
+            right: .Some(win_two)
+        }
+    }
+    let parsed = std.json.Value.parse(snapshot.to_json_str())?
+    let rendered = render_hud_frame(parsed)
+    assert !rendered.contains("unknown")
+    assert !rendered.contains("Display")
+    let expected = "\u{001b}[2J\u{001b}[HSpaceman HUD  (Ctrl-C to close)\n\nPrimary  workspace 1  horizontal  @ 0,25 1440x875\n  * window 11 (pid 101)  0,25 720x875\n    window 12 (pid 202)  720,25 720x875\n\nPortrait  workspace D  vertical  @ 1440,0 1080x1920\n    window 13 (pid 303)  1440,0 1080x1920\n\nDirectional targets:\n   left: none\n   down: none\n     up: none\n  right: window 12 (pid 202)\n"
+    assert rendered == expected
+}
+
 test "doctor secure input formatting matches oracle and appends live section when empty" {
     assert format_secure_input(spaceman.macos.SecureInputState {
         enabled: false

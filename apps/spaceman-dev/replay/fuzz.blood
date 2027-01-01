@@ -1,0 +1,185 @@
+/// Seeded 100-fixture randomized differential replay campaign for `parity-replay`.
+namespace spaceman_dev
+
+priv const REPLAY_FUZZ_SEED: u64 = 20261223
+priv const REPLAY_FUZZ_COUNT: u64 = 100
+
+priv const REPLAY_BUNDLES: [str; 3] = [
+    "com.mitchellh.ghostty",
+    "com.apple.Safari",
+    "com.apple.finder",
+]
+
+priv const REPLAY_OX_CHOICES: [i64; 4] = [-1920, -1440, 0, 1440]
+priv const REPLAY_OY_CHOICES: [i64; 4] = [-200, 0, 25, 37]
+priv const REPLAY_OW_CHOICES: [i64; 5] = [200, 360, 800, 1440, 2560]
+priv const REPLAY_OH_CHOICES: [i64; 5] = [180, 260, 600, 900, 1440]
+priv const REPLAY_TOL_CHOICES: [i64; 4] = [0, 1, 2, 5]
+priv const REPLAY_MAX_W_CHOICES: [i64; 4] = [0, 320, 900, 1600]
+priv const REPLAY_MAX_H_CHOICES: [i64; 4] = [0, 320, 700, 1200]
+priv const REPLAY_LAUNCHED_CHOICES: [u64; 2] = [100, 500]
+priv const REPLAY_LAYOUT_CHOICES: [str; 2] = ["dwindle", "columns"]
+
+priv struct ReplayAppSpec {
+    priv pid: i64
+    priv launched_at: u64
+    priv bundle_id: str
+}
+
+priv fn ReplayAppSpec.choose_i64(mut rng: std.rand.Rng, choices: [i64]) -> i64 {
+    choices[rng.below(choices.len())]
+}
+
+priv fn ReplayAppSpec.choose_u64(mut rng: std.rand.Rng, choices: [u64]) -> u64 {
+    choices[rng.below(choices.len())]
+}
+
+priv fn ReplayAppSpec.choose_str(mut rng: std.rand.Rng, choices: [str]) -> str {
+    choices[rng.below(choices.len())].clone()
+}
+
+priv fn ReplayAppSpec.sample_window_ids(mut rng: std.rand.Rng, count: u64) -> Vec<u64> {
+    let pool: Vec<u64> = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64]
+    let out = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        let pick = rng.range_u64(i, pool.len())
+        let chosen = pool[pick]
+        pool[pick] = pool[i]
+        pool[i] = chosen
+        out.push(chosen)
+    }
+    out
+}
+
+priv fn replay_run_fuzz_campaign(
+    mut runner: ReplayRunner,
+    oracle: str,
+    blood: str,
+    tmp: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let rng = std.rand.seeded(REPLAY_FUZZ_SEED)
+    let ro = std.path.join(tmp, "fuzz-o")
+    let rb = std.path.join(tmp, "fuzz-b")
+    std.sys.Fs.make_dir_all(ro)?
+    std.sys.Fs.make_dir_all(rb)?
+
+    let fuzz_passed: u64 = 0
+    let fuzz_exact: u64 = 0
+    for seed in 0..REPLAY_FUZZ_COUNT {
+        let ox = ReplayAppSpec.choose_i64(mut rng, REPLAY_OX_CHOICES)
+        let oy = ReplayAppSpec.choose_i64(mut rng, REPLAY_OY_CHOICES)
+        let ow = ReplayAppSpec.choose_i64(mut rng, REPLAY_OW_CHOICES)
+        let oh = ReplayAppSpec.choose_i64(mut rng, REPLAY_OH_CHOICES)
+        let tol = ReplayAppSpec.choose_i64(mut rng, REPLAY_TOL_CHOICES)
+
+        let settings = std.json.object()
+        settings.push("output", replay_rect(ox, oy, ow, oh))
+        settings.push("frame_tolerance", std.json.Value.from_i64(tol))
+        if rng.unit() < 0.6 {
+            let spacing = std.json.object()
+            spacing.push("inner", std.json.Value.from_i64(rng.range_i64(0, 49)))
+            spacing.push("top", std.json.Value.from_i64(rng.range_i64(0, 129)))
+            spacing.push("bottom", std.json.Value.from_i64(rng.range_i64(0, 129)))
+            spacing.push("left", std.json.Value.from_i64(rng.range_i64(0, 129)))
+            spacing.push("right", std.json.Value.from_i64(rng.range_i64(0, 129)))
+            spacing.push("single_window_max_width", std.json.Value.from_i64(ReplayAppSpec.choose_i64(mut rng, REPLAY_MAX_W_CHOICES)))
+            spacing.push("single_window_max_height", std.json.Value.from_i64(ReplayAppSpec.choose_i64(mut rng, REPLAY_MAX_H_CHOICES)))
+            settings.push("spacing", std.json.ObjectBuilder.finish(move spacing))
+        }
+        if rng.unit() < 0.3 {
+            settings.push("layout", replay_str_value(ReplayAppSpec.choose_str(mut rng, REPLAY_LAYOUT_CHOICES)))
+        }
+
+        let app_count = rng.range_u64(1, 4)
+        let app_specs = Vec.with_capacity<ReplayAppSpec>(app_count)
+        let has_ghostty = false
+        for i in 0..app_count {
+            let pid = 10 + i.to_i64() * 7
+            let launched_at = ReplayAppSpec.choose_u64(mut rng, REPLAY_LAUNCHED_CHOICES)
+            let bundle_id = ReplayAppSpec.choose_str(mut rng, REPLAY_BUNDLES)
+            if bundle_id == REPLAY_GHOSTTY_BUNDLE {
+                has_ghostty = true
+            }
+            app_specs.push(ReplayAppSpec { pid, launched_at, bundle_id: move bundle_id })
+        }
+
+        let half_w = if ow / 2 > 1 { ow / 2 } else { 1 }
+        let frames_pool: Vec<std.json.Value> = [
+            replay_rect(ox, oy, ow, oh),
+            replay_rect(ox + 1, oy - 1, ow, oh),
+            replay_rect(ox, oy, half_w, oh),
+            replay_rect(ox + half_w, oy, half_w, oh),
+            replay_rect(ox + 50, oy + 50, 400, 300),
+        ]
+
+        let step_count = rng.range_u64(1, 9)
+        let observations = Vec.with_capacity<std.json.Value>(step_count)
+        let cycle: u64 = 0
+        for _ in 0..step_count {
+            cycle += rng.range_u64(1, 4)
+            let mouse: MouseButton = if rng.unit() < 0.15 { .Down } else { .Up }
+            let apps_obs = Vec.new<std.json.Value>()
+            for spec in app_specs {
+                let roll = rng.unit()
+                if roll < 0.15 {
+                    continue
+                } else if roll < 0.25 {
+                    apps_obs.push(replay_unavailable_app(spec.pid, spec.launched_at, "timeout"))
+                } else if roll < 0.33 {
+                    apps_obs.push(replay_terminated_app(spec.pid, spec.launched_at))
+                } else {
+                    let win_count = rng.range_u64(0, 5)
+                    let wids = ReplayAppSpec.sample_window_ids(mut rng, win_count)
+                    let wins = Vec.with_capacity<std.json.Value>(wids.len())
+                    for wid in wids {
+                        let frame = frames_pool[rng.below(frames_pool.len())].clone()
+                        wins.push(replay_observed_window(spec.pid, wid, spec.launched_at, frame))
+                    }
+                    let foc_roll = rng.unit()
+                    let focused: std.json.Value = if foc_roll < 0.3 || wids.is_empty() {
+                        .Null
+                    } else if foc_roll < 0.85 {
+                        let chosen_wid = wids[rng.below(wids.len())]
+                        replay_window_id(spec.pid, chosen_wid, spec.launched_at)
+                    } else {
+                        replay_window_id(spec.pid, rng.range_u64(1, 7), spec.launched_at)
+                    }
+                    apps_obs.push(replay_complete_app(
+                        spec.pid,
+                        spec.bundle_id,
+                        focused,
+                        wins.view_of(),
+                        spec.launched_at,
+                    ))
+                }
+            }
+            observations.push(replay_observation(cycle, mouse, apps_obs.view_of()))
+        }
+
+        let payload = replay_fixture_payload(std.json.ObjectBuilder.finish(move settings), observations.view_of())
+        let fpath = std.path.join(tmp, "fuzz-$seed.json")
+        std.sys.Fs.write_atomic(fpath, payload.encode())?
+
+        let o = replay_run_command(oracle, ["replay", fpath.clone()], ro)?
+        let b = replay_run_command(blood, ["replay", fpath.clone()], rb)?
+        let orc = exit_to_code(o.status)
+        let brc = exit_to_code(b.status)
+        if orc != 0 || brc != 0 {
+            let oerr = std.text.trim(std.text.from_utf8_lossy(o.stderr.view_of()))
+            let berr = std.text.trim(std.text.from_utf8_lossy(b.stderr.view_of()))
+            runner.failures.push("fuzz-$seed: rc oracle=$orc ($oerr) blood=$brc ($berr)")
+            break
+        }
+        let order: CandidateOrder = if has_ghostty { .SortInitialUnresolved } else { .Exact }
+        if replay_compare_outputs("fuzz-$seed", o.stdout.view_of(), b.stdout.view_of(), order, observations.view_of()) is .Some(diff) {
+            runner.failures.push(move diff)
+            break
+        }
+        if std.bytes.eq(o.stdout.view_of(), b.stdout.view_of()) {
+            fuzz_exact += 1
+        }
+        fuzz_passed += 1
+    }
+    runner.passed += fuzz_passed
+    runner.exact_bytes += fuzz_exact
+}

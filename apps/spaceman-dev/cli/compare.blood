@@ -440,7 +440,7 @@ priv fn CliCompareOutcome.parse_toml_utf8(data: [u8]) -> std.Result<toml.Value, 
         .Ok(value) => value
         .Err(err) => return .Err("invalid UTF-8 at byte ${err.at}")
     }
-    match try toml.parse_with(text, .V1_0) {
+    match try toml.parse_with(text, .V1_1) {
         .Ok(value) => .Ok(value)
         .Err(err) => .Err("line ${err.line}, col ${err.col}: ${err.msg}")
     }

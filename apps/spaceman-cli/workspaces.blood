@@ -47,7 +47,7 @@ priv fn pad_right_chars(text: str, width: u64) -> str {
 }
 
 priv fn find_workspace_index(
-    workspaces: [WorkspaceDocument],
+    workspaces: [spaceman.config.WorkspaceDocument],
     target: spaceman.WorkspaceId,
 ) -> Option<u64> {
     for i in 0..workspaces.len() {
@@ -59,7 +59,7 @@ priv fn find_workspace_index(
 }
 
 priv fn is_workspace_referenced_by_rule(
-    rules: [RuleDocument],
+    rules: [spaceman.config.RuleDocument],
     target: spaceman.WorkspaceId,
 ) -> bool {
     for rule in rules {
@@ -112,12 +112,12 @@ priv fn run_workspaces_list(
         fail Error { message: "unexpected argument: ${positional[0]}" }
     }
     let path = resolve_config_path(path_override)?
-    let (doc, _) = ConfigDocument.load_at(path)?
+    let (doc, _) = load_config_document_at(path)?
 
     let active = doc.active_workspaces()
     let entries = Vec.with_capacity<WorkspaceEntry>(active.len())
     for workspace in active {
-        let default_monitor = default_monitor_for(workspace)
+        let default_monitor = spaceman.DisplaySelector.default_for(workspace).to_str()
         let configured_monitor = doc.workspace_monitor(workspace)
         let launch = doc.workspace_launch_spec(workspace)
         let is_configured = configured_monitor.is_some() || launch.is_some()
@@ -206,13 +206,13 @@ priv fn apply_workspaces_assign_at(
     workspace: spaceman.WorkspaceId,
     monitor: str,
 ) -> str needs { std.sys.Fs } fails { Error } {
-    let _ = ConfigDocument.edit_locked(path, { mut doc: ConfigDocument =>
+    let _ = edit_config_document_locked(path, { mut doc: spaceman.config.Document =>
         match find_workspace_index(doc.workspaces.view_of(), workspace) {
             .Some(index) => {
                 doc.workspaces[index].monitor = .Some(monitor.clone())
             }
             .None => {
-                doc.workspaces.push(WorkspaceDocument {
+                doc.workspaces.push(spaceman.config.WorkspaceDocument {
                     workspace
                     monitor: .Some(monitor.clone())
                     launch: .None
@@ -287,7 +287,7 @@ priv fn run_workspaces_launch(
     let (workspace, launch) = move launch_target
 
     let path = resolve_config_path(path_override)?
-    let changed = ConfigDocument.edit_locked(path, { mut doc: ConfigDocument =>
+    let changed = edit_config_document_locked(path, { mut doc: spaceman.config.Document =>
         let index = find_workspace_index(doc.workspaces.view_of(), workspace)
         let did_change = match index {
             .Some(i) => match launch {
@@ -313,9 +313,17 @@ priv fn run_workspaces_launch(
                     } else if doc.workspaces[i].monitor.is_some() {
                         doc.workspaces[i].launch = .None
                         true
-                    } else if workspace.letter().is_some() && !referenced_by_rule {
+                    } else if !spaceman.config.should_clear_workspace_monitor(
+                        workspace,
+                        spaceman.DisplaySelector.default_for(workspace),
+                        spaceman.config.WorkspaceMonitorContext {
+                            has_route: referenced_by_rule
+                            has_launch: false
+                        },
+                    ) {
                         doc.workspaces[i].launch = .None
-                        doc.workspaces[i].monitor = .Some(default_monitor_for(workspace))
+                        doc.workspaces[i].monitor =
+                            .Some(spaceman.DisplaySelector.default_for(workspace).to_str())
                         true
                     } else {
                         match try doc.workspaces.remove(i) {
@@ -329,7 +337,7 @@ priv fn run_workspaces_launch(
             }
             .None => match launch {
                 .Some(desired) => {
-                    doc.workspaces.push(WorkspaceDocument {
+                    doc.workspaces.push(spaceman.config.WorkspaceDocument {
                         workspace
                         monitor: .None
                         launch: .Some(desired.clone())
@@ -380,10 +388,10 @@ priv fn run_workspaces_clear(
         fail Error { message: "usage: spaceman workspaces clear <ws> [--json]" }
     }
     let workspace = parse_workspace_arg(positional[0])?
-    let default_monitor = default_monitor_for(workspace)
+    let default_monitor = spaceman.DisplaySelector.default_for(workspace).to_str()
 
     let path = resolve_config_path(path_override)?
-    let cleared = ConfigDocument.edit_locked(path, { mut doc: ConfigDocument =>
+    let cleared = edit_config_document_locked(path, { mut doc: spaceman.config.Document =>
         let referenced_by_rule = is_workspace_referenced_by_rule(doc.rules.view_of(), workspace)
         let index = find_workspace_index(doc.workspaces.view_of(), workspace)
         let did_clear = match index {
@@ -392,7 +400,14 @@ priv fn run_workspaces_clear(
                 doc.workspaces[i].monitor = .None
                 had_monitor
             }
-            .Some(i) if workspace.number().is_some() || referenced_by_rule => {
+            .Some(i) if spaceman.config.should_clear_workspace_monitor(
+                workspace,
+                spaceman.DisplaySelector.default_for(workspace),
+                spaceman.config.WorkspaceMonitorContext {
+                    has_route: referenced_by_rule
+                    has_launch: false
+                },
+            ) => {
                 match try doc.workspaces.remove(i) {
                     .Ok(_) => true
                     .Err(_) => return .Err(Error {

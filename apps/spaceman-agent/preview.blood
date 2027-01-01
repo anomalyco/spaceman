@@ -5,6 +5,114 @@
 /// referencing user files, titles, or `AXDocument` values.
 namespace spaceman_agent
 
+/// Canonical identifier for every offscreen preview scene.
+@derive(Copy, Eq)
+priv enum PreviewSceneId {
+    StatusFull
+    StatusCompact
+    StatusPaused
+    StatusPortrait
+    HudIcons
+    HudLayouts
+    HudEmpty
+    HudFullscreen
+    HudMany
+    HudScrub
+    HudToastPaused
+    HudToastActive
+    Overlay
+    OverlayFullscreen
+    OverlayPinned
+    DragOutline
+    GhostSlots
+    FocusBorder
+    FocusDim
+    PermissionGuideLegacy
+    PermissionGuideProtected
+    SettingsGeneral
+    SettingsGeneralLight
+    SettingsGeneralUntrusted
+    SettingsGeneralUpdateReady
+    SettingsLayout
+    SettingsLayoutLight
+    SettingsLayoutSingle
+    SettingsWorkspaces
+    SettingsRules
+    SettingsRulesDense
+    SettingsRulesFilter
+    SettingsShortcuts
+    SettingsShortcutsRecording
+    SettingsActivity
+    SettingsActivityScrolled
+    SettingsLabs
+    SettingsSearch
+    OnboardingWelcome
+    OnboardingWelcomeLight
+    OnboardingSetup
+    OnboardingSetupWaiting
+    OnboardingArrange
+    OnboardingTryIt
+    OnboardingTryItDone
+    Switcher
+    SwitcherLight
+    SwitcherMulti
+    SwitcherDrag
+}
+
+/// Ordered catalog of every preview scene rendered by `--render-preview all`.
+priv const PREVIEW_SCENES: [PreviewSceneId; 49] = [
+    .StatusFull,
+    .StatusCompact,
+    .StatusPaused,
+    .StatusPortrait,
+    .HudIcons,
+    .HudLayouts,
+    .HudEmpty,
+    .HudFullscreen,
+    .HudMany,
+    .HudScrub,
+    .HudToastPaused,
+    .HudToastActive,
+    .Overlay,
+    .OverlayFullscreen,
+    .OverlayPinned,
+    .DragOutline,
+    .GhostSlots,
+    .FocusBorder,
+    .FocusDim,
+    .PermissionGuideLegacy,
+    .PermissionGuideProtected,
+    .SettingsGeneral,
+    .SettingsGeneralLight,
+    .SettingsGeneralUntrusted,
+    .SettingsGeneralUpdateReady,
+    .SettingsLayout,
+    .SettingsLayoutLight,
+    .SettingsLayoutSingle,
+    .SettingsWorkspaces,
+    .SettingsRules,
+    .SettingsRulesDense,
+    .SettingsRulesFilter,
+    .SettingsShortcuts,
+    .SettingsShortcutsRecording,
+    .SettingsActivity,
+    .SettingsActivityScrolled,
+    .SettingsLabs,
+    .SettingsSearch,
+    .OnboardingWelcome,
+    .OnboardingWelcomeLight,
+    .OnboardingSetup,
+    .OnboardingSetupWaiting,
+    .OnboardingArrange,
+    .OnboardingTryIt,
+    .OnboardingTryItDone,
+    .Switcher,
+    .SwitcherLight,
+    .SwitcherMulti,
+    .SwitcherDrag,
+]
+
+/// Scene names kept in 1:1 order with `PREVIEW_SCENES` (verified in `preview_tests.blood`).
 priv const PREVIEW_SCENE_NAMES: [str; 49] = [
     "status-full",
     "status-compact",
@@ -57,9 +165,6 @@ priv const PREVIEW_SCENE_NAMES: [str; 49] = [
     "switcher-drag",
 ]
 
-priv const SETTINGS_PREVIEW_WIDTH_PT: u32 = 860u32
-priv const SETTINGS_PREVIEW_HEIGHT_PT: u32 = 660u32
-
 priv const BUNDLE_SAFARI: str = "com.apple.Safari"
 priv const BUNDLE_TERMINAL: str = "com.apple.Terminal"
 priv const BUNDLE_MESSAGES: str = "com.apple.MobileSMS"
@@ -105,1423 +210,141 @@ priv fn preview_rect(x: i32, y: i32, width: i32, height: i32) -> spaceman.Rect {
     spaceman.Rect { x, y, width, height }
 }
 
-priv fn preview_tile(
-    key: u64,
-    rect: spaceman.Rect,
-    bundle: str,
-) -> spaceman.runtime.UiHudEvent.Tile {
-    spaceman.runtime.UiHudEvent.Tile {
-        key
-        rect
-        bundle: .Some(bundle.clone())
-    }
-}
-
 priv fn preview_window_id(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
     spaceman.PhysicalWindowId.new(spaceman.AppInstanceId.new(pid, 1_000u64), window_id)
 }
 
-priv fn preview_hud_workspaces_standard() -> Vec<spaceman.runtime.UiHudEvent.Workspace> {
-    [
-        spaceman.runtime.UiHudEvent.Workspace {
-            workspace: preview_ws(1u8)
-            fullscreen: false
-            front_tile: .None
-            tiles: [
-                preview_tile(1u64, preview_rect(0, 0, 740, 1100), BUNDLE_SAFARI),
-                preview_tile(2u64, preview_rect(760, 0, 740, 1100), BUNDLE_TERMINAL),
-            ]
-            floating: []
-        },
-        spaceman.runtime.UiHudEvent.Workspace {
-            workspace: preview_ws(2u8)
-            fullscreen: false
-            front_tile: .None
-            tiles: [
-                preview_tile(3u64, preview_rect(0, 0, 860, 1100), BUNDLE_TERMINAL),
-                preview_tile(4u64, preview_rect(880, 0, 620, 540), BUNDLE_SAFARI),
-                preview_tile(5u64, preview_rect(880, 560, 620, 540), BUNDLE_NOTES),
-            ]
-            floating: [BUNDLE_MESSAGES]
-        },
-        spaceman.runtime.UiHudEvent.Workspace {
-            workspace: preview_ws(3u8)
-            fullscreen: false
-            front_tile: .None
-            tiles: [
-                preview_tile(6u64, preview_rect(0, 0, 1500, 1100), BUNDLE_MAIL),
-            ]
-            floating: []
-        },
-        spaceman.runtime.UiHudEvent.Workspace {
-            workspace: preview_ws(4u8)
-            fullscreen: false
-            front_tile: .None
-            tiles: [
-                preview_tile(7u64, preview_rect(0, 0, 740, 1100), BUNDLE_FINDER),
-                preview_tile(8u64, preview_rect(760, 0, 740, 1100), BUNDLE_NOTES),
-            ]
-            floating: []
-        },
-    ]
-}
-
-priv fn preview_hud_command(
-    style: spaceman.HudStyle,
-    focus: spaceman.WorkspaceId,
-    scrub_position: Option<f32>,
-    move workspaces: Vec<spaceman.runtime.UiHudEvent.Workspace>,
-) -> spaceman.macos.Hud.Command {
-    let config = spaceman.macos.Hud.Config {
-        style
-        position: .Bottom
-        motion: .Full
+priv fn preview_scene_name(scene: PreviewSceneId) -> str {
+    match scene {
+        .StatusFull => "status-full"
+        .StatusCompact => "status-compact"
+        .StatusPaused => "status-paused"
+        .StatusPortrait => "status-portrait"
+        .HudIcons => "hud-icons"
+        .HudLayouts => "hud-layouts"
+        .HudEmpty => "hud-empty"
+        .HudFullscreen => "hud-fullscreen"
+        .HudMany => "hud-many"
+        .HudScrub => "hud-scrub"
+        .HudToastPaused => "hud-toast-paused"
+        .HudToastActive => "hud-toast-active"
+        .Overlay => "overlay"
+        .OverlayFullscreen => "overlay-fullscreen"
+        .OverlayPinned => "overlay-pinned"
+        .DragOutline => "drag-outline"
+        .GhostSlots => "ghost-slots"
+        .FocusBorder => "focus-border"
+        .FocusDim => "focus-dim"
+        .PermissionGuideLegacy => "permission-guide-legacy"
+        .PermissionGuideProtected => "permission-guide-protected"
+        .SettingsGeneral => "settings-general"
+        .SettingsGeneralLight => "settings-general-light"
+        .SettingsGeneralUntrusted => "settings-general-untrusted"
+        .SettingsGeneralUpdateReady => "settings-general-update-ready"
+        .SettingsLayout => "settings-layout"
+        .SettingsLayoutLight => "settings-layout-light"
+        .SettingsLayoutSingle => "settings-layout-single"
+        .SettingsWorkspaces => "settings-workspaces"
+        .SettingsRules => "settings-rules"
+        .SettingsRulesDense => "settings-rules-dense"
+        .SettingsRulesFilter => "settings-rules-filter"
+        .SettingsShortcuts => "settings-shortcuts"
+        .SettingsShortcutsRecording => "settings-shortcuts-recording"
+        .SettingsActivity => "settings-activity"
+        .SettingsActivityScrolled => "settings-activity-scrolled"
+        .SettingsLabs => "settings-labs"
+        .SettingsSearch => "settings-search"
+        .OnboardingWelcome => "onboarding-welcome"
+        .OnboardingWelcomeLight => "onboarding-welcome-light"
+        .OnboardingSetup => "onboarding-setup"
+        .OnboardingSetupWaiting => "onboarding-setup-waiting"
+        .OnboardingArrange => "onboarding-arrange"
+        .OnboardingTryIt => "onboarding-try-it"
+        .OnboardingTryItDone => "onboarding-try-it-done"
+        .Switcher => "switcher"
+        .SwitcherLight => "switcher-light"
+        .SwitcherMulti => "switcher-multi"
+        .SwitcherDrag => "switcher-drag"
     }
-    let panel = spaceman.macos.Hud.PanelUpdate {
-        slot: 0u8
-        action: .Show
-        display_id: "studio-display-left"
-        shown: true
-        fresh: false
-        portrait: false
-        scrub_position
-        focus: .Some(focus)
-        workspaces: move workspaces
-    }
-    .SyncDisplays { config, panels: [move panel] }
 }
 
-priv fn preview_status_base() -> spaceman.macos.StatusItem.Snapshot {
-    let snap = spaceman.macos.StatusItem.Snapshot.default()
-    snap.visible = true
-    snap.automatic = true
-    snap.hud_enabled = true
-    snap.trusted = true
-    snap.login_status = .Enabled
-    snap
-}
-
-priv fn preview_overlay_workspaces() -> Vec<spaceman.runtime.UiWindowOverlay.Workspace> {
-    [
-        spaceman.runtime.UiWindowOverlay.Workspace {
-            workspace: preview_ws(1u8)
-            windows: 3u64
-            apps: [BUNDLE_SAFARI, BUNDLE_TERMINAL, BUNDLE_NOTES]
-            on_this_display: true
-            display: 1u64
-            visible: true
-        },
-        spaceman.runtime.UiWindowOverlay.Workspace {
-            workspace: preview_ws(2u8)
-            windows: 1u64
-            apps: [BUNDLE_MAIL]
-            on_this_display: true
-            display: 1u64
-            visible: false
-        },
-        spaceman.runtime.UiWindowOverlay.Workspace {
-            workspace: preview_ws(3u8)
-            windows: 0u64
-            apps: []
-            on_this_display: true
-            display: 1u64
-            visible: false
-        },
-        spaceman.runtime.UiWindowOverlay.Workspace {
-            workspace: preview_ws(6u8)
-            windows: 2u64
-            apps: [BUNDLE_MESSAGES, BUNDLE_FINDER]
-            on_this_display: false
-            display: 2u64
-            visible: true
-        },
-    ]
-}
-
-@derive(Copy, Eq, Show)
-priv enum OverlayPreviewVariant {
-    Standard
-    Fullscreen
-    Pinned
-}
-
-priv fn preview_overlay_scene(variant: OverlayPreviewVariant) -> PreviewSpec {
-    let is_fullscreen = variant is .Fullscreen
-    let has_pinned = variant is .Pinned
-    let screen = preview_rect(0, 0, 1280, 720)
-    let windows: Vec<spaceman.runtime.UiWindowOverlay.Window> = if is_fullscreen {
-        [
-            spaceman.runtime.UiWindowOverlay.Window {
-                window: preview_window_id(501, 101u32)
-                bundle_id: .Some(BUNDLE_SAFARI)
-                frame: preview_rect(16, 40, 1248, 664)
-                workspace: preview_ws(1u8)
-                floating: false
-                pinned: false
-                focused: true
-                swaps: []
-            },
-        ]
-    } else {
-        let list: Vec<spaceman.runtime.UiWindowOverlay.Window> = [
-            spaceman.runtime.UiWindowOverlay.Window {
-                window: preview_window_id(501, 101u32)
-                bundle_id: .Some(BUNDLE_SAFARI)
-                frame: preview_rect(16, 40, 616, 664)
-                workspace: preview_ws(1u8)
-                floating: false
-                pinned: false
-                focused: !has_pinned
-                swaps: [.Right]
-            },
-            spaceman.runtime.UiWindowOverlay.Window {
-                window: preview_window_id(502, 102u32)
-                bundle_id: .Some(BUNDLE_TERMINAL)
-                frame: preview_rect(648, 40, 616, 324)
-                workspace: preview_ws(1u8)
-                floating: false
-                pinned: false
-                focused: false
-                swaps: [.Left, .Down]
-            },
-            spaceman.runtime.UiWindowOverlay.Window {
-                window: preview_window_id(503, 103u32)
-                bundle_id: .Some(BUNDLE_NOTES)
-                frame: preview_rect(648, 380, 616, 324)
-                workspace: preview_ws(1u8)
-                floating: false
-                pinned: false
-                focused: false
-                swaps: [.Left, .Up]
-            },
-        ]
-        if has_pinned {
-            list.push(spaceman.runtime.UiWindowOverlay.Window {
-                window: preview_window_id(504, 104u32)
-                bundle_id: .Some(BUNDLE_MESSAGES)
-                frame: preview_rect(420, 200, 440, 320)
-                workspace: preview_ws(1u8)
-                floating: true
-                pinned: true
-                focused: true
-                swaps: []
-            })
+priv fn preview_scene_from_name(name: str) -> Option<PreviewSceneId> {
+    for scene in PREVIEW_SCENES {
+        if preview_scene_name(scene) == name {
+            return .Some(scene)
         }
-        list
     }
-    let display = spaceman.runtime.UiWindowOverlay.Display {
-        id: "studio-display-left"
-        screen
-        workspace: preview_ws(1u8)
-        fullscreen: is_fullscreen
-        workspaces: preview_overlay_workspaces()
-        windows: move windows
-    }
-    let overlay = spaceman.runtime.UiWindowOverlay { displays: [move display] }
-    PreviewSpec {
-        scene: .WindowOverlay { news: .Show { overlay: move overlay }, motion: .Full }
-        width_pt: 1280u32
-        height_pt: 720u32
+    .None
+}
+
+priv fn PreviewSceneId.build(scene: PreviewSceneId) -> PreviewSpec {
+    match scene {
+        .StatusFull => preview_status_full_scene()
+        .StatusCompact => preview_status_compact_scene()
+        .StatusPaused => preview_status_paused_scene()
+        .StatusPortrait => preview_status_portrait_scene()
+        .HudIcons => preview_hud_icons_scene()
+        .HudLayouts => preview_hud_layouts_scene()
+        .HudEmpty => preview_hud_empty_scene()
+        .HudFullscreen => preview_hud_fullscreen_scene()
+        .HudMany => preview_hud_many_scene()
+        .HudScrub => preview_hud_scrub_scene()
+        .HudToastPaused => preview_hud_toast_paused_scene()
+        .HudToastActive => preview_hud_toast_active_scene()
+        .Overlay => preview_overlay_scene(.Standard)
+        .OverlayFullscreen => preview_overlay_scene(.Fullscreen)
+        .OverlayPinned => preview_overlay_scene(.Pinned)
+        .DragOutline => preview_drag_outline_scene()
+        .GhostSlots => preview_ghost_slots_scene()
+        .FocusBorder => preview_focus_border_scene()
+        .FocusDim => preview_focus_dim_scene()
+        .PermissionGuideLegacy => preview_permission_guide_legacy_scene()
+        .PermissionGuideProtected => preview_permission_guide_protected_scene()
+        .SettingsGeneral => preview_settings_pane_scene(.General)
+        .SettingsGeneralLight => preview_settings_light_scene(.General)
+        .SettingsGeneralUntrusted => preview_settings_general_untrusted_scene()
+        .SettingsGeneralUpdateReady => preview_settings_general_update_ready_scene()
+        .SettingsLayout => preview_settings_pane_scene(.Layout)
+        .SettingsLayoutLight => preview_settings_light_scene(.Layout)
+        .SettingsLayoutSingle => preview_settings_layout_single_scene()
+        .SettingsWorkspaces => preview_settings_pane_scene(.Workspaces)
+        .SettingsRules => preview_settings_pane_scene(.Rules)
+        .SettingsRulesDense => preview_settings_rules_dense_scene()
+        .SettingsRulesFilter => preview_settings_rules_filter_scene()
+        .SettingsShortcuts => preview_settings_pane_scene(.Shortcuts)
+        .SettingsShortcutsRecording => preview_settings_shortcuts_recording_scene()
+        .SettingsActivity => preview_settings_activity_scene()
+        .SettingsActivityScrolled => preview_settings_activity_scrolled_scene()
+        .SettingsLabs => preview_settings_pane_scene(.Labs)
+        .SettingsSearch => preview_settings_search_scene()
+        .OnboardingWelcome => preview_onboarding_scene(.Welcome, .Dark, .Off, .Standard)
+        .OnboardingWelcomeLight => preview_onboarding_scene(.Welcome, .Light, .Off, .Standard)
+        .OnboardingSetup => preview_onboarding_scene(.Setup, .Dark, .Off, .Standard)
+        .OnboardingSetupWaiting => preview_onboarding_scene(.Setup, .Dark, .Off, .WaitingProtected)
+        .OnboardingArrange => preview_onboarding_scene(.Arrange, .Dark, .Off, .Standard)
+        .OnboardingTryIt => preview_onboarding_scene(.TryIt, .Dark, .Off, .Standard)
+        .OnboardingTryItDone => preview_onboarding_scene(.TryIt, .Dark, .On, .Standard)
+        .Switcher => preview_switcher_scene(.Dark)
+        .SwitcherLight => preview_switcher_scene(.Light)
+        .SwitcherMulti => preview_switcher_multi_scene()
+        .SwitcherDrag => preview_switcher_drag_scene()
     }
 }
 
 priv fn build_preview_spec(name: str) -> Option<PreviewSpec> {
-    match name {
-        "status-full" => {
-            let snap = preview_status_base()
-            let layouts: Vec<spaceman.runtime.WorkspaceLayout> = [
-                spaceman.runtime.WorkspaceLayout {
-                    workspace: "1"
-                    mode: .Split {
-                        rects: [
-                            preview_rect(0, 0, 740, 1100),
-                            preview_rect(760, 0, 740, 1100),
-                        ]
-                    }
-                    portrait: false
-                    display: .Some("Studio Display")
-                },
-                spaceman.runtime.WorkspaceLayout {
-                    workspace: "6"
-                    mode: .Split {
-                        rects: [
-                            preview_rect(0, 0, 860, 1100),
-                            preview_rect(880, 0, 620, 540),
-                            preview_rect(880, 560, 620, 540),
-                        ]
-                    }
-                    portrait: false
-                    display: .Some("Studio Display 2")
-                },
-            ]
-            snap.set_layouts(layouts.view_of())
-            .Some(PreviewSpec {
-                scene: .StatusItem { snapshot: move snap }
-                width_pt: 320u32
-                height_pt: 64u32
-            })
-        }
-        "status-compact" => {
-            let snap = preview_status_base()
-            let labels: Vec<str> = ["1", "6"]
-            snap.set_numbers(labels.view_of())
-            .Some(PreviewSpec {
-                scene: .StatusItem { snapshot: move snap }
-                width_pt: 220u32
-                height_pt: 64u32
-            })
-        }
-        "status-paused" => {
-            let snap = preview_status_base()
-            snap.set_automatic(.Off)
-            .Some(PreviewSpec {
-                scene: .StatusItem { snapshot: move snap }
-                width_pt: 220u32
-                height_pt: 64u32
-            })
-        }
-        "status-portrait" => {
-            let snap = preview_status_base()
-            let layouts: Vec<spaceman.runtime.WorkspaceLayout> = [
-                spaceman.runtime.WorkspaceLayout {
-                    workspace: "1"
-                    mode: .Fullscreen
-                    portrait: false
-                    display: .Some("Studio Display")
-                },
-                spaceman.runtime.WorkspaceLayout {
-                    workspace: "6"
-                    mode: .Split {
-                        rects: [
-                            preview_rect(0, 0, 1100, 740),
-                            preview_rect(0, 760, 1100, 740),
-                        ]
-                    }
-                    portrait: true
-                    display: .Some("Studio Display 2")
-                },
-            ]
-            snap.set_layouts(layouts.view_of())
-            .Some(PreviewSpec {
-                scene: .StatusItem { snapshot: move snap }
-                width_pt: 320u32
-                height_pt: 64u32
-            })
-        }
-        "hud-icons" => .Some(PreviewSpec {
-            scene: .Hud {
-                command: preview_hud_command(
-                    .Icons,
-                    preview_ws(2u8),
-                    .None,
-                    preview_hud_workspaces_standard(),
-                )
-            }
-            width_pt: 760u32
-            height_pt: 200u32
-        })
-        "hud-layouts" => .Some(PreviewSpec {
-            scene: .Hud {
-                command: preview_hud_command(
-                    .Layouts,
-                    preview_ws(2u8),
-                    .None,
-                    preview_hud_workspaces_standard(),
-                )
-            }
-            width_pt: 820u32
-            height_pt: 220u32
-        })
-        "hud-empty" => {
-            let rows: Vec<spaceman.runtime.UiHudEvent.Workspace> = [
-                spaceman.runtime.UiHudEvent.Workspace {
-                    workspace: preview_ws(1u8)
-                    fullscreen: false
-                    front_tile: .None
-                    tiles: [preview_tile(1u64, preview_rect(0, 0, 1500, 1100), BUNDLE_SAFARI)]
-                    floating: []
-                },
-                spaceman.runtime.UiHudEvent.Workspace {
-                    workspace: preview_ws(2u8)
-                    fullscreen: false
-                    front_tile: .None
-                    tiles: [preview_tile(2u64, preview_rect(0, 0, 1500, 1100), BUNDLE_TERMINAL)]
-                    floating: []
-                },
-                spaceman.runtime.UiHudEvent.Workspace {
-                    workspace: preview_ws(3u8)
-                    fullscreen: false
-                    front_tile: .None
-                    tiles: []
-                    floating: []
-                },
-            ]
-            .Some(PreviewSpec {
-                scene: .Hud {
-                    command: preview_hud_command(.Icons, preview_ws(3u8), .None, move rows)
-                }
-                width_pt: 640u32
-                height_pt: 180u32
-            })
-        }
-        "hud-fullscreen" => {
-            let rows = preview_hud_workspaces_standard()
-            rows[1].fullscreen = true
-            rows[1].front_tile = .Some(4u64)
-            .Some(PreviewSpec {
-                scene: .Hud {
-                    command: preview_hud_command(.Layouts, preview_ws(2u8), .None, move rows)
-                }
-                width_pt: 820u32
-                height_pt: 220u32
-            })
-        }
-        "hud-many" => {
-            let rows = preview_hud_workspaces_standard()
-            rows.push(spaceman.runtime.UiHudEvent.Workspace {
-                workspace: preview_ws(5u8)
-                fullscreen: false
-                front_tile: .None
-                tiles: [
-                    preview_tile(9u64, preview_rect(0, 0, 740, 1100), BUNDLE_MESSAGES),
-                    preview_tile(10u64, preview_rect(760, 0, 740, 1100), BUNDLE_MAIL),
-                ]
-                floating: []
-            })
-            rows.push(spaceman.runtime.UiHudEvent.Workspace {
-                workspace: preview_named_ws('D')
-                fullscreen: false
-                front_tile: .None
-                tiles: [
-                    preview_tile(11u64, preview_rect(0, 0, 1500, 1100), BUNDLE_FINDER),
-                ]
-                floating: [BUNDLE_NOTES]
-            })
-            .Some(PreviewSpec {
-                scene: .Hud {
-                    command: preview_hud_command(.Icons, preview_named_ws('D'), .None, move rows)
-                }
-                width_pt: 980u32
-                height_pt: 220u32
-            })
-        }
-        "hud-scrub" => .Some(PreviewSpec {
-            scene: .Hud {
-                command: preview_hud_command(
-                    .Icons,
-                    preview_ws(2u8),
-                    .Some(1.45f32),
-                    preview_hud_workspaces_standard(),
-                )
-            }
-            width_pt: 760u32
-            height_pt: 200u32
-        })
-        "hud-toast-paused" => .Some(PreviewSpec {
-            scene: .Hud {
-                command: .Toast {
-                    config: spaceman.macos.Hud.Config {}
-                    shown: true
-                    toast: spaceman.runtime.UiHudEvent.Toast.paused("Automatic tiling paused")
-                }
-            }
-            width_pt: 560u32
-            height_pt: 140u32
-        })
-        "hud-toast-active" => .Some(PreviewSpec {
-            scene: .Hud {
-                command: .Toast {
-                    config: spaceman.macos.Hud.Config {}
-                    shown: true
-                    toast: spaceman.runtime.UiHudEvent.Toast.resumed("Automatic tiling resumed")
-                }
-            }
-            width_pt: 560u32
-            height_pt: 140u32
-        })
-        "overlay" => .Some(preview_overlay_scene(.Standard))
-        "overlay-fullscreen" => .Some(preview_overlay_scene(.Fullscreen))
-        "overlay-pinned" => .Some(preview_overlay_scene(.Pinned))
-        "drag-outline" => .Some(PreviewSpec {
-            scene: .DragOutline {
-                outline: spaceman.runtime.UiDragOutline {
-                    display_id: "studio-display-left"
-                    screen: preview_rect(0, 0, 1280, 720)
-                    frame: preview_rect(648, 40, 616, 664)
-                }
-                motion: .Full
-            }
-            width_pt: 1280u32
-            height_pt: 720u32
-        })
-        "ghost-slots" => .Some(PreviewSpec {
-            scene: .GhostSlots {
-                displays: [
-                    spaceman.runtime.UiGhostDisplay {
-                        display_id: "studio-display-left"
-                        screen: preview_rect(0, 0, 1280, 720)
-                        workspace: .Some(preview_ws(2u8))
-                        slots: [
-                            spaceman.runtime.UiGhostSlot {
-                                key: 1u64
-                                bundle_id: BUNDLE_SAFARI
-                                frame: preview_rect(16, 40, 740, 664)
-                                single: false
-                            },
-                            spaceman.runtime.UiGhostSlot {
-                                key: 2u64
-                                bundle_id: BUNDLE_TERMINAL
-                                frame: preview_rect(772, 40, 492, 324)
-                                single: false
-                            },
-                            spaceman.runtime.UiGhostSlot {
-                                key: 3u64
-                                bundle_id: BUNDLE_NOTES
-                                frame: preview_rect(772, 380, 492, 324)
-                                single: false
-                            },
-                        ]
-                    },
-                ]
-                motion: .Full
-            }
-            width_pt: 1280u32
-            height_pt: 720u32
-        })
-        "focus-border" => .Some(PreviewSpec {
-            scene: .FocusBorder {
-                cues: spaceman.runtime.UiFocusCues {
-                    border: .Some(spaceman.runtime.UiFocusBorder {
-                        display_id: "studio-display-left"
-                        window_id: 0u32
-                        screen: preview_rect(0, 0, 1280, 720)
-                        frame: preview_rect(16, 40, 616, 664)
-                    })
-                    dimmed_displays: []
-                }
-                motion: .Full
-            }
-            width_pt: 1280u32
-            height_pt: 720u32
-        })
-        "focus-dim" => .Some(PreviewSpec {
-            scene: .FocusDim {
-                cues: spaceman.runtime.UiFocusCues {
-                    border: .None
-                    dimmed_displays: ["studio-display-right"]
-                }
-                motion: .Full
-            }
-            width_pt: 1280u32
-            height_pt: 720u32
-        })
-        "permission-guide-legacy" => .Some(PreviewSpec {
-            scene: .PermissionGuideLegacy
-            width_pt: 600u32
-            height_pt: 460u32
-        })
-        "permission-guide-protected" => .Some(PreviewSpec {
-            scene: .PermissionGuideProtected
-            width_pt: 760u32
-            height_pt: 460u32
-        })
-        _ => build_settings_preview_spec(name)
-    }
-}
-
-priv fn preview_settings_shortcuts() -> spaceman.Shortcuts {
-    let raw = spaceman.Shortcuts.Raw.default()
-    let _ = raw.bindings.insert("alt+shift+b", "balance")
-    match try spaceman.Shortcuts.Raw.parse(raw) {
-        .Ok(parsed) => parsed
-        .Err(_) => spaceman.Shortcuts.default()
-    }
-}
-
-priv fn preview_settings_displays() -> Vec<spaceman.macos.SettingsWindow.Display> {
-    [
-        spaceman.macos.SettingsWindow.Display {
-            selector: "main"
-            label: "Main"
-            title: "Studio Display (1)"
-            caption: "Default for 1\u{2013}5"
-            is_builtin: false
-            connected: true
-            width: 2560
-            height: 1440
-        },
-        spaceman.macos.SettingsWindow.Display {
-            selector: "secondary"
-            label: "Secondary"
-            title: "Studio Display (2)"
-            caption: "Default for 6\u{2013}10"
-            is_builtin: false
-            connected: true
-            width: 2560
-            height: 1440
-        },
-    ]
-}
-
-priv fn preview_settings_workspaces(
-    shortcuts: spaceman.Shortcuts,
-) -> Vec<spaceman.macos.SettingsWindow.Workspace> {
-    let out: Vec<spaceman.macos.SettingsWindow.Workspace> = []
-    for raw_n in 1u64..11u64 {
-        let n = raw_n.to_u8()
-        let ws = preview_ws(n)
-        let selector = if n >= 6u8 { "secondary" } else { "main" }
-        let launches: Vec<str> = if n == 1u8 {
-            [BUNDLE_SAFARI]
-        } else if n == 2u8 {
-            [BUNDLE_MAIL, BUNDLE_CALENDAR]
-        } else {
-            []
-        }
-        out.push(spaceman.macos.SettingsWindow.Workspace {
-            workspace: ws
-            label: ws.to_str()
-            is_named: false
-            is_active: n == 1u8 || n == 7u8
-            assigned_selector: selector.clone()
-            default_selector: selector
-            assigned_connected: true
-            switch_hint: spaceman.ShortcutCatalog.workspace_switch_hint(shortcuts, ws)
-            launches
-        })
-    }
-    let ws_m = preview_named_ws('M')
-    out.push(spaceman.macos.SettingsWindow.Workspace {
-        workspace: ws_m
-        label: "M"
-        is_named: true
-        is_active: false
-        assigned_selector: "secondary"
-        default_selector: "main"
-        assigned_connected: true
-        switch_hint: spaceman.ShortcutCatalog.workspace_switch_hint(shortcuts, ws_m)
-        launches: [BUNDLE_MESSAGES]
-    })
-    out
-}
-
-priv fn preview_settings_rules() -> Vec<spaceman.macos.SettingsWindow.Rule> {
-    [
-        spaceman.macos.SettingsWindow.Rule {
-            index: 0u32
-            bundle_id: .Some(BUNDLE_SAFARI)
-            action: .Route { workspace: preview_ws(1u8) }
-        },
-        spaceman.macos.SettingsWindow.Rule {
-            index: 1u32
-            bundle_id: .Some(BUNDLE_SAFARI)
-            title_contains: .Some("Work")
-            action: .Route { workspace: preview_ws(3u8) }
-            every_window: true
-        },
-        spaceman.macos.SettingsWindow.Rule {
-            index: 2u32
-            bundle_id: .Some(BUNDLE_MAIL)
-            action: .Route { workspace: preview_ws(2u8) }
-        },
-        spaceman.macos.SettingsWindow.Rule {
-            index: 3u32
-            bundle_id: .Some(BUNDLE_NOTES)
-            action: .Route { workspace: preview_ws(2u8) }
-        },
-        spaceman.macos.SettingsWindow.Rule {
-            index: 4u32
-            bundle_id: .Some(BUNDLE_TERMINAL)
-            action: .Route { workspace: preview_ws(5u8) }
-        },
-        spaceman.macos.SettingsWindow.Rule {
-            index: 5u32
-            bundle_id: .Some(BUNDLE_MESSAGES)
-            action: .Route { workspace: preview_named_ws('M') }
-        },
-        spaceman.macos.SettingsWindow.Rule {
-            index: 6u32
-            bundle_id: .Some(BUNDLE_FINDER)
-            action: .Route { workspace: preview_ws(4u8) }
-        },
-        spaceman.macos.SettingsWindow.Rule {
-            index: 7u32
-            bundle_id: .Some(BUNDLE_PREVIEW)
-            action: .Float
-        },
-        spaceman.macos.SettingsWindow.Rule {
-            index: 8u32
-            bundle_id: .Some(BUNDLE_CALCULATOR)
-            action: .Pin
-        },
-        spaceman.macos.SettingsWindow.Rule {
-            index: 9u32
-            bundle_id: .Some(BUNDLE_MUSIC)
-            action: .Ignore
-        },
-    ]
-}
-
-priv fn preview_settings_default_floats() -> Vec<spaceman.macos.SettingsWindow.DefaultFloat> {
-    [
-        spaceman.macos.SettingsWindow.DefaultFloat { bundle_id: BUNDLE_STICKIES, state: .Tile },
-        spaceman.macos.SettingsWindow.DefaultFloat { bundle_id: BUNDLE_CALCULATOR, state: .Pin },
-        spaceman.macos.SettingsWindow.DefaultFloat { bundle_id: BUNDLE_SYSTEM_SETTINGS, state: .Float },
-    ]
-}
-
-priv fn preview_settings_activity() -> spaceman.macos.SettingsWindow.Activity {
-    spaceman.macos.SettingsWindow.Activity {
-        read_error: .None
-        total_events: 184u64
-        starts: 1u64
-        restores: 2u64
-        restore_failures: 0u64
-        recalled: 6u64
-        wrong_placements: 1u64
-        anomaly_count: 1u64
-        open_anomalies: 0u64
-        top_anomaly_label: .Some("Misplaced")
-        top_anomaly_count: 1u64
-        last_snapshot_age: .Some("42m ago")
-        preview_rss_bytes: .Some(72u64 * 1_024u64 * 1_024u64)
-        preview_fd_count: .Some(24u32)
-        recent: [
-            spaceman.macos.SettingsWindow.ActivityEntry {
-                tone: .Neutral
-                title: "Recalled Safari to Workspace 1"
-                detail: "Matched remembered tiled placement (com.apple.Safari)"
-                age: "4m ago"
-            },
-            spaceman.macos.SettingsWindow.ActivityEntry {
-                tone: .Ok
-                title: "Resolved misplaced: Terminal"
-                detail: "Settled after 4s"
-                age: "19m ago"
-            },
-            spaceman.macos.SettingsWindow.ActivityEntry {
-                tone: .Neutral
-                title: "Snapshot saved"
-                detail: "Recorded the full arrangement for spaceman doctor."
-                age: "42m ago"
-            },
-            spaceman.macos.SettingsWindow.ActivityEntry {
-                tone: .Warning
-                title: "Hand-moved Notes from 1 to 2"
-                detail: "Originally opened on the active workspace"
-                age: "1h 12m ago"
-            },
-            spaceman.macos.SettingsWindow.ActivityEntry {
-                tone: .Ok
-                title: "Restored 5 parked windows"
-                detail: "Paused automatic tiling"
-                age: "3h 5m ago"
-            },
-            spaceman.macos.SettingsWindow.ActivityEntry {
-                tone: .Neutral
-                title: "Agent started (v0.3.11)"
-                detail: "Resumed saved workspaces · 11 slots, 5 parked, 7 apps in memory"
-                age: "6h 40m ago"
-            },
-        ]
-    }
-}
-
-priv fn preview_settings_base_snapshot() -> spaceman.macos.SettingsWindow.Snapshot {
-    let shortcuts = preview_settings_shortcuts()
-    let named: [spaceman.WorkspaceId; 1] = [preview_named_ws('M')]
-    let labs_config = spaceman.LabsConfig {
-        window_overlay: true
-        scratchpad: false
-        focus_follows_mouse: false
-    }
-    spaceman.macos.SettingsWindow.Snapshot {
-        appearance: .Dark
-        reduce_motion: false
-        accessibility: true
-        automatic: true
-        has_builtin_display: false
-        pause_on_builtin_display: false
-        hud_enabled: true
-        per_display_workspaces: false
-        float_new_windows: false
-        trackpad_swipe: true
-        trackpad_swipe_suppress_scroll: true
-        shortcuts_defaults: true
-        has_custom_shortcuts: true
-        previous_shortcuts_running: false
-        option_click_keep_visible: true
-        has_custom_workspace_order: false
-        preview_overlay: .None
-        version: VERSION
-        config_path: "/Users/alice/Library/Application Support/Spaceman/config.toml"
-        config_display_path: "~/Library/Application Support/Spaceman/config.toml"
-        journal_display_path: "~/Library/Application Support/Spaceman/journal.jsonl"
-        permission_list_name: "Accessibility"
-        banner: .None
-        login_status: .On
-        hud_style: .Icons
-        hud_position: .Bottom
-        menu_bar_icon: .Full
-        mouse_follows_focus: .Off
-        layout_mode: .Dwindle
-        swipe_fingers: .Three
-        swipe_threshold: spaceman.Swipe.Threshold.normal()
-        update_status: .SourceBuild
-        spacing: spaceman.Spacing {
-            inner: 8
-            top: 8
-            bottom: 8
-            left: 8
-            right: 8
-            single_window_max_width: 1680
-            single_window_max_height: 0
-        }
-        rules_revision: 1u64
-        shortcut_modifier: "alt"
-        shortcut_option_key: .Both
-        active_workspaces: [preview_ws(1u8), preview_ws(7u8)]
-        displays: preview_settings_displays()
-        workspaces: preview_settings_workspaces(shortcuts)
-        rules: preview_settings_rules()
-        default_floats: preview_settings_default_floats()
-        shortcuts: settings_build_shortcut_rows(shortcuts, .None, named)
-        labs: settings_build_labs(labs_config, shortcuts.modifier)
-        activity: .None
-    }
-}
-
-priv fn preview_settings_dense_rules() -> Vec<spaceman.macos.SettingsWindow.Rule> {
-    let rules = preview_settings_rules()
-    rules.retain { rule => rule.action != .Route { workspace: preview_ws(5u8) } }
-    let next_index: u32 = 10u32
-    let ws5_ids: [str; 6] = [
-        "com.example.atlas",
-        "com.example.prism",
-        "com.example.pulse",
-        "com.example.pilot",
-        "com.example.runner",
-        "com.example.canvas",
-    ]
-    for bundle_id in ws5_ids {
-        rules.push(spaceman.macos.SettingsWindow.Rule {
-            index: next_index
-            bundle_id: .Some(bundle_id.clone())
-            action: .Route { workspace: preview_ws(5u8) }
-        })
-        next_index += 1u32
-    }
-    let ws6_ids: [str; 9] = [
-        BUNDLE_SAFARI,
-        BUNDLE_TERMINAL,
-        BUNDLE_MAIL,
-        BUNDLE_NOTES,
-        BUNDLE_FINDER,
-        BUNDLE_CALENDAR,
-        "com.example.beacon",
-        "com.example.ledger",
-        "com.example.sketch",
-    ]
-    for bundle_id in ws6_ids {
-        rules.push(spaceman.macos.SettingsWindow.Rule {
-            index: next_index
-            bundle_id: .Some(bundle_id.clone())
-            action: .Route { workspace: preview_ws(6u8) }
-        })
-        next_index += 1u32
-    }
-    rules.push(spaceman.macos.SettingsWindow.Rule {
-        index: next_index
-        title_contains: .Some("Inspector")
-        action: .Route { workspace: preview_ws(6u8) }
-    })
-    rules
-}
-
-priv fn preview_settings_spec_highlighted(
-    pane: spaceman.DeepLink.Pane,
-    move highlight: Option<str>,
-    move snapshot: spaceman.macos.SettingsWindow.Snapshot,
-) -> PreviewSpec {
-    PreviewSpec {
-        scene: .Settings {
-            command: .Open {
-                pane: .Some(pane)
-                highlight: move highlight
-                snapshot: move snapshot
-            }
-        }
-        width_pt: SETTINGS_PREVIEW_WIDTH_PT
-        height_pt: SETTINGS_PREVIEW_HEIGHT_PT
-    }
-}
-
-priv fn preview_settings_spec(
-    pane: spaceman.DeepLink.Pane,
-    move snapshot: spaceman.macos.SettingsWindow.Snapshot,
-) -> PreviewSpec {
-    preview_settings_spec_highlighted(pane, .None, move snapshot)
-}
-
-priv fn build_settings_preview_spec(name: str) -> Option<PreviewSpec> {
-    if name == "settings-general" {
-        .Some(preview_settings_spec(.General, preview_settings_base_snapshot()))
-    } else if name == "settings-general-light" {
-        let snapshot = preview_settings_base_snapshot()
-        snapshot.appearance = .Light
-        .Some(preview_settings_spec(.General, move snapshot))
-    } else if name == "settings-general-untrusted" {
-        let snapshot = preview_settings_base_snapshot()
-        snapshot.accessibility = false
-        snapshot.automatic = false
-        snapshot.has_builtin_display = true
-        snapshot.login_status = .NeedsApproval
-        .Some(preview_settings_spec(.General, move snapshot))
-    } else if name == "settings-general-update-ready" {
-        let snapshot = preview_settings_base_snapshot()
-        snapshot.version = "0.4.0-beta.1"
-        snapshot.update_channel = .Some(.Beta)
-        snapshot.stamped_channel = .Some(.Beta)
-        snapshot.update_status = .Ready { version: "0.4.0-beta.2" }
-        .Some(preview_settings_spec(.General, move snapshot))
-    } else if name == "settings-layout" {
-        .Some(preview_settings_spec(.Layout, preview_settings_base_snapshot()))
-    } else if name == "settings-layout-light" {
-        let snapshot = preview_settings_base_snapshot()
-        snapshot.appearance = .Light
-        .Some(preview_settings_spec(.Layout, move snapshot))
-    } else if name == "settings-layout-single" {
-        let snapshot = preview_settings_base_snapshot()
-        snapshot.spacing = spaceman.Spacing {
-            inner: 0
-            top: 0
-            bottom: 0
-            left: 0
-            right: 0
-            single_window_max_width: 0
-            single_window_max_height: 0
-        }
-        .Some(preview_settings_spec(.Layout, move snapshot))
-    } else if name == "settings-workspaces" {
-        .Some(preview_settings_spec(.Workspaces, preview_settings_base_snapshot()))
-    } else if name == "settings-rules" {
-        .Some(preview_settings_spec(.Rules, preview_settings_base_snapshot()))
-    } else if name == "settings-rules-dense" {
-        let snapshot = preview_settings_base_snapshot()
-        snapshot.rules = preview_settings_dense_rules()
-        .Some(preview_settings_spec(.Rules, move snapshot))
-    } else if name == "settings-rules-filter" {
-        let snapshot = preview_settings_base_snapshot()
-        snapshot.preview_overlay = .Some(.Filter)
-        .Some(preview_settings_spec(.Rules, move snapshot))
-    } else if name == "settings-shortcuts" {
-        .Some(preview_settings_spec(.Shortcuts, preview_settings_base_snapshot()))
-    } else if name == "settings-shortcuts-recording" {
-        let snapshot = preview_settings_base_snapshot()
-        snapshot.preview_overlay = .Some(.Recording)
-        .Some(preview_settings_spec(.Shortcuts, move snapshot))
-    } else if name == "settings-activity" {
-        let snapshot = preview_settings_base_snapshot()
-        snapshot.activity = .Some(preview_settings_activity())
-        .Some(preview_settings_spec(.Activity, move snapshot))
-    } else if name == "settings-activity-scrolled" {
-        let snapshot = preview_settings_base_snapshot()
-        snapshot.activity = .Some(preview_settings_activity())
-        .Some(preview_settings_spec_highlighted(.Activity, .Some("snapshot"), move snapshot))
-    } else if name == "settings-labs" {
-        .Some(preview_settings_spec(.Labs, preview_settings_base_snapshot()))
-    } else if name == "settings-search" {
-        let snapshot = preview_settings_base_snapshot()
-        snapshot.preview_overlay = .Some(.Search)
-        .Some(preview_settings_spec(.General, move snapshot))
-    } else {
-        build_onboarding_preview_spec(name)
-    }
-}
-
-priv const ONBOARDING_PREVIEW_WIDTH_PT: u32 = 860u32
-priv const ONBOARDING_PREVIEW_HEIGHT_PT: u32 = 640u32
-
-priv fn preview_onboarding_inventory() -> spaceman.OnboardingPlan.Inventory {
-    let normal = spaceman.OnboardingPlan.Window {
-        resizable: true
-        width: 1200
-        height: 800
-    }
-    let small = spaceman.OnboardingPlan.Window {
-        resizable: false
-        width: 260
-        height: 360
-    }
-    spaceman.OnboardingPlan.Inventory {
-        apps: [
-            spaceman.OnboardingPlan.App {
-                bundle_id: BUNDLE_SAFARI
-                windows: [normal]
-            },
-            spaceman.OnboardingPlan.App {
-                bundle_id: BUNDLE_TERMINAL
-                windows: [normal]
-            },
-            spaceman.OnboardingPlan.App {
-                bundle_id: BUNDLE_MESSAGES
-                windows: [normal]
-            },
-            spaceman.OnboardingPlan.App {
-                bundle_id: BUNDLE_MAIL
-                windows: [normal]
-            },
-            spaceman.OnboardingPlan.App {
-                bundle_id: BUNDLE_NOTES
-                windows: [normal]
-            },
-            spaceman.OnboardingPlan.App {
-                bundle_id: BUNDLE_CALCULATOR
-                windows: [small]
-            },
-        ]
-        main: spaceman.OnboardingPlan.Lane {
-            width: 1512
-            workspaces: [preview_ws(1u8), preview_ws(2u8), preview_ws(3u8), preview_ws(4u8)]
-        }
-        secondary: .None
-    }
-}
-
-priv fn preview_onboarding_spec(
-    move snapshot: spaceman.macos.OnboardingWindow.Snapshot,
-) -> PreviewSpec {
-    PreviewSpec {
-        scene: .Onboarding { snapshot: move snapshot }
-        width_pt: ONBOARDING_PREVIEW_WIDTH_PT
-        height_pt: ONBOARDING_PREVIEW_HEIGHT_PT
-    }
-}
-
-priv fn preview_onboarding_snapshot(
-    step: spaceman.OnboardingStep,
-    appearance: spaceman.macos.SettingsWindow.Appearance,
-    complete_demo: spaceman.ToggleState,
-) -> spaceman.macos.OnboardingWindow.Snapshot {
-    let trusted = match step {
-        .Welcome | .Setup => false
-        .Arrange | .TryIt => true
-    }
-    let tiling = step is .TryIt
-    let status = spaceman.OnboardingSetupState {
-        accessibility: trusted
-        launch_at_login: tiling
-        tiling
-    }
-    let shortcuts = spaceman.Shortcuts.default()
-    let chords = spaceman.OnboardingDemo.chords(shortcuts, [])
-    let tour = spaceman.OnboardingTour.from_launch(.Welcome, status)
-    while tour.flow.step() != step {
-        if (tour.flow.step() is .Setup) && !trusted {
-            break
-        }
-        let _ = tour.flow.apply(.Continue)
-    }
-    if step is .Setup {
-        tour.conflicts = [
-            .StageManager,
-            .EdgeTiling,
-        ]
-    }
-    if step is .Arrange {
-        tour.board.set_inventory(preview_onboarding_inventory())
-    }
-    if step is .TryIt {
-        tour.note_arranged(chords)
-        if complete_demo.is_on() {
-            let at = std.time.Instant { ns: 1_000_000_000u64 }
-            let moves: [spaceman.OnboardingDemo.Move; 7] = [
-                .There,
-                .Back,
-                .Float,
-                .Float,
-                .Fullscreen,
-                .Back,
-                .Fullscreen,
-            ]
-            for action in moves {
-                let _ = tour.press(action, chords, at)
-            }
-            tour.play.rest()
-        }
-    }
-    let login_result: std.Result<spaceman.runtime.LoginItemStatus, str> =
-        if tiling { .Ok(.Enabled) } else { .Ok(.Disabled) }
-    let trust: spaceman.AccessibilityTrust = if trusted { .Trusted } else { .Untrusted }
-    let controller = onboarding_controller_new(login_result, trust)
-    controller.automatic = tiling
-    controller.tour = .Some(move tour)
-    let options = OnboardingSnapshotOptions {
-        appearance
-        reduce_motion: true
-        permission_list_name: "Accessibility"
-        permission_waiting_hint: spaceman.macos.PermissionGuide.instructions(
-            "Accessibility",
-            .Supported,
-        )
-        shortcuts
-        named_workspaces: []
-    }
-    onboarding_controller_build_snapshot(controller, options) ?? spaceman.macos.OnboardingWindow.Snapshot {}
-}
-
-priv fn preview_onboarding_setup_waiting_snapshot() -> spaceman.macos.OnboardingWindow.Snapshot {
-    let status = spaceman.OnboardingSetupState {
-        accessibility: false
-        launch_at_login: false
-        tiling: false
-    }
-    let shortcuts = spaceman.Shortcuts.default()
-    let tour = spaceman.OnboardingTour.from_launch(.Welcome, status)
-    while tour.flow.step() != .Setup {
-        let _ = tour.flow.apply(.Continue)
-    }
-    let _ = tour.flow.apply(.GrantAccessibility)
-    tour.conflicts = [
-        .StageManager,
-        .EdgeTiling,
-    ]
-    let login_result: std.Result<spaceman.runtime.LoginItemStatus, str> = .Ok(.Disabled)
-    let trust: spaceman.AccessibilityTrust = .Untrusted
-    let controller = onboarding_controller_new(login_result, trust)
-    controller.automatic = false
-    controller.tour = .Some(move tour)
-    let permission_list_name = spaceman.macos.PERMISSION_LIST_27_3
-    let permission_waiting_hint = spaceman.macos.PermissionGuide.instructions(
-        permission_list_name,
-        .Protected,
-    )
-    let options = OnboardingSnapshotOptions {
-        appearance: .Dark
-        reduce_motion: true
-        permission_list_name
-        permission_waiting_hint
-        shortcuts
-        named_workspaces: []
-    }
-    onboarding_controller_build_snapshot(controller, options) ?? spaceman.macos.OnboardingWindow.Snapshot {}
-}
-
-priv fn build_onboarding_preview_spec(name: str) -> Option<PreviewSpec> {
-    if name == "onboarding-welcome" {
-        .Some(preview_onboarding_spec(preview_onboarding_snapshot(.Welcome, .Dark, .Off)))
-    } else if name == "onboarding-welcome-light" {
-        .Some(preview_onboarding_spec(preview_onboarding_snapshot(.Welcome, .Light, .Off)))
-    } else if name == "onboarding-setup" {
-        .Some(preview_onboarding_spec(preview_onboarding_snapshot(.Setup, .Dark, .Off)))
-    } else if name == "onboarding-setup-waiting" {
-        .Some(preview_onboarding_spec(preview_onboarding_setup_waiting_snapshot()))
-    } else if name == "onboarding-arrange" {
-        .Some(preview_onboarding_spec(preview_onboarding_snapshot(.Arrange, .Dark, .Off)))
-    } else if name == "onboarding-try-it" {
-        .Some(preview_onboarding_spec(preview_onboarding_snapshot(.TryIt, .Dark, .Off)))
-    } else if name == "onboarding-try-it-done" {
-        .Some(preview_onboarding_spec(preview_onboarding_snapshot(.TryIt, .Dark, .On)))
-    } else {
-        build_switcher_preview_spec(name)
-    }
-}
-
-priv const SWITCHER_PREVIEW_WIDTH_PT: u32 = 1280u32
-priv const SWITCHER_PREVIEW_HEIGHT_PT: u32 = 760u32
-
-priv fn preview_switcher_selection(
-    workspace: spaceman.WorkspaceId,
-    slot_key: u64,
-) -> spaceman.macos.SwitcherWindow.Selection {
-    spaceman.macos.SwitcherWindow.Selection {
-        workspace
-        target: .Some(.Slot { slot: spaceman.SlotId.new(slot_key) })
-    }
-}
-
-priv fn preview_switcher_window_selection(
-    workspace: spaceman.WorkspaceId,
-    window_id: u32,
-) -> spaceman.macos.SwitcherWindow.Selection {
-    spaceman.macos.SwitcherWindow.Selection {
-        workspace
-        target: .Some(.Window { window_id })
-    }
-}
-
-priv fn preview_switcher_tile(
-    slot_key: u64,
-    rect: spaceman.Rect,
-    window_id: u32,
-    bundle: str,
-    active: spaceman.ToggleState,
-) -> spaceman.macos.SwitcherWindow.Tile {
-    spaceman.macos.SwitcherWindow.Tile {
-        slot: spaceman.SlotId.new(slot_key)
-        rect
-        window_id: .Some(window_id)
-        bundle_id: .Some(bundle.clone())
-        active: active.is_on()
-    }
-}
-
-priv fn preview_switcher_primary_display() -> spaceman.macos.SwitcherWindow.Display {
-    spaceman.macos.SwitcherWindow.Display {
-        id: "preview-main"
-        visible: .Some(preview_ws(1u8))
-        portrait: false
-        workspaces: [
-            spaceman.macos.SwitcherWindow.Workspace {
-                workspace: preview_ws(1u8)
-                fullscreen: false
-                front_slot: .None
-                tiles: [
-                    preview_switcher_tile(1u64, preview_rect(0, 0, 860, 1100), 101u32, BUNDLE_TERMINAL, .On),
-                    preview_switcher_tile(2u64, preview_rect(880, 0, 620, 1100), 102u32, BUNDLE_SAFARI, .Off),
-                ]
-                floating: [
-                    spaceman.macos.SwitcherWindow.Float {
-                        window_id: 109u32
-                        bundle_id: .Some(BUNDLE_CALCULATOR)
-                        active: false
-                    },
-                ]
-            },
-            spaceman.macos.SwitcherWindow.Workspace {
-                workspace: preview_ws(2u8)
-                fullscreen: false
-                front_slot: .None
-                tiles: [
-                    preview_switcher_tile(3u64, preview_rect(0, 0, 820, 1100), 201u32, BUNDLE_SAFARI, .Off),
-                    preview_switcher_tile(4u64, preview_rect(840, 0, 660, 540), 202u32, BUNDLE_NOTES, .Off),
-                    preview_switcher_tile(5u64, preview_rect(840, 560, 660, 540), 203u32, BUNDLE_FINDER, .Off),
-                ]
-                floating: [
-                    spaceman.macos.SwitcherWindow.Float {
-                        window_id: 209u32
-                        bundle_id: .Some(BUNDLE_MESSAGES)
-                        active: false
-                    },
-                ]
-            },
-            spaceman.macos.SwitcherWindow.Workspace {
-                workspace: preview_ws(3u8)
-                fullscreen: true
-                front_slot: .Some(spaceman.SlotId.new(6u64))
-                tiles: [
-                    preview_switcher_tile(6u64, preview_rect(0, 0, 1500, 1100), 301u32, BUNDLE_MAIL, .Off),
-                    preview_switcher_tile(7u64, preview_rect(0, 0, 1500, 1100), 302u32, BUNDLE_CALENDAR, .Off),
-                ]
-                floating: []
-            },
-            spaceman.macos.SwitcherWindow.Workspace {
-                workspace: preview_ws(4u8)
-                fullscreen: false
-                front_slot: .None
-                tiles: [
-                    preview_switcher_tile(8u64, preview_rect(0, 0, 740, 1100), 401u32, BUNDLE_FINDER, .Off),
-                    preview_switcher_tile(9u64, preview_rect(760, 0, 740, 1100), 402u32, BUNDLE_PREVIEW, .Off),
-                ]
-                floating: []
-            },
-        ]
-    }
-}
-
-priv fn preview_switcher_apps() -> Vec<spaceman.macos.SwitcherWindow.App> {
-    [
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_TERMINAL)
-            windows: [preview_switcher_selection(preview_ws(1u8), 1u64)]
-        },
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_SAFARI)
-            windows: [
-                preview_switcher_selection(preview_ws(2u8), 3u64),
-                preview_switcher_selection(preview_ws(1u8), 2u64),
-            ]
-        },
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_MAIL)
-            windows: [preview_switcher_selection(preview_ws(3u8), 6u64)]
-        },
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_NOTES)
-            windows: [preview_switcher_selection(preview_ws(2u8), 4u64)]
-        },
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_FINDER)
-            windows: [
-                preview_switcher_selection(preview_ws(2u8), 5u64),
-                preview_switcher_selection(preview_ws(4u8), 8u64),
-            ]
-        },
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_CALENDAR)
-            windows: [preview_switcher_selection(preview_ws(3u8), 7u64)]
-        },
-    ]
-}
-
-priv fn preview_switcher_snapshot(
-    appearance: spaceman.macos.SettingsWindow.Appearance,
-) -> spaceman.macos.SwitcherWindow.Snapshot {
-    spaceman.macos.SwitcherWindow.Snapshot {
-        appearance
-        reduce_motion: true
-        current_only: false
-        in_desks: false
-        active_workspace: .Some(preview_ws(1u8))
-        focused_visible_workspace: .Some(preview_ws(1u8))
-        selected: .Some(preview_switcher_selection(preview_ws(2u8), 3u64))
-        apps: preview_switcher_apps()
-        displays: [preview_switcher_primary_display()]
-        preview_drag: .None
-    }
-}
-
-priv fn preview_switcher_multi_apps() -> Vec<spaceman.macos.SwitcherWindow.App> {
-    [
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_TERMINAL)
-            windows: [preview_switcher_selection(preview_ws(1u8), 1u64)]
-        },
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_SAFARI)
-            windows: [
-                preview_switcher_selection(preview_ws(2u8), 3u64),
-                preview_switcher_selection(preview_ws(1u8), 2u64),
-            ]
-        },
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_MAIL)
-            windows: [
-                preview_switcher_selection(preview_ws(5u8), 10u64),
-                preview_switcher_selection(preview_ws(3u8), 6u64),
-            ]
-        },
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_NOTES)
-            windows: [preview_switcher_selection(preview_ws(2u8), 4u64)]
-        },
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_FINDER)
-            windows: [
-                preview_switcher_selection(preview_ws(2u8), 5u64),
-                preview_switcher_selection(preview_ws(4u8), 8u64),
-            ]
-        },
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_CALENDAR)
-            windows: [
-                preview_switcher_selection(preview_ws(3u8), 7u64),
-                preview_switcher_selection(preview_ws(5u8), 11u64),
-            ]
-        },
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_PREVIEW)
-            windows: [preview_switcher_selection(preview_ws(4u8), 9u64)]
-        },
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_CALCULATOR)
-            windows: [preview_switcher_window_selection(preview_ws(1u8), 109u32)]
-        },
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_MESSAGES)
-            windows: [preview_switcher_window_selection(preview_ws(2u8), 209u32)]
-        },
-        spaceman.macos.SwitcherWindow.App {
-            bundle_id: .Some(BUNDLE_MUSIC)
-            windows: [preview_switcher_window_selection(preview_ws(5u8), 509u32)]
-        },
-    ]
-}
-
-priv fn preview_switcher_multi_snapshot() -> spaceman.macos.SwitcherWindow.Snapshot {
-    let snapshot = preview_switcher_snapshot(.Dark)
-    snapshot.in_desks = true
-    snapshot.selected = .Some(preview_switcher_selection(preview_ws(5u8), 10u64))
-    snapshot.apps = preview_switcher_multi_apps()
-    snapshot.displays.push(spaceman.macos.SwitcherWindow.Display {
-        id: "preview-side"
-        visible: .Some(preview_ws(5u8))
-        portrait: true
-        workspaces: [
-            spaceman.macos.SwitcherWindow.Workspace {
-                workspace: preview_ws(5u8)
-                fullscreen: false
-                front_slot: .None
-                tiles: [
-                    preview_switcher_tile(10u64, preview_rect(0, 0, 1100, 740), 501u32, BUNDLE_MAIL, .Off),
-                    preview_switcher_tile(11u64, preview_rect(0, 760, 1100, 740), 502u32, BUNDLE_CALENDAR, .Off),
-                ]
-                floating: [
-                    spaceman.macos.SwitcherWindow.Float {
-                        window_id: 509u32
-                        bundle_id: .Some(BUNDLE_MUSIC)
-                        active: false
-                    },
-                ]
-            },
-            spaceman.macos.SwitcherWindow.Workspace {
-                workspace: preview_ws(6u8)
-                fullscreen: false
-                front_slot: .None
-                tiles: []
-                floating: []
-            },
-        ]
-    })
-    snapshot
-}
-
-priv fn preview_switcher_drag_snapshot() -> spaceman.macos.SwitcherWindow.Snapshot {
-    let snapshot = preview_switcher_snapshot(.Dark)
-    let dragged = preview_switcher_selection(preview_ws(2u8), 3u64)
-    snapshot.in_desks = true
-    snapshot.selected = .Some(dragged)
-    snapshot.preview_drag = .Some(spaceman.macos.SwitcherWindow.PreviewDrag {
-        selection: dragged
-        bundle_id: .Some(BUNDLE_SAFARI)
-        target: .Some(.Desk { workspace: preview_ws(4u8) })
-    })
-    snapshot
-}
-
-priv fn preview_switcher_spec(
-    move snapshot: spaceman.macos.SwitcherWindow.Snapshot,
-) -> PreviewSpec {
-    PreviewSpec {
-        scene: .Switcher { snapshot: move snapshot }
-        width_pt: SWITCHER_PREVIEW_WIDTH_PT
-        height_pt: SWITCHER_PREVIEW_HEIGHT_PT
-    }
-}
-
-priv fn build_switcher_preview_spec(name: str) -> Option<PreviewSpec> {
-    if name == "switcher" {
-        .Some(preview_switcher_spec(preview_switcher_snapshot(.Dark)))
-    } else if name == "switcher-light" {
-        .Some(preview_switcher_spec(preview_switcher_snapshot(.Light)))
-    } else if name == "switcher-multi" {
-        .Some(preview_switcher_spec(preview_switcher_multi_snapshot()))
-    } else if name == "switcher-drag" {
-        .Some(preview_switcher_spec(preview_switcher_drag_snapshot()))
-    } else {
-        .None
+    match preview_scene_from_name(name) {
+        .Some(scene) => .Some(PreviewSceneId.build(scene))
+        .None => .None
     }
 }
 
 priv fn render_one_preview(
-    name: str,
+    scene: PreviewSceneId,
     out_path: str,
     scale: u32,
 ) -> bool needs { spaceman.macos.Host, std.sys.Fs, std.sys.Stdio } {
-    let .Some(spec) = build_preview_spec(name) else {
-        std.sys.Stdio.eprintln("unknown preview scene: $name")
-        return false
-    }
+    let name = preview_scene_name(scene)
+    let spec = PreviewSceneId.build(scene)
     let png = match try spaceman.macos.Host.render_preview_png(
         spec.scene,
         spec.width_pt,
@@ -1567,15 +390,20 @@ pub fn run_render_preview(
             )
             return 1u8
         }
-        for name in PREVIEW_SCENE_NAMES {
+        for scene in PREVIEW_SCENES {
+            let name = preview_scene_name(scene)
             let target = std.path.join(options.out, "$name.png")
-            if !render_one_preview(name, target, options.scale) {
+            if !render_one_preview(scene, target, options.scale) {
                 return 1u8
             }
         }
         return 0u8
     }
-    if render_one_preview(options.scene, options.out, options.scale) {
+    let .Some(scene) = preview_scene_from_name(options.scene) else {
+        std.sys.Stdio.eprintln("unknown preview scene: ${options.scene}")
+        return 1u8
+    }
+    if render_one_preview(scene, options.out, options.scale) {
         0u8
     } else {
         1u8
