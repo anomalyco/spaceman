@@ -41,6 +41,25 @@ pub enum TickOutcome {
     TerminateAppKit
 }
 
+/// Why windows from two macOS Spaces may be on screen together.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SpaceSignal {
+    /// Three or four fingers are sliding on the trackpad. Repeats while they stay down, whether or
+    /// not macOS ever changes Space.
+    Gesture
+    /// macOS reported an active-Space change.
+    Changed
+}
+
+/// Combines a pending Space signal with an incoming one; a reported Space change outranks a held
+/// gesture so a swipe cannot mask a real change (#1097).
+pub fn SpaceSignal.merged(pending: Option<SpaceSignal>, incoming: SpaceSignal) -> SpaceSignal {
+    match (pending, incoming) {
+        (.Some(.Changed), _) | (_, .Changed) => .Changed
+        _ => .Gesture
+    }
+}
+
 /// Non-blocking poll result from the worker-to-main channel.
 @derive(Eq, Show)
 pub enum WorkerPoll {
@@ -220,7 +239,7 @@ pub service LoopHost {
     fn hover_window_at(point: (i32, i32), outputs: DisplayOutputs) -> Option<u32>
     fn window_server_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>>
     fn onscreen_window_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>>
-    fn take_active_space_changed() -> bool
+    fn take_space_signal() -> Option<SpaceSignal>
     fn last_active_space_change() -> Option<std.time.Instant>
     fn last_space_gesture() -> Option<std.time.Instant>
     fn mission_control_active(outputs: DisplayOutputs) -> bool

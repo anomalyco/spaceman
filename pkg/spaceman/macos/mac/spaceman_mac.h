@@ -209,6 +209,7 @@ extern "C" {
 #define SM_STICKY_SWIPE_TAP_DISABLED   (1u << 9)
 #define SM_STICKY_SESSION_LOCKED       (1u << 10)
 #define SM_STICKY_POWER_OFF            (1u << 11)
+#define SM_STICKY_SPACE_GESTURE        (1u << 12)
 
 /* Framed record header in `poll_events`: `{ u16 kind, u16 flags, u32 len, u8 payload[len] }`. */
 #define SM_EVENT_HEADER_SIZE      8u

@@ -2201,6 +2201,7 @@ SM_TEST_HOOK int32_t spaceman_mac_test_runtime_log_and_bundle(void) {
     const uint32_t non_urgent = SM_STICKY_AX_DIRTY
         | SM_STICKY_FRONTMOST_CHANGED
         | SM_STICKY_ACTIVE_SPACE_CHANGED
+        | SM_STICKY_SPACE_GESTURE
         | SM_STICKY_DISPLAYS_CHANGED;
     if (sm_pump_wait_mode(true, 250u, 100u, 0u) != SM_PUMP_WAIT_IMMEDIATE
         || sm_pump_wait_mode(false, 0u, 100u, 0u) != SM_PUMP_WAIT_IMMEDIATE
@@ -2421,5 +2422,70 @@ SM_TEST_HOOK int32_t spaceman_mac_test_runtime_log_and_bundle(void) {
         (void)unlink(prev_path);
     }
     (void)rmdir(dir_tmpl);
+    if (fail != 0) {
+        return fail;
+    }
+
+    /* 5. Space-gesture vs active-Space-change sticky bits and timestamps (#1097).
+     * Neither bit is in `SM_STICKY_URGENT_MASK`, so `sm_sticky_set` never calls `sm_wake_main`. */
+    const uint32_t space_mask = SM_STICKY_SPACE_GESTURE | SM_STICKY_ACTIVE_SPACE_CHANGED;
+    const uint32_t saved_space_sticky =
+        atomic_fetch_and_explicit(&g_sticky_bits, ~space_mask, memory_order_acq_rel) & space_mask;
+    do {
+        SmSpaceTimes before = { 0 };
+        spaceman_mac_space_times(&before);
+        spaceman_mac_note_space_gesture();
+        spaceman_mac_note_space_gesture();
+        uint32_t got =
+            atomic_fetch_and_explicit(&g_sticky_bits, ~space_mask, memory_order_acq_rel)
+            & space_mask;
+        SmSpaceTimes after_gesture = { 0 };
+        spaceman_mac_space_times(&after_gesture);
+        if (got != SM_STICKY_SPACE_GESTURE
+            || after_gesture.gesture_ns < before.now_ns
+            || after_gesture.changed_ns != before.changed_ns) {
+            fail = 27;
+            break;
+        }
+
+        spaceman_mac_note_space_gesture();
+        sm_note_active_space_changed();
+        got = atomic_fetch_and_explicit(&g_sticky_bits, ~space_mask, memory_order_acq_rel)
+            & space_mask;
+        SmSpaceTimes after_both = { 0 };
+        spaceman_mac_space_times(&after_both);
+        if (got != space_mask
+            || after_both.gesture_ns < after_gesture.now_ns
+            || after_both.changed_ns < after_gesture.now_ns) {
+            fail = 28;
+            break;
+        }
+
+        sm_note_active_space_changed();
+        spaceman_mac_note_space_gesture();
+        got = atomic_fetch_and_explicit(&g_sticky_bits, ~space_mask, memory_order_acq_rel)
+            & space_mask;
+        if (got != space_mask) {
+            fail = 29;
+            break;
+        }
+
+        SmSpaceTimes before_change = { 0 };
+        spaceman_mac_space_times(&before_change);
+        sm_note_active_space_changed();
+        got = atomic_fetch_and_explicit(&g_sticky_bits, ~space_mask, memory_order_acq_rel)
+            & space_mask;
+        SmSpaceTimes after_change = { 0 };
+        spaceman_mac_space_times(&after_change);
+        if (got != SM_STICKY_ACTIVE_SPACE_CHANGED
+            || after_change.changed_ns < before_change.now_ns
+            || after_change.gesture_ns != before_change.gesture_ns) {
+            fail = 30;
+            break;
+        }
+    } while (0);
+    if (saved_space_sticky != 0u) {
+        atomic_fetch_or_explicit(&g_sticky_bits, saved_space_sticky, memory_order_acq_rel);
+    }
     return fail;
 }

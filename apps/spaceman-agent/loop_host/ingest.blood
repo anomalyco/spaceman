@@ -58,8 +58,15 @@ priv fn ingest_host_events(
             if sticky.power_off {
                 s.sticky_power_off = true
             }
+            if sticky.space_gesture {
+                s.sticky_space_signal = .Some(
+                    spaceman.runtime.SpaceSignal.merged(s.sticky_space_signal, .Gesture),
+                )
+            }
             if sticky.active_space_changed {
-                s.sticky_active_space_changed = true
+                s.sticky_space_signal = .Some(
+                    spaceman.runtime.SpaceSignal.merged(s.sticky_space_signal, .Changed),
+                )
             }
             if sticky.terminate {
                 s.actions.push(.Terminate)
@@ -120,7 +127,7 @@ priv fn ingest_host_events(
                 }
                 let at_sec = sample.at_sec
                 // `mac/swipes.m` calls `spaceman_mac_note_space_gesture()` synchronously in the tap
-                // callback (recording the live timestamp and setting SM_STICKY_ACTIVE_SPACE_CHANGED);
+                // callback (recording the live timestamp and setting SM_STICKY_SPACE_GESTURE);
                 // re-stamping here after a delayed ring drain (e.g. an open menu) would extend the
                 // Space-gesture hold with a stale timestamp.
                 let outcome = state.with_mutex { mut s =>

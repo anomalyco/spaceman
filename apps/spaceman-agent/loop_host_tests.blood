@@ -2827,3 +2827,147 @@ test "commit_probe_config_read_retries_unreadable_unchanged_stamp_and_bumps_same
         }
     }
 }
+
+test "loop_host_live_space_signal_keeps_gesture_distinct_and_changed_wins" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+    } {
+        let tmp = open_host_test_socket_dir("sm-lh-space")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        let sock = std.path.join(tmp.path(), spaceman.control.SOCKET_FILE)
+        let server = spaceman.control.Server.listen_at(sock)?
+        let waker = match try server.waker() {
+            .Ok(handle) => handle
+            .Err(error) => {
+                spaceman.control.Server.shutdown(move server)
+                fail error
+            }
+        }
+        defer spaceman.control.Server.shutdown(move server)
+
+        let now = monotonic_now()
+        let state = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(now))
+        defer std.sync.Shared.release_mutex(move state)
+        let host_spy = std.sync.Shared.new_mutex<HostTestSpyState>(host_test_spy_state_new())
+        defer std.sync.Shared.release_mutex(move host_spy)
+        let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+            host_platform_spy_state_new(),
+        )
+        defer std.sync.Shared.release_mutex(move platform_spy)
+
+        let worker_cmd_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerCommand>()
+        defer std.sync.Channel.release(move worker_cmd_rx)
+        let worker_res_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerResult>()
+        let control_req_rx = std.sync.Channel.unbounded<spaceman.runtime.ControlRequest>()
+        let control_reply_rx = std.sync.Channel.unbounded<ControlReply>()
+        defer std.sync.Channel.release(move control_reply_rx)
+        let probe_req_rx = std.sync.Channel.unbounded<spaceman.runtime.LoginRequest>()
+        defer std.sync.Channel.release(move probe_req_rx)
+        let has_subscribers = std.sync.Shared.new_atomic<bool>(false)
+
+        let loop_init = LoopHostInit {
+            paths: paths.clone()
+            state: state.share()
+            worker_tx: worker_cmd_rx.sink()
+            worker_rx: move worker_res_rx
+            control_rx: move control_req_rx
+            control_reply_tx: control_reply_rx.sink()
+            control_waker: move waker
+            control_has_subscribers: move has_subscribers
+            probe_req_tx: probe_req_rx.sink()
+        }
+        let updater_init = loop_host_test_disabled_updater_init(paths, now)
+        let host_for_layer = host_spy.share()
+        let platform_for_layer = platform_spy.share()
+
+        provide {
+            Host.TestSpy(move host_for_layer),
+            Platform.HostTestSpy(move platform_for_layer),
+        } {
+            provide { Updater.Live(move updater_init) } {
+                provide { LoopHost.Live(move loop_init) } {
+                    assert spaceman.runtime.LoopHost.take_space_signal() == .None
+
+                    // Repeated held gestures stay `.Gesture` and coalesce onto the regular tick.
+                    let g1 = ingest_host_events(state, paths, spaceman.macos.EventBatch {
+                        sticky: spaceman.macos.StickyFlags { space_gesture: true }
+                        dropped: 0u32
+                        malformed: 0u32
+                        events: []
+                    })
+                    assert g1.has_events && !g1.needs_tick && !g1.has_fast_action
+                    let _ = ingest_host_events(state, paths, spaceman.macos.EventBatch {
+                        sticky: spaceman.macos.StickyFlags { space_gesture: true }
+                        dropped: 0u32
+                        malformed: 0u32
+                        events: []
+                    })
+                    assert spaceman.runtime.LoopHost.take_space_signal() == .Some(.Gesture)
+                    assert spaceman.runtime.LoopHost.take_space_signal() == .None
+
+                    // Gesture followed by Space change yields `.Changed`.
+                    let _ = ingest_host_events(state, paths, spaceman.macos.EventBatch {
+                        sticky: spaceman.macos.StickyFlags { space_gesture: true }
+                        dropped: 0u32
+                        malformed: 0u32
+                        events: []
+                    })
+                    let _ = ingest_host_events(state, paths, spaceman.macos.EventBatch {
+                        sticky: spaceman.macos.StickyFlags { active_space_changed: true }
+                        dropped: 0u32
+                        malformed: 0u32
+                        events: []
+                    })
+                    assert spaceman.runtime.LoopHost.take_space_signal() == .Some(.Changed)
+                    assert spaceman.runtime.LoopHost.take_space_signal() == .None
+
+                    // Space change followed by gesture cannot be downgraded back to `.Gesture`.
+                    let _ = ingest_host_events(state, paths, spaceman.macos.EventBatch {
+                        sticky: spaceman.macos.StickyFlags { active_space_changed: true }
+                        dropped: 0u32
+                        malformed: 0u32
+                        events: []
+                    })
+                    let _ = ingest_host_events(state, paths, spaceman.macos.EventBatch {
+                        sticky: spaceman.macos.StickyFlags { space_gesture: true }
+                        dropped: 0u32
+                        malformed: 0u32
+                        events: []
+                    })
+                    assert spaceman.runtime.LoopHost.take_space_signal() == .Some(.Changed)
+                    assert spaceman.runtime.LoopHost.take_space_signal() == .None
+
+                    // Both bits arriving in a single batch yield `.Changed`.
+                    let _ = ingest_host_events(state, paths, spaceman.macos.EventBatch {
+                        sticky: spaceman.macos.StickyFlags {
+                            active_space_changed: true
+                            space_gesture: true
+                        }
+                        dropped: 0u32
+                        malformed: 0u32
+                        events: []
+                    })
+                    assert spaceman.runtime.LoopHost.take_space_signal() == .Some(.Changed)
+                    assert spaceman.runtime.LoopHost.take_space_signal() == .None
+
+                    // Space change alone yields `.Changed`.
+                    let _ = ingest_host_events(state, paths, spaceman.macos.EventBatch {
+                        sticky: spaceman.macos.StickyFlags { active_space_changed: true }
+                        dropped: 0u32
+                        malformed: 0u32
+                        events: []
+                    })
+                    assert spaceman.runtime.LoopHost.take_space_signal() == .Some(.Changed)
+                    assert spaceman.runtime.LoopHost.take_space_signal() == .None
+                }
+            }
+        }
+    }
+}

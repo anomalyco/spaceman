@@ -55,7 +55,7 @@ pub struct FakeLoopHostState {
     priv hover_window: Option<u32>
     priv server_frames: Option<std.BTreeMap<u32, spaceman.Rect>>
     priv onscreen_frames: Option<std.BTreeMap<u32, spaceman.Rect>>
-    priv active_space_changed: bool
+    priv space_signal: Option<SpaceSignal>
     priv space_change_at: Option<std.time.Instant>
     priv space_gesture_at: Option<std.time.Instant>
     priv mission_control: bool
@@ -172,7 +172,7 @@ priv fn fake_loop_host_state_new() -> FakeLoopHostState {
         hover_window: .None
         server_frames: .None
         onscreen_frames: .None
-        active_space_changed: false
+        space_signal: .None
         space_change_at: .None
         space_gesture_at: .None
         mission_control: false
@@ -457,8 +457,8 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
         state.with_mutex { s => s.onscreen_frames.clone() }
     }
 
-    fn take_active_space_changed() -> bool {
-        state.with_mutex { mut s => std.mem.replace(mut s.active_space_changed, false) }
+    fn take_space_signal() -> Option<SpaceSignal> {
+        state.with_mutex { mut s => s.space_signal.take() }
     }
 
     fn last_active_space_change() -> Option<std.time.Instant> {

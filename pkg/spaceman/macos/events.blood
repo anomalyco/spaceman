@@ -16,6 +16,7 @@ pub struct StickyFlags {
     pub swipe_tap_disabled: bool = false
     pub session_locked: bool = false
     pub power_off: bool = false
+    pub space_gesture: bool = false
 }
 
 pub fn StickyFlags.from_bits(bits: u32) -> StickyFlags {
@@ -31,6 +32,7 @@ pub fn StickyFlags.from_bits(bits: u32) -> StickyFlags {
         swipe_tap_disabled: (bits & SM_STICKY_SWIPE_TAP_DISABLED) != 0
         session_locked: (bits & SM_STICKY_SESSION_LOCKED) != 0
         power_off: (bits & SM_STICKY_POWER_OFF) != 0
+        space_gesture: (bits & SM_STICKY_SPACE_GESTURE) != 0
     }
 }
 
@@ -46,6 +48,7 @@ pub fn StickyFlags.is_empty(flags: StickyFlags) -> bool {
         && !flags.swipe_tap_disabled
         && !flags.session_locked
         && !flags.power_off
+        && !flags.space_gesture
 }
 
 /// One gesture or pointer-button sample delivered by the listen-only swipe tap (`mac/swipes.m`).

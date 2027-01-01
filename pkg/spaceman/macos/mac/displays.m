@@ -473,7 +473,7 @@ void sm_note_active_space_changed(void) {
 
 void spaceman_mac_note_space_gesture(void) {
     atomic_store_explicit(&g_space_gesture_ns, spaceman_mac_now_ns(), memory_order_release);
-    sm_sticky_set(SM_STICKY_ACTIVE_SPACE_CHANGED);
+    sm_sticky_set(SM_STICKY_SPACE_GESTURE);
 }
 
 void sm_note_application_unhidden(void) {

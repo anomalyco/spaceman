@@ -4065,6 +4065,130 @@ test "app_loop: restored with inaccessible windows still completes exit intents"
     }
 }
 
+test "app_loop: held space gesture keeps focus cues while space change clears them" {
+    assert SpaceSignal.merged(.None, .Gesture) == .Gesture
+    assert SpaceSignal.merged(.None, .Changed) == .Changed
+    assert SpaceSignal.merged(.Some(.Gesture), .Gesture) == .Gesture
+    assert SpaceSignal.merged(.Some(.Gesture), .Changed) == .Changed
+    assert SpaceSignal.merged(.Some(.Changed), .Gesture) == .Changed
+    assert SpaceSignal.merged(.Some(.Changed), .Changed) == .Changed
+
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoopSuite.paused_agent()
+        agent.automatic = true
+        agent.accessibility = true
+        agent.focus_border = true
+        agent.dim_inactive_displays = true
+        agent.frontmost_application = LoopHost.frontmost_application()
+        agent.last_frontmost_check = LoopHost.now()
+        let screen = spaceman.Rect { x: 0, y: 0, width: 1440, height: 900 }
+        let frame = spaceman.Rect { x: 16, y: 40, width: 700, height: 840 }
+        let cues = UiFocusCues {
+            border: .Some(UiFocusBorder {
+                display_id: "main"
+                window_id: 42u32
+                screen
+                frame
+            })
+            dimmed_displays: ["secondary"]
+        }
+        agent.latest_focus_cues = cues.clone()
+        agent_sync_focus_cues(mut agent)
+        assert agent.published_focus_cues == cues
+        AppLoopSuite.update_host { mut s =>
+            s.focus_cue_updates.clear()
+            s.drag_outlines.clear()
+        }
+
+        // Repeated held-swipe gestures keep the border and dimming published with zero updates,
+        // while still clearing ghost displays, cancelling an interruptible cycle, and scheduling
+        // the Space-transition settle recheck (#1097).
+        for _ in 0..2 {
+            LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(500))
+            let tick_at = LoopHost.now()
+            agent.last_frontmost_check = tick_at
+            agent.observation_recheck = .None
+            agent_set_ghost_displays(mut agent, AppLoopSuite.sample_ghost_displays())
+            let _ = AppLoopSuite.take_ghost_updates()
+            assert worker_dispatch_send(
+                mut agent.worker,
+                .Action { action: .Retile, outputs: test_outputs() },
+            )
+            assert !LoopHost.TestControl.is_worker_cancelled()
+            AppLoopSuite.update_host { mut s => s.space_signal = .Some(.Gesture) }
+
+            agent_tick_automatic(mut agent)
+
+            assert agent.automatic
+            assert agent.last_activity == tick_at
+            assert agent.latest_focus_cues == cues
+            assert agent.published_focus_cues == cues
+            assert LoopHost.TestControl.snapshot_host().focus_cue_updates.is_empty()
+            assert LoopHost.TestControl.snapshot_host().space_signal == .None
+            assert agent.last_ghost_displays.is_empty()
+            assert AppLoopSuite.take_ghost_updates() == [[]]
+            assert LoopHost.TestControl.is_worker_cancelled()
+            assert agent.observation_recheck == .Some(spaceman.instant_add(
+                tick_at,
+                spaceman.duration_from_ms(SPACE_TRANSITION_SETTLE_MS),
+            ))
+            worker_dispatch_finish_command(mut agent.worker)
+        }
+
+        // A held gesture also clears an active drag outline without discarding latest_focus_cues,
+        // and does not cancel a non-interruptible command.
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(500))
+        let drag_at = LoopHost.now()
+        agent.last_frontmost_check = drag_at
+        agent_set_drag_outline(
+            mut agent,
+            .Some(UiDragOutline { display_id: "main", screen, frame }),
+        )
+        assert worker_dispatch_send(mut agent.worker, .Debug { outputs: .None })
+        AppLoopSuite.update_host { mut s =>
+            s.drag_outlines.clear()
+            s.space_signal = .Some(.Gesture)
+        }
+        agent_tick_automatic(mut agent)
+        assert agent.last_drag_outline == .None
+        assert LoopHost.TestControl.snapshot_host().drag_outlines == [.None]
+        assert agent.latest_focus_cues == cues
+        assert agent.published_focus_cues == cues
+        assert !LoopHost.TestControl.is_worker_cancelled()
+        worker_dispatch_finish_command(mut agent.worker)
+
+        // A reported Space change (even if followed by a gesture before the tick) clears both
+        // focus cues along with ghost displays and cancels interruptible work.
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(500))
+        let change_at = LoopHost.now()
+        agent.last_frontmost_check = change_at
+        agent.observation_recheck = .None
+        agent_set_ghost_displays(mut agent, AppLoopSuite.sample_ghost_displays())
+        let _ = AppLoopSuite.take_ghost_updates()
+        assert worker_dispatch_send(
+            mut agent.worker,
+            .Action { action: .Retile, outputs: test_outputs() },
+        )
+        AppLoopSuite.update_host { mut s =>
+            s.focus_cue_updates.clear()
+            s.space_signal = .Some(SpaceSignal.merged(.Some(.Changed), .Gesture))
+        }
+        agent_tick_automatic(mut agent)
+        assert agent.last_activity == change_at
+        assert agent.latest_focus_cues == UiFocusCues {}
+        assert agent.published_focus_cues == UiFocusCues {}
+        assert LoopHost.TestControl.snapshot_host().focus_cue_updates == [UiFocusCues {}]
+        assert LoopHost.TestControl.snapshot_host().space_signal == .None
+        assert agent.last_ghost_displays.is_empty()
+        assert AppLoopSuite.take_ghost_updates() == [[]]
+        assert LoopHost.TestControl.is_worker_cancelled()
+        assert agent.observation_recheck == .Some(spaceman.instant_add(
+            change_at,
+            spaceman.duration_from_ms(SPACE_TRANSITION_SETTLE_MS),
+        ))
+    }
+}
+
 test "app_loop: paused inaccessible restore backs off, resets on space/frontmost change, and clears" {
     provide { LoopHost.Memory, AppLoopInputPort.Memory } {
         let base = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
@@ -4087,14 +4211,27 @@ test "app_loop: paused inaccessible restore backs off, resets on space/frontmost
         // Active Space change pulls the 32s retry forward, resets backoff to 1s, and drains a
         // simultaneous frontmost-app flag so it cannot cause a stale second reset later.
         let host = LoopHost.TestControl.snapshot_host()
-        host.active_space_changed = true
+        host.space_signal = .Some(.Changed)
         host.frontmost_changed = true
         LoopHost.TestControl.replace_host(move host)
         let reset_at = LoopHost.now()
         agent_maybe_reset_inaccessible_restore_backoff(mut agent)
         assert agent.inaccessible_restore_backoff == base
         assert agent.next_restore_retry == .Some(spaceman.instant_add(reset_at, base))
+        assert LoopHost.TestControl.snapshot_host().space_signal == .None
         assert !LoopHost.TestControl.snapshot_host().frontmost_changed
+
+        // A held Space gesture also resets an active paused backoff and drains the signal.
+        agent.inaccessible_restore_backoff = spaceman.duration_from_secs(16)
+        agent.next_restore_retry =
+            .Some(spaceman.instant_add(reset_at, spaceman.duration_from_secs(16)))
+        let gesture_host = LoopHost.TestControl.snapshot_host()
+        gesture_host.space_signal = .Some(.Gesture)
+        LoopHost.TestControl.replace_host(move gesture_host)
+        agent_maybe_reset_inaccessible_restore_backoff(mut agent)
+        assert agent.inaccessible_restore_backoff == base
+        assert agent.next_restore_retry == .Some(spaceman.instant_add(reset_at, base))
+        assert LoopHost.TestControl.snapshot_host().space_signal == .None
 
         // Frontmost-app change also resets an active paused backoff.
         agent.inaccessible_restore_backoff = spaceman.duration_from_secs(16)

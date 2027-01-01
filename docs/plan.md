@@ -261,6 +261,15 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   AppKit's getter checks an internal coordinate-space flag separately from `touch.type`, so an
   `NSTouchTypeIndirect` touch can still throw) and skips non-finite coordinates before incrementing
   `began` or `count`, logging once per process when an exception is caught.
+- **Upstream `8e1cf18a` (`#1100`, fixing `#1097`):** `spaceman_mac_note_space_gesture` sets its own
+  non-urgent sticky bit `SM_STICKY_SPACE_GESTURE` (`1u << 12`, keeping bit 7 reserved) instead of
+  `SM_STICKY_ACTIVE_SPACE_CHANGED`, and `LoopHost.take_space_signal() -> Option<SpaceSignal>`
+  replaces `take_active_space_changed()` with `SpaceSignal.Changed` outranking `SpaceSignal.Gesture`
+  (`SpaceSignal.merged`). Both signals still cancel interruptible worker commands, clear the drag
+  outline and ghost displays, schedule the settle recheck, and reset the paused inaccessible-restore
+  backoff; only `.Changed` calls `agent_clear_focus_cues` (Mission Control still clears cues on its
+  own path), so held three- or four-finger swipes no longer blink the focus border or inactive
+  display dimming.
 - **Second-and-later tiled window recall under a first-window route rule:** when an app has a default
   first-window `route` rule, the first tiled window follows the rule and subsequent tiled windows
   already matched by recall return to their remembered enabled, in-scope workspace (`.Inferred`).
