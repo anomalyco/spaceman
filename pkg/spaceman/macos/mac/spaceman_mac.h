@@ -4,7 +4,7 @@
  * asynchronous OS and UI signals push into a mutex-protected framed event ring (plus a
  * sticky atomic bitmask) and wake the Blood-owned AppKit main loop.
  *
- * Blood v0.0.26 `extern service` parameter lowering (64-bit Darwin):
+ * Blood v0.0.27 `extern service` parameter lowering (64-bit Darwin):
  *   - `x: S`       -> `const S *`
  *   - `mut x: S`   -> `S *`
  *   - `move x: S`  -> `S` (by value; unused here in favor of `const S *`)
@@ -208,6 +208,7 @@ extern "C" {
 #define SM_STICKY_DISPLAYS_CHANGED     (1u << 8)
 #define SM_STICKY_SWIPE_TAP_DISABLED   (1u << 9)
 #define SM_STICKY_SESSION_LOCKED       (1u << 10)
+#define SM_STICKY_POWER_OFF            (1u << 11)
 
 /* Framed record header in `poll_events`: `{ u16 kind, u16 flags, u32 len, u8 payload[len] }`. */
 #define SM_EVENT_HEADER_SIZE      8u

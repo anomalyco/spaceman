@@ -135,6 +135,54 @@ bool sm_is_own_bundle_id(const char *bundle_id) {
     return main_id != NULL && strcmp(bundle_id, main_id) == 0;
 }
 
+bool sm_is_valid_utf8(const uint8_t *bytes, size_t len) {
+    if (bytes == NULL) {
+        return len == 0;
+    }
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b0 = bytes[i];
+        if (b0 < 0x80u) {
+            i += 1;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1 >= len || (bytes[i + 1] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 2;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2 >= len) {
+                return false;
+            }
+            uint8_t b1 = bytes[i + 1];
+            uint8_t b2 = bytes[i + 2];
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            if ((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u)) {
+                return false;
+            }
+            i += 3;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3 >= len) {
+                return false;
+            }
+            uint8_t b1 = bytes[i + 1];
+            uint8_t b2 = bytes[i + 2];
+            uint8_t b3 = bytes[i + 3];
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            if ((b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 >= 0x90u)) {
+                return false;
+            }
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Per-thread pending-reply slot (`wire.h`)                                  */
 /* ------------------------------------------------------------------------- */
@@ -311,7 +359,7 @@ void spaceman_mac_discard_pending(void) {
 
 /* Only quit/termination sticky bits interrupt an idle pump immediately; AX, display, frontmost,
  * and Space sticky bits coalesce onto the 25 ms tick, matching the oracle's NSTimer loop. */
-#define SM_STICKY_URGENT_MASK (SM_STICKY_TERMINATE | SM_STICKY_SIGNAL_QUIT)
+#define SM_STICKY_URGENT_MASK (SM_STICKY_TERMINATE | SM_STICKY_SIGNAL_QUIT | SM_STICKY_POWER_OFF)
 
 /* Main-thread only. Posts an application-defined wake event when `NSApp` is ready. */
 static bool sm_post_app_event(short subtype) {

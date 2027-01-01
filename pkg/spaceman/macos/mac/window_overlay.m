@@ -2623,7 +2623,7 @@ static void wo_sync_card(SmWoScene *scene, SmWoCard *card, CGPoint origin, uint3
 @end
 
 static SmWoPanel *g_wo_panels[SM_OVERLAY_POOL];
-static NSTimer *g_wo_display_timer;
+static id g_wo_display_observer;
 static NSTimer *g_wo_pointer_timer;
 static const NSTimeInterval kWoPointerSampleInterval = 1.0 / 120.0;
 
@@ -2717,7 +2717,7 @@ static void wo_display_watch_update(void) {
             break;
         }
     }
-    sm_overlay_disconnect_watch_update(&g_wo_display_timer, any, ^{
+    sm_overlay_screen_watch_update(&g_wo_display_observer, any, ^{
         wo_display_check();
     });
 }

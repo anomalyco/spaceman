@@ -142,8 +142,16 @@ bool sm_overlay_reduce_motion(void);
 /* Returns `1.0 / MAX(1.0, screen.backingScaleFactor)`. */
 CGFloat sm_overlay_hairline(NSScreen *screen);
 
-/* Starts or stops a repeating `SM_OVERLAY_DISCONNECT_POLL` timer on `NSRunLoopCommonModes`. */
+/* Returns YES when `appearance` resolves to Dark Aqua (or when `appearance` / match is nil). */
+BOOL sm_appearance_is_dark(NSAppearance *appearance);
+
+/* Starts or stops a repeating `SM_OVERLAY_DISCONNECT_POLL` timer on `NSRunLoopCommonModes`.
+ * Retained solely for `hud.m`; other overlays use `sm_overlay_screen_watch_update` (#1007). */
 void sm_overlay_disconnect_watch_update(NSTimer * __strong *timer_slot, BOOL active, void (^on_check)(void));
+
+/* Registers or removes an `NSApplicationDidChangeScreenParametersNotification` observer on
+ * `[NSOperationQueue mainQueue]`, invalidating the display UUID cache before invoking `on_change`. */
+void sm_overlay_screen_watch_update(id __strong *observer_slot, BOOL active, void (^on_change)(void));
 
 /* Drives a per-screen `CADisplayLink` on `NSRunLoopCommonModes`, automatically paused
  * whenever `onTick(dt)` returns `NO` (all springs settled). */

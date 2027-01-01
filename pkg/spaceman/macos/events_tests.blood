@@ -10,7 +10,7 @@ priv fn events_test_push_frame(mut out: Vec<u8>, kind: u16, payload: [u8]) {
 
 test "StickyFlags decodes every bit independently" {
     assert StickyFlags.from_bits(0u32).is_empty()
-    let all = StickyFlags.from_bits(0x7FFu32)
+    let all = StickyFlags.from_bits(0xFFFu32)
     assert all.terminate
     assert all.signal_quit
     assert all.ax_dirty
@@ -21,13 +21,21 @@ test "StickyFlags decodes every bit independently" {
     assert all.displays_changed
     assert all.swipe_tap_disabled
     assert all.session_locked
+    assert all.power_off
     assert !all.is_empty()
     assert !StickyFlags.from_bits(0x3FFu32).session_locked
+    assert !StickyFlags.from_bits(0x7FFu32).power_off
     let locked_only = StickyFlags.from_bits(SM_STICKY_SESSION_LOCKED)
     assert locked_only.session_locked
+    assert !locked_only.power_off
     assert !locked_only.swipe_tap_disabled
     assert !locked_only.ax_dirty
     assert !locked_only.is_empty()
+    let power_off_only = StickyFlags.from_bits(SM_STICKY_POWER_OFF)
+    assert power_off_only.power_off
+    assert !power_off_only.session_locked
+    assert !power_off_only.terminate
+    assert !power_off_only.is_empty()
     assert StickyFlags.from_bits(1u32 << 7).is_empty()
 }
 

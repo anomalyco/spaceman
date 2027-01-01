@@ -26,6 +26,7 @@ pub struct MainHostState {
     priv sticky_window_created: bool
     priv sticky_frontmost_changed: bool
     priv sticky_session_locked: bool
+    priv sticky_power_off: bool
     priv sticky_active_space_changed: bool
     priv status: spaceman.macos.StatusItem.Snapshot
     priv hud_config: spaceman.macos.Hud.Config
@@ -96,6 +97,7 @@ priv fn main_host_state_new(
         sticky_window_created: false
         sticky_frontmost_changed: false
         sticky_session_locked: false
+        sticky_power_off: false
         sticky_active_space_changed: false
         status: move status
         hud_config
@@ -971,6 +973,9 @@ priv fn ingest_host_events(
             if sticky.session_locked {
                 s.sticky_session_locked = true
             }
+            if sticky.power_off {
+                s.sticky_power_off = true
+            }
             if sticky.active_space_changed {
                 s.sticky_active_space_changed = true
             }
@@ -991,7 +996,7 @@ priv fn ingest_host_events(
         if sticky.session_locked {
             needs_tick = true
         }
-        if sticky.terminate || queued_signal_quit {
+        if sticky.terminate || sticky.power_off || queued_signal_quit {
             has_fast_action = true
             needs_tick = true
         }
@@ -1907,6 +1912,12 @@ pub layer LoopHost.Live(
     fn take_session_locked() -> bool {
         state.with_mutex { mut s =>
             take_session_locked_flag(mut s)
+        }
+    }
+
+    fn take_power_off() -> bool {
+        state.with_mutex { mut s =>
+            std.mem.replace(mut s.sticky_power_off, false)
         }
     }
 

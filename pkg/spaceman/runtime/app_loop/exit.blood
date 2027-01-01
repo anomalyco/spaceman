@@ -293,3 +293,26 @@ priv fn agent_maybe_reset_inaccessible_restore_backoff(mut agent: AppLoop) needs
         }
     }
 }
+
+/// Pauses tiling and starts restoring parked windows when macOS posts
+/// `NSWorkspaceWillPowerOffNotification` (#963). Leaves `exit_intent` unset so Spaceman stays alive
+/// if the user cancels shutdown (and leaves `manually_paused` untouched so a cancelled shutdown is
+/// not persisted as a manual user pause); if shutdown continues, `applicationShouldTerminate:`
+/// exits normally.
+priv fn agent_handle_power_off(
+    mut agent: AppLoop,
+) needs { LoopHost, spaceman.InputPort } {
+    LoopHost.log("system power-off requested; pausing to restore parked windows")
+    if agent.exit_intent.is_some() {
+        return
+    }
+    agent.pending_automatic_start = false
+    let restoring = worker_dispatch_is_restoring(agent.worker)
+    if agent.automatic || (restoring && !worker_dispatch_is_busy(agent.worker)) {
+        agent_pause_and_restore(mut agent)
+    } else if restoring {
+        agent.awaiting_accessibility = false
+        agent.inaccessible_restore_backoff = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+        agent.next_restore_retry = .Some(LoopHost.now())
+    }
+}

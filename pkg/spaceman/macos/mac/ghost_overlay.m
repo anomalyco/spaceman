@@ -130,17 +130,6 @@ static NSColor *sm_ghost_color(uint32_t hex, CGFloat alpha) {
                                alpha:alpha];
 }
 
-static BOOL sm_ghost_is_dark(NSAppearance *appearance) {
-    if (appearance == nil) {
-        return YES;
-    }
-    NSAppearanceName match = [appearance bestMatchFromAppearancesWithNames:@[
-        NSAppearanceNameDarkAqua,
-        NSAppearanceNameAqua,
-    ]];
-    return match == nil || [match isEqualToString:NSAppearanceNameDarkAqua];
-}
-
 static NSDictionary<NSString *, id<CAAction>> *sm_ghost_no_actions(void) {
     static NSDictionary<NSString *, id<CAAction>> *actions = nil;
     if (actions == nil) {
@@ -254,10 +243,6 @@ static NSString *sm_ghost_initial(NSString *name) {
     }
     NSRange first = [name rangeOfComposedCharacterSequenceAtIndex:0];
     return [name substringWithRange:first];
-}
-
-static bool sm_ghost_rect_equal(SmRect a, SmRect b) {
-    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -535,7 +520,7 @@ static SmGhostPayload *sm_ghost_decode(const uint8_t *data, size_t len) {
     if (_pinnedAppearance) {
         return;
     }
-    BOOL nextDark = sm_ghost_is_dark(self.effectiveAppearance);
+    BOOL nextDark = sm_appearance_is_dark(self.effectiveAppearance);
     if (nextDark != _dark) {
         [self setDark:nextDark];
     }
@@ -938,7 +923,7 @@ static SmGhostPayload *sm_ghost_decode(const uint8_t *data, size_t len) {
 @implementation SmGhostOverlayController {
     NSMutableDictionary<NSNumber *, SmGhostSlotEntry *> *_entries;
     SmDisplayLinkDriver *_driver;
-    NSTimer *_disconnectTimer;
+    id _screenParamsObserver;
 }
 
 - (instancetype)init {
@@ -947,6 +932,11 @@ static SmGhostPayload *sm_ghost_decode(const uint8_t *data, size_t len) {
         _entries = [[NSMutableDictionary alloc] init];
     }
     return self;
+}
+
+- (void)dealloc {
+    sm_overlay_screen_watch_update(&_screenParamsObserver, NO, nil);
+    [_driver invalidate];
 }
 
 - (void)ensureDriver {
@@ -963,13 +953,13 @@ static SmGhostPayload *sm_ghost_decode(const uint8_t *data, size_t len) {
 - (void)syncDisconnectWatch {
     BOOL active = _entries.count > 0;
     if (!active) {
-        sm_overlay_disconnect_watch_update(&_disconnectTimer, NO, nil);
+        sm_overlay_screen_watch_update(&_screenParamsObserver, NO, nil);
         [_driver pause];
         [_driver attachToScreen:nil];
         return;
     }
     __weak typeof(self) weakSelf = self;
-    sm_overlay_disconnect_watch_update(&_disconnectTimer, YES, ^{
+    sm_overlay_screen_watch_update(&_screenParamsObserver, YES, ^{
         [weakSelf checkDisplaysConnected];
     });
 }
@@ -1063,7 +1053,7 @@ static SmGhostPayload *sm_ghost_decode(const uint8_t *data, size_t len) {
 
 - (void)applyPayload:(SmGhostPayload *)payload {
     BOOL reduceMotion = payload.reduced || sm_overlay_reduce_motion();
-    BOOL dark = sm_ghost_is_dark(NSApp != nil ? NSApp.effectiveAppearance : nil);
+    BOOL dark = sm_appearance_is_dark(NSApp != nil ? NSApp.effectiveAppearance : nil);
     double primaryHeight = sm_primary_screen_height();
 
     NSMutableSet<NSNumber *> *seenKeys = [[NSMutableSet alloc] init];
@@ -1166,7 +1156,7 @@ static SmGhostPayload *sm_ghost_decode(const uint8_t *data, size_t len) {
             }
 
             BOOL displayChanged = (entry->displayId != nativeId);
-            BOOL frameChanged = !sm_ghost_rect_equal(entry->cgFrame, slot.frame);
+            BOOL frameChanged = !sm_rect_equal(entry->cgFrame, slot.frame);
             BOOL contentChanged = ![entry->bundleId isEqualToString:slot.bundleId]
                 || entry->single != slot.single
                 || entry->reduceMotion != reduceMotion

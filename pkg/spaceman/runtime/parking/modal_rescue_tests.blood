@@ -2039,3 +2039,115 @@ test "modal_rescue: unresolved title ignore rule promotes to modal_rescue_pendin
         assert main_rect.contains_center(test_frame_of(dlg))
     }
 }
+
+test "modal_rescue: offscreen_modal_bounds requires > 16 px overlap on both axes" {
+    let screens: [spaceman.Rect; 1] = [test_rect(0, 0, 1000, 800)]
+    // Completely off-screen and parked-corner 1 px slivers are off-screen.
+    assert is_offscreen_modal_bounds(test_rect(1200, 900, 300, 150), screens)
+    assert is_offscreen_modal_bounds(test_rect(999, 799, 300, 150), screens)
+    // Thin 1, 2, 10, and 16 px clamped bottom/top/side strips stay rescuable (#963).
+    assert is_offscreen_modal_bounds(test_rect(300, 799, 300, 150), screens)
+    assert is_offscreen_modal_bounds(test_rect(300, 798, 300, 150), screens)
+    assert is_offscreen_modal_bounds(test_rect(300, 790, 300, 150), screens)
+    assert is_offscreen_modal_bounds(test_rect(300, 784, 300, 150), screens)
+    assert is_offscreen_modal_bounds(test_rect(990, 200, 300, 150), screens)
+    assert is_offscreen_modal_bounds(test_rect(984, 200, 300, 150), screens)
+    assert is_offscreen_modal_bounds(test_rect(300, -140, 300, 150), screens)
+    // 17 px on one axis with 16 px on the other is still off-screen; 17 px on both is visible.
+    assert is_offscreen_modal_bounds(test_rect(983, 784, 300, 150), screens)
+    assert !is_offscreen_modal_bounds(test_rect(983, 783, 300, 150), screens)
+    assert !is_offscreen_modal_bounds(test_rect(300, 783, 300, 150), screens)
+    assert !is_offscreen_modal_bounds(test_rect(900, 100, 400, 300), screens)
+    assert !is_offscreen_modal_bounds(test_rect(100, 100, 300, 150), screens)
+    // Tiny chrome (< MIN_TILE_EXTENT) is never treated as a rescuable modal.
+    assert !is_offscreen_modal_bounds(test_rect(1200, 900, 49, 150), screens)
+    assert !is_offscreen_modal_bounds(test_rect(1200, 900, 300, 49), screens)
+}
+
+test "modal_rescue: reject logs report title-free reasons, deduplicate, and bound at 256" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+        let parent = ModalRescueSuite.app_window(9, 90)
+        let no_layer = ModalRescueSuite.app_window(9, 91)
+        let partial = ModalRescueSuite.app_window(9, 92)
+        let centered = ModalRescueSuite.app_window(9, 93)
+        let not_rescuable = ModalRescueSuite.app_window(9, 94)
+        let ignored = ModalRescueSuite.app_window(9, 95)
+        let unavail = ModalRescueSuite.app_window(9, 96)
+        let main_rect = outputs.main().frame
+        let partial_rect = test_rect(
+            main_rect.x + 100,
+            main_rect.y + main_rect.height - 20,
+            300,
+            150,
+        )
+        fake_update_state { mut s =>
+            s.frames.insert(parent, test_main_parked_frame(main_frame))
+            s.frames.insert(no_layer, offscreen)
+            s.window_layers.insert(no_layer.window_id, 25i64)
+            s.frames.insert(partial, partial_rect)
+            s.frames.insert(centered, test_rect(main_rect.x + 100, main_rect.y + 100, 300, 150))
+            s.frames.insert(not_rescuable, offscreen)
+            let _ = s.ignored_offscreen.insert(not_rescuable)
+            s.frames.insert(ignored, offscreen)
+            s.rule_probes.insert(
+                ignored.window_id,
+                WindowRuleProbe {
+                    bundle_id: "com.example.App"
+                    title: .None
+                    resolved: true
+                },
+            )
+            s.frames.insert(unavail, offscreen)
+        }
+        let rt = test_runtime_with_parked([(parent, main_frame)])
+        rt.config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = \"com.example.App\"\naction = \"ignore\"\n",
+        )
+        let _ = Backend.TestControl.take_logs()
+        let already = std.BTreeSet.new<u32>()
+        let failed = 0u64
+
+        // Each distinct rejected window logs once; repeating no_layer is suppressed.
+        assert detect_offscreen_focused_modal(mut rt, .Some(no_layer), .Match, mut already, mut failed, outputs).is_none()
+        assert detect_offscreen_focused_modal(mut rt, .Some(no_layer), .Match, mut already, mut failed, outputs).is_none()
+        assert detect_offscreen_focused_modal(mut rt, .Some(partial), .Match, mut already, mut failed, outputs).is_none()
+        // Center on screen does not emit a bounds reject log.
+        assert detect_offscreen_focused_modal(mut rt, .Some(centered), .Match, mut already, mut failed, outputs).is_none()
+        assert detect_offscreen_focused_modal(mut rt, .Some(not_rescuable), .Match, mut already, mut failed, outputs).is_none()
+        assert detect_offscreen_focused_modal(mut rt, .Some(ignored), .Match, mut already, mut failed, outputs).is_none()
+        fake_update_state { mut s =>
+            let _ = s.unanswering.insert(unavail.app)
+        }
+        assert detect_offscreen_focused_modal(mut rt, .Some(unavail), .Match, mut already, mut failed, outputs).is_none()
+
+        let logs = Backend.TestControl.take_logs()
+        assert logs.len() == 5
+        assert std.text.contains(logs[0], "reason=no-modal-layer-entry")
+        assert std.text.contains(logs[1], "reason=bounds")
+        assert std.text.contains(logs[2], "reason=not-rescuable")
+        assert std.text.contains(logs[3], "reason=ignore-rule")
+        assert std.text.contains(logs[4], "reason=ax-unavailable")
+
+        // Overflow past 256 clears the dedup set and records the new entry.
+        rt.modal_reject_logged.clear()
+        let i = 0u32
+        while i < 256u32 {
+            let w = ModalRescueSuite.app_window(9, 1000u32 + i)
+            modal_rescue_log_reject(mut rt, w, .None, "ax-gone")
+            i += 1u32
+        }
+        assert rt.modal_reject_logged.len() == 256u64
+        let _ = Backend.TestControl.take_logs()
+        modal_rescue_log_reject(mut rt, ModalRescueSuite.app_window(9, 1000u32), .None, "ax-gone")
+        assert rt.modal_reject_logged.len() == 256u64
+        assert Backend.TestControl.take_logs().is_empty()
+        modal_rescue_log_reject(mut rt, ModalRescueSuite.app_window(9, 2000u32), .None, "ax-gone")
+        assert rt.modal_reject_logged.len() == 1u64
+        let overflow_logs = Backend.TestControl.take_logs()
+        assert overflow_logs.len() == 1
+        assert std.text.contains(overflow_logs[0], "reason=ax-gone")
+    }
+}

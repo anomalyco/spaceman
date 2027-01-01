@@ -15,6 +15,7 @@ pub struct StickyFlags {
     pub displays_changed: bool = false
     pub swipe_tap_disabled: bool = false
     pub session_locked: bool = false
+    pub power_off: bool = false
 }
 
 pub fn StickyFlags.from_bits(bits: u32) -> StickyFlags {
@@ -29,6 +30,7 @@ pub fn StickyFlags.from_bits(bits: u32) -> StickyFlags {
         displays_changed: (bits & SM_STICKY_DISPLAYS_CHANGED) != 0
         swipe_tap_disabled: (bits & SM_STICKY_SWIPE_TAP_DISABLED) != 0
         session_locked: (bits & SM_STICKY_SESSION_LOCKED) != 0
+        power_off: (bits & SM_STICKY_POWER_OFF) != 0
     }
 }
 
@@ -43,6 +45,7 @@ pub fn StickyFlags.is_empty(flags: StickyFlags) -> bool {
         && !flags.displays_changed
         && !flags.swipe_tap_disabled
         && !flags.session_locked
+        && !flags.power_off
 }
 
 /// One normalized trackpad contact inside a `TouchSample`.

@@ -44,48 +44,15 @@ bool sm_observe_window_is_observed(
 );
 
 static const char *const kLockScreenBundleId = "com.apple.loginwindow";
-static const char *const kShippedSpacemanBundleId = "anomaly.spaceman";
 
 /* ------------------------------------------------------------------------- */
 /* Small numeric, geometry, UTF-8, and sensitive-string helpers              */
 /* ------------------------------------------------------------------------- */
 
-static uint64_t sm_obs_round_u64(double value) {
-    if (isnan(value) || value <= 0.0) {
-        return 0;
-    }
-    double rounded = round(value);
-    if (rounded >= 18446744073709551616.0) {
-        return UINT64_MAX;
-    }
-    return (uint64_t)rounded;
-}
-
-static bool sm_obs_contains_center(SmRect outer, SmRect inner) {
-    int64_t cx = (int64_t)inner.x + (int64_t)inner.width / 2;
-    int64_t cy = (int64_t)inner.y + (int64_t)inner.height / 2;
-    int64_t left = (int64_t)outer.x;
-    int64_t top = (int64_t)outer.y;
-    return cx >= left
-        && cx < left + (int64_t)outer.width
-        && cy >= top
-        && cy < top + (int64_t)outer.height;
-}
-
 static void sm_obs_patch_u8(SmBuf *b, size_t offset, uint8_t value) {
     if (!b->oom && offset < b->len) {
         b->data[offset] = value;
     }
-}
-
-static void sm_obs_patch_u32(SmBuf *b, size_t offset, uint32_t value) {
-    if (b->oom || offset + 4 > b->len) {
-        return;
-    }
-    b->data[offset + 0] = (uint8_t)(value & 0xffu);
-    b->data[offset + 1] = (uint8_t)((value >> 8) & 0xffu);
-    b->data[offset + 2] = (uint8_t)((value >> 16) & 0xffu);
-    b->data[offset + 3] = (uint8_t)((value >> 24) & 0xffu);
 }
 
 static bool sm_obs_unanswered(AXError err, uint64_t started_ns) {
@@ -94,47 +61,6 @@ static bool sm_obs_unanswered(AXError err, uint64_t started_ns) {
     }
     uint64_t now_ns = spaceman_mac_now_ns();
     return now_ns >= started_ns && (now_ns - started_ns) >= SM_UNANSWERED_NS;
-}
-
-static uint64_t sm_obs_launch_time(NSRunningApplication *application, int32_t pid) {
-    NSDate *date = application.launchDate;
-    if (date != nil) {
-        return sm_obs_round_u64(date.timeIntervalSince1970 * 1000.0);
-    }
-    uint64_t started = 0;
-    bool zombie = false;
-    return sm_proc_start_ms(pid, &started, &zombie) ? started : 0;
-}
-
-static bool sm_obs_same_launch(uint64_t observed, uint64_t recorded) {
-    uint64_t diff = observed >= recorded ? (observed - recorded) : (recorded - observed);
-    return observed == recorded
-        || (observed != 0 && recorded != 0 && diff <= SM_LAUNCH_TOLERANCE_MS);
-}
-
-static NSRunningApplication *sm_obs_running_app(SmAppId app) {
-    if (app.pid <= 0) {
-        return nil;
-    }
-    NSRunningApplication *running =
-        [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)app.pid];
-    if (running == nil) {
-        return nil;
-    }
-    uint64_t observed = sm_obs_launch_time(running, app.pid);
-    return sm_obs_same_launch(observed, app.launched_at) ? running : nil;
-}
-
-static bool sm_obs_is_own_app(NSRunningApplication *application, int32_t pid) {
-    if (sm_is_own_pid(pid)) {
-        return true;
-    }
-    NSString *bundle = application.bundleIdentifier;
-    const char *utf8 = bundle != nil ? bundle.UTF8String : NULL;
-    if (utf8 == NULL) {
-        return false;
-    }
-    return sm_is_own_bundle_id(utf8) || strcmp(utf8, kShippedSpacemanBundleId) == 0;
 }
 
 typedef struct SmSensitiveStr {
@@ -389,30 +315,6 @@ static void sm_normalize_document_inplace(SmSensitiveStr *s) {
 /* AX status formatting & once-per-incarnation title-free diagnostics        */
 /* ------------------------------------------------------------------------- */
 
-/* Intentionally avoids the words "error", "panic", and "fatal" for Recovery.swift. */
-static const char *sm_ax_status_name(AXError err, char *scratch, size_t scratch_cap) {
-    switch (err) {
-        case kAXErrorSuccess: return "Success";
-        case kAXErrorFailure: return "Failure";
-        case kAXErrorIllegalArgument: return "IllegalArgument";
-        case kAXErrorInvalidUIElement: return "InvalidUIElement";
-        case kAXErrorInvalidUIElementObserver: return "InvalidUIElementObserver";
-        case kAXErrorCannotComplete: return "CannotComplete";
-        case kAXErrorAttributeUnsupported: return "AttributeUnsupported";
-        case kAXErrorActionUnsupported: return "ActionUnsupported";
-        case kAXErrorNotificationUnsupported: return "NotificationUnsupported";
-        case kAXErrorNotImplemented: return "NotImplemented";
-        case kAXErrorNotificationAlreadyRegistered: return "NotificationAlreadyRegistered";
-        case kAXErrorNotificationNotRegistered: return "NotificationNotRegistered";
-        case kAXErrorAPIDisabled: return "APIDisabled";
-        case kAXErrorNoValue: return "NoValue";
-        case kAXErrorParameterizedAttributeUnsupported: return "ParameterizedAttributeUnsupported";
-        case kAXErrorNotEnoughPrecision: return "NotEnoughPrecision";
-        default:
-            snprintf(scratch, scratch_cap, "AXStatus(%d)", (int)err);
-            return scratch;
-    }
-}
 
 static void sm_sanitize_ax_token(const char *raw, char *out, size_t out_cap) {
     if (out_cap == 0) {
@@ -1195,47 +1097,216 @@ static bool sm_loggable_ignored_frame(const SmWindowAttrs *attrs, SmRect output)
     }
     return frame.width >= SM_MIN_MANAGEABLE_DIM
         && frame.height >= SM_MIN_MANAGEABLE_DIM
-        && sm_obs_contains_center(output, frame);
+        && sm_rect_contains_center(output, frame);
 }
 
-static bool sm_obs_is_non_standard_element(AXUIElementRef element) {
-    AXError err = kAXErrorSuccess;
-    CFTypeRef role_raw = sm_ax_copy_attr(element, CFSTR("AXRole"), &err);
-    CFStringRef role = (role_raw != NULL && CFGetTypeID(role_raw) == CFStringGetTypeID())
-        ? (CFStringRef)role_raw
-        : NULL;
-    if (role == NULL) {
-        if (role_raw != NULL) {
-            CFRelease(role_raw);
-        }
-        return false;
-    }
-    if (CFStringCompare(role, CFSTR("AXWindow"), 0) != kCFCompareEqualTo) {
-        CFRelease(role_raw);
+/* Whether an `AXWindows` / `AXFocusedWindow` element whose `_AXUIElementGetWindow` call failed can
+ * be skipped without marking the entire application `Unavailable` (#998).
+ * Transient errors (`CannotComplete`, `APIDisabled`, `Failure` on role/subrole) and non-minimized
+ * `AXWindow` + `AXStandardWindow` elements stay `Unavailable` so incomplete observations never
+ * prove absence. */
+static bool sm_should_skip_missing_window_id(
+    AXError wid_err,
+    AXError role_err,
+    const char *role,
+    AXError subrole_err,
+    const char *subrole,
+    AXError minimized_err,
+    bool minimized
+) {
+    if (wid_err == kAXErrorInvalidUIElement) {
         return true;
     }
-    CFTypeRef sub_raw = sm_ax_copy_attr(element, CFSTR("AXSubrole"), &err);
-    CFStringRef subrole = (sub_raw != NULL && CFGetTypeID(sub_raw) == CFStringGetTypeID())
-        ? (CFStringRef)sub_raw
+    if (wid_err == kAXErrorCannotComplete || wid_err == kAXErrorAPIDisabled) {
+        return false;
+    }
+    if (role_err == kAXErrorSuccess && role != NULL) {
+        if (strcmp(role, "AXWindow") != 0) {
+            return true;
+        }
+    } else if (role_err == kAXErrorInvalidUIElement
+               || role_err == kAXErrorNoValue
+               || role_err == kAXErrorAttributeUnsupported) {
+        return true;
+    } else {
+        return false;
+    }
+    if (subrole_err == kAXErrorSuccess && subrole != NULL) {
+        if (strcmp(subrole, "AXStandardWindow") == 0) {
+            return minimized_err == kAXErrorSuccess && minimized;
+        }
+        return true;
+    }
+    return subrole_err == kAXErrorInvalidUIElement
+        || subrole_err == kAXErrorNoValue
+        || subrole_err == kAXErrorAttributeUnsupported;
+}
+
+static void sm_format_ax_token_result(
+    bool was_read,
+    AXError err,
+    const char *value,
+    char *out,
+    size_t out_cap
+) {
+    if (!was_read) {
+        snprintf(out, out_cap, "unread");
+        return;
+    }
+    if (err == kAXErrorSuccess && value != NULL) {
+        sm_sanitize_ax_token(value, out, out_cap);
+        return;
+    }
+    char code_buf[32];
+    snprintf(out, out_cap, "%s", sm_ax_status_name(err, code_buf, sizeof(code_buf)));
+}
+
+static AXError sm_obs_copy_string_attr(
+    AXUIElementRef element,
+    CFStringRef attr,
+    SmSensitiveStr *out
+) {
+    AXError err = kAXErrorSuccess;
+    CFTypeRef raw = sm_ax_copy_attr(element, attr, &err);
+    if (raw == NULL) {
+        return err != kAXErrorSuccess ? err : kAXErrorNoValue;
+    }
+    if (CFGetTypeID(raw) != CFStringGetTypeID()) {
+        CFRelease(raw);
+        return kAXErrorIllegalArgument;
+    }
+    bool ok = sm_cfstr_to_sstr((CFStringRef)raw, out);
+    CFRelease(raw);
+    return ok ? kAXErrorSuccess : kAXErrorFailure;
+}
+
+/* Returns true when an element lacking a `CGWindowID` may be skipped, or false after writing a
+ * title-free diagnostic string (using `status=` rather than `error=` for Recovery.swift) into
+ * `reason` when the app must stay `Unavailable` (#998). */
+static bool sm_check_missing_window_id(
+    AXUIElementRef element,
+    AXError wid_err,
+    char *reason,
+    size_t reason_cap
+) {
+    if (wid_err == kAXErrorInvalidUIElement) {
+        return true;
+    }
+    char wid_buf[32];
+    if (sm_is_transient_ax_error(wid_err)) {
+        snprintf(reason, reason_cap,
+                 "physical window ID unavailable (status=%s, AXRole=unread, AXSubrole=unread)",
+                 sm_ax_status_name(wid_err, wid_buf, sizeof(wid_buf)));
+        return false;
+    }
+    SmSensitiveStr role_s;
+    SmSensitiveStr sub_s;
+    sm_sstr_init(&role_s);
+    sm_sstr_init(&sub_s);
+
+    AXError role_err = sm_obs_copy_string_attr(element, CFSTR("AXRole"), &role_s);
+    const char *role = (role_err == kAXErrorSuccess)
+        ? (role_s.data != NULL ? role_s.data : "")
         : NULL;
-    bool ignore = sm_ax_should_ignore_missing_window_id(role, subrole);
-    if (sub_raw != NULL) {
-        CFRelease(sub_raw);
+
+    bool sub_read = false;
+    AXError sub_err = kAXErrorFailure;
+    const char *subrole = NULL;
+    if (role != NULL && strcmp(role, "AXWindow") == 0) {
+        sub_read = true;
+        sub_err = sm_obs_copy_string_attr(element, CFSTR("AXSubrole"), &sub_s);
+        if (sub_err == kAXErrorSuccess) {
+            subrole = sub_s.data != NULL ? sub_s.data : "";
+        }
     }
-    if (role_raw != NULL) {
-        CFRelease(role_raw);
+
+    bool minimized = false;
+    AXError min_err = kAXErrorSuccess;
+    if (subrole != NULL && strcmp(subrole, "AXStandardWindow") == 0) {
+        if (!sm_ax_optional_bool(element, CFSTR("AXMinimized"), &minimized, &min_err)
+            && min_err == kAXErrorSuccess) {
+            min_err = kAXErrorFailure;
+        }
     }
-    return ignore;
+
+    bool skip = sm_should_skip_missing_window_id(
+        wid_err, role_err, role, sub_err, subrole, min_err, minimized);
+    if (!skip) {
+        char role_tok[SM_MAX_AX_TOKEN_CHARS * 4u + 1u];
+        char sub_tok[SM_MAX_AX_TOKEN_CHARS * 4u + 1u];
+        sm_format_ax_token_result(true, role_err, role, role_tok, sizeof(role_tok));
+        sm_format_ax_token_result(sub_read, sub_err, subrole, sub_tok, sizeof(sub_tok));
+        snprintf(reason, reason_cap,
+                 "physical window ID unavailable (status=%s, AXRole=%s, AXSubrole=%s)",
+                 sm_ax_status_name(wid_err, wid_buf, sizeof(wid_buf)),
+                 role_tok, sub_tok);
+    }
+    sm_sstr_free(&sub_s);
+    sm_sstr_free(&role_s);
+    return skip;
 }
 
 /* ------------------------------------------------------------------------- */
 /* Off-screen modal rescue check (`internal.h` + C ABI)                      */
 /* ------------------------------------------------------------------------- */
 
+/* Whether the app's own `AXFocusedWindow` (already verified to be a non-minimized,
+ * non-fullscreen, movable `AXWindow` of at least `SM_MIN_MANAGEABLE_DIM` on both axes) has a
+ * layer and `AXSubrole` eligible for off-screen modal rescue (#963). Allows missing, empty, and
+ * `AXUnknown` subroles plus known `SmWindowSubrole`s while rejecting tooltips, help tags,
+ * popovers, and desktop surfaces. */
+static bool sm_is_rescuable_focused_offscreen_window(int64_t layer, const char *subrole) {
+    if (!sm_is_modal_rescue_layer(layer)) {
+        return false;
+    }
+    if (subrole == NULL || subrole[0] == '\0' || strcmp(subrole, "AXUnknown") == 0) {
+        return true;
+    }
+    SmWindowSubrole parsed = SM_SUBROLE_STANDARD;
+    return sm_parse_subrole_bytes((const uint8_t *)subrole, strlen(subrole), &parsed);
+}
+
+static void sm_log_modal_reject(
+    SmWindowId id,
+    const char *bundle_id,
+    int64_t layer,
+    bool is_focused,
+    const char *reason
+) {
+    if (!is_focused) {
+        return;
+    }
+    SmAppId app = { .launched_at = id.launched_at, .pid = id.pid, .reserved = 0 };
+    char detail[SM_MAX_AX_TOKEN_CHARS * 4u + 96u];
+    snprintf(detail, sizeof(detail), "wid=%u layer=%lld %s",
+             (unsigned)id.window_id, (long long)layer, reason);
+    sm_log_observe_once(app, bundle_id, "modal-reject", detail);
+}
+
+static void sm_log_modal_reject_status(
+    SmWindowId id,
+    const char *bundle_id,
+    int64_t layer,
+    bool is_focused,
+    const char *label,
+    AXError err
+) {
+    if (!is_focused) {
+        return;
+    }
+    char code_buf[32];
+    char reason[96];
+    snprintf(reason, sizeof(reason), "%s=%s",
+             label, sm_ax_status_name(err, code_buf, sizeof(code_buf)));
+    sm_log_modal_reject(id, bundle_id, layer, true, reason);
+}
+
 bool sm_is_rescuable_window_element(
+    SmWindowId id,
     const char *bundle_id,
     bool accessory,
     int64_t layer,
+    bool is_focused,
     AXUIElementRef window,
     AXError *out_err
 ) {
@@ -1258,6 +1329,7 @@ bool sm_is_rescuable_window_element(
 
     CFTypeRef role_raw = sm_attrs_copy_typed(&attrs, SM_ATTR_ROLE, CFStringGetTypeID(), &err);
     if (role_raw == NULL) {
+        sm_log_modal_reject_status(id, bid, layer, is_focused, "AXRole", err);
         if (sm_is_transient_ax_error(err)) {
             transient = err;
         }
@@ -1265,68 +1337,117 @@ bool sm_is_rescuable_window_element(
     }
     bool is_window = CFStringCompare((CFStringRef)role_raw, CFSTR("AXWindow"), 0)
         == kCFCompareEqualTo;
+    if (!is_window && is_focused) {
+        SmSensitiveStr role_s;
+        sm_sstr_init(&role_s);
+        (void)sm_cfstr_to_sstr((CFStringRef)role_raw, &role_s);
+        char safe[SM_MAX_AX_TOKEN_CHARS * 4u + 1u];
+        sm_sanitize_ax_token(role_s.data != NULL ? role_s.data : "", safe, sizeof(safe));
+        sm_sstr_free(&role_s);
+        char reason[SM_MAX_AX_TOKEN_CHARS * 4u + 32u];
+        snprintf(reason, sizeof(reason), "AXRole=%s", safe);
+        sm_log_modal_reject(id, bid, layer, true, reason);
+    }
     CFRelease(role_raw);
     if (!is_window) {
         goto done;
     }
 
+    SmSensitiveStr sub_str;
+    sm_sstr_init(&sub_str);
+    bool has_subrole = false;
     CFTypeRef sub_raw = sm_attrs_copy_typed(&attrs, SM_ATTR_SUBROLE, CFStringGetTypeID(), &err);
     if (sub_raw == NULL) {
         if (sm_is_transient_ax_error(err)) {
+            sm_log_modal_reject_status(id, bid, layer, is_focused, "AXSubrole", err);
             transient = err;
+            goto done;
         }
-        goto done;
+    } else {
+        has_subrole = sm_cfstr_to_sstr((CFStringRef)sub_raw, &sub_str);
+        CFRelease(sub_raw);
     }
-    SmSensitiveStr sub_str;
-    sm_sstr_init(&sub_str);
-    bool sub_ok = sm_cfstr_to_sstr((CFStringRef)sub_raw, &sub_str);
-    CFRelease(sub_raw);
+    const char *raw_subrole = has_subrole ? (sub_str.data != NULL ? sub_str.data : "") : NULL;
     SmWindowSubrole subrole = SM_SUBROLE_STANDARD;
-    bool parsed = sub_ok
+    bool parsed = has_subrole
         && sm_parse_subrole_bytes((const uint8_t *)sub_str.data, sub_str.len, &subrole);
-    sm_sstr_free(&sub_str);
-    if (!parsed) {
+    if (is_focused) {
+        if (!sm_is_rescuable_focused_offscreen_window(layer, raw_subrole)) {
+            char safe[SM_MAX_AX_TOKEN_CHARS * 4u + 1u];
+            if (raw_subrole != NULL) {
+                sm_sanitize_ax_token(raw_subrole, safe, sizeof(safe));
+            } else {
+                snprintf(safe, sizeof(safe), "none");
+            }
+            char reason[SM_MAX_AX_TOKEN_CHARS * 4u + 32u];
+            snprintf(reason, sizeof(reason), "AXSubrole=%s", safe);
+            sm_log_modal_reject(id, bid, layer, true, reason);
+            sm_sstr_free(&sub_str);
+            goto done;
+        }
+    } else if (!parsed) {
+        sm_sstr_free(&sub_str);
         goto done;
     }
+    sm_sstr_free(&sub_str);
 
     bool minimized = false;
     if (!sm_attrs_optional_bool(&attrs, SM_ATTR_MINIMIZED, &minimized, &err)
         && sm_is_transient_ax_error(err)) {
+        sm_log_modal_reject_status(id, bid, layer, is_focused, "AXMinimized", err);
         transient = err;
         goto done;
     }
     bool fullscreen_native = false;
     if (!sm_attrs_optional_bool(&attrs, SM_ATTR_FULLSCREEN, &fullscreen_native, &err)
         && sm_is_transient_ax_error(err)) {
+        sm_log_modal_reject_status(id, bid, layer, is_focused, "AXFullScreen", err);
         transient = err;
         goto done;
     }
     if (minimized || fullscreen_native) {
+        if (is_focused) {
+            char reason[64];
+            snprintf(reason, sizeof(reason), "minimized=%s fullscreen=%s",
+                     minimized ? "true" : "false",
+                     fullscreen_native ? "true" : "false");
+            sm_log_modal_reject(id, bid, layer, true, reason);
+        }
         goto done;
     }
 
     bool has_frame = false;
     SmRect frame = { 0, 0, 0, 0 };
     if (!sm_attrs_frame_result(&attrs, &has_frame, &frame, &err)) {
+        sm_log_modal_reject_status(id, bid, layer, is_focused, "frame", err);
         if (sm_is_transient_ax_error(err)) {
             transient = err;
         }
         goto done;
     }
-    if (!has_frame
-        || frame.width < SM_MIN_MANAGEABLE_DIM
-        || frame.height < SM_MIN_MANAGEABLE_DIM) {
+    if (!has_frame) {
+        sm_log_modal_reject(id, bid, layer, is_focused, "frame=none");
+        goto done;
+    }
+    if (frame.width < SM_MIN_MANAGEABLE_DIM || frame.height < SM_MIN_MANAGEABLE_DIM) {
+        sm_log_modal_reject(id, bid, layer, is_focused, "tiny frame");
         goto done;
     }
 
     bool pos_settable = sm_attrs_is_settable(&attrs, CFSTR("AXPosition"), &err);
     if (err != kAXErrorSuccess) {
+        sm_log_modal_reject_status(id, bid, layer, is_focused, "AXPosition", err);
         if (sm_is_transient_ax_error(err)) {
             transient = err;
         }
         goto done;
     }
     if (!pos_settable) {
+        sm_log_modal_reject(id, bid, layer, is_focused, "AXPosition not settable");
+        goto done;
+    }
+    if (is_focused) {
+        result = true;
         goto done;
     }
 
@@ -1463,7 +1584,7 @@ int32_t spaceman_mac_is_rescuable_offscreen(const SmWindowId *window, uint8_t *o
             return SM_OK;
         }
         SmAppId app_id = { .launched_at = window->launched_at, .pid = window->pid, .reserved = 0 };
-        NSRunningApplication *running = sm_obs_running_app(app_id);
+        NSRunningApplication *running = sm_running_app_for_id(app_id);
         if (running == nil || running.isHidden) {
             return SM_OK;
         }
@@ -1491,7 +1612,7 @@ int32_t spaceman_mac_is_rescuable_offscreen(const SmWindowId *window, uint8_t *o
                     && wid == window->window_id) {
                     AXError r_err = kAXErrorSuccess;
                     bool ok = sm_is_rescuable_window_element(
-                        bundle_id, accessory, layer, focused, &r_err);
+                        *window, bundle_id, accessory, layer, true, focused, &r_err);
                     CFRelease(focused_raw);
                     CFRelease(app_el);
                     if (r_err != kAXErrorSuccess) {
@@ -1534,7 +1655,8 @@ int32_t spaceman_mac_is_rescuable_offscreen(const SmWindowId *window, uint8_t *o
             CGWindowID wid = 0;
             if (sm_ax_get_window(el, &wid) == kAXErrorSuccess && wid == window->window_id) {
                 AXError r_err = kAXErrorSuccess;
-                bool ok = sm_is_rescuable_window_element(bundle_id, accessory, layer, el, &r_err);
+                bool ok = sm_is_rescuable_window_element(
+                    *window, bundle_id, accessory, layer, false, el, &r_err);
                 CFRelease(windows);
                 if (r_err != kAXErrorSuccess) {
                     return SM_ERR_UNAVAILABLE;
@@ -1695,7 +1817,7 @@ static SmWinObsKind sm_observe_window(
     if (has_frame
         && (frame.width < SM_MIN_MANAGEABLE_DIM
             || frame.height < SM_MIN_MANAGEABLE_DIM
-            || !sm_obs_contains_center(output, frame))) {
+            || !sm_rect_contains_center(output, frame))) {
         goto done;
     }
 
@@ -1853,13 +1975,10 @@ typedef struct SmObsOnscreen {
     int64_t layer;
 } SmObsOnscreen;
 
-static bool sm_obs_dict_i64(CFDictionaryRef dict, CFStringRef key, int64_t *out) {
-    const void *raw = CFDictionaryGetValue(dict, key);
-    if (raw == NULL || CFGetTypeID((CFTypeRef)raw) != CFNumberGetTypeID()) {
-        return false;
-    }
-    return CFNumberGetValue((CFNumberRef)raw, kCFNumberSInt64Type, out) != 0;
-}
+typedef struct SmObsNonZeroLayer {
+    int32_t pid;
+    int64_t layer;
+} SmObsNonZeroLayer;
 
 static bool sm_obs_dict_is_onscreen(CFDictionaryRef dict) {
     const void *raw = CFDictionaryGetValue(dict, kCGWindowIsOnscreen);
@@ -1874,19 +1993,33 @@ static int sm_cmp_u32(const void *a, const void *b) {
     return (lhs > rhs) - (lhs < rhs);
 }
 
-/* Single WindowServer pass producing both the on-screen normal/floating window
- * list (in list order, filtered by `kCGWindowIsOnscreen`) and, when at least one
- * on-screen window exists, the ascending-sorted server window ID list. Both
- * lists exclude desktop elements. */
+static int sm_cmp_non_zero_layer(const void *a, const void *b) {
+    const SmObsNonZeroLayer *lhs = (const SmObsNonZeroLayer *)a;
+    const SmObsNonZeroLayer *rhs = (const SmObsNonZeroLayer *)b;
+    if (lhs->pid != rhs->pid) {
+        return (lhs->pid > rhs->pid) - (lhs->pid < rhs->pid);
+    }
+    return (lhs->layer > rhs->layer) - (lhs->layer < rhs->layer);
+}
+
+/* Single WindowServer pass producing the on-screen normal/floating window list
+ * (in list order, filtered by `kCGWindowIsOnscreen`), sorted distinct `(pid, layer)`
+ * entries for visible-alpha `>= SM_MIN_MANAGEABLE_DIM` non-zero-layer windows (#897
+ * diagnostic only), and, when at least one on-screen window exists, the
+ * ascending-sorted server window ID list. All lists exclude desktop elements. */
 static bool sm_obs_copy_window_lists(
     SmObsOnscreen **out_onscreen,
     size_t *out_onscreen_len,
+    SmObsNonZeroLayer **out_non_zero,
+    size_t *out_non_zero_len,
     uint32_t **out_server_ids,
     size_t *out_server_ids_len,
     bool *out_server_known
 ) {
     *out_onscreen = NULL;
     *out_onscreen_len = 0;
+    *out_non_zero = NULL;
+    *out_non_zero_len = 0;
     *out_server_ids = NULL;
     *out_server_ids_len = 0;
     *out_server_known = false;
@@ -1900,6 +2033,8 @@ static bool sm_obs_copy_window_lists(
     }
     CFIndex count = CFArrayGetCount(list);
     SmObsOnscreen *items = NULL;
+    SmObsNonZeroLayer *non_zero = NULL;
+    size_t non_zero_cap = 0;
     uint32_t *ids = NULL;
     if (count > 0) {
         items = (SmObsOnscreen *)malloc((size_t)count * sizeof(*items));
@@ -1909,8 +2044,17 @@ static bool sm_obs_copy_window_lists(
         }
         /* Keep `onscreen` usable with `server_known = false` if `ids` allocation fails. */
         ids = (uint32_t *)malloc((size_t)count * sizeof(*ids));
+        /* Diagnostic-only list; cap allocation to `SM_MAX_LOGGED_DIAGNOSTICS` entries. */
+        non_zero_cap = (size_t)count < SM_MAX_LOGGED_DIAGNOSTICS
+            ? (size_t)count
+            : SM_MAX_LOGGED_DIAGNOSTICS;
+        non_zero = (SmObsNonZeroLayer *)malloc(non_zero_cap * sizeof(*non_zero));
+        if (non_zero == NULL) {
+            non_zero_cap = 0;
+        }
     }
     size_t onscreen_len = 0;
+    size_t non_zero_len = 0;
     size_t ids_len = 0;
     for (CFIndex i = 0; i < count; i++) {
         const void *raw = CFArrayGetValueAtIndex(list, i);
@@ -1919,7 +2063,7 @@ static bool sm_obs_copy_window_lists(
         }
         CFDictionaryRef dict = (CFDictionaryRef)raw;
         int64_t wid = 0;
-        if (!sm_obs_dict_i64(dict, kCGWindowNumber, &wid)) {
+        if (!sm_dict_i64(dict, kCGWindowNumber, &wid)) {
             continue;
         }
         if (ids != NULL && wid > 0 && wid <= (int64_t)UINT32_MAX) {
@@ -1930,27 +2074,59 @@ static bool sm_obs_copy_window_lists(
         }
         int64_t layer = 0;
         int64_t pid = 0;
-        if (!sm_obs_dict_i64(dict, kCGWindowLayer, &layer)
-            || !sm_obs_dict_i64(dict, kCGWindowOwnerPID, &pid)) {
-            continue;
-        }
-        if (layer != SM_LAYER_NORMAL && layer != SM_LAYER_FLOATING) {
+        if (!sm_dict_i64(dict, kCGWindowLayer, &layer)
+            || !sm_dict_i64(dict, kCGWindowOwnerPID, &pid)) {
             continue;
         }
         if (wid < 0 || wid > (int64_t)UINT32_MAX
             || pid < (int64_t)INT32_MIN || pid > (int64_t)INT32_MAX) {
             continue;
         }
-        items[onscreen_len++] = (SmObsOnscreen){
-            .pid = (int32_t)pid,
-            .window_id = (uint32_t)wid,
-            .layer = layer,
-        };
+        if (layer == SM_LAYER_NORMAL || layer == SM_LAYER_FLOATING) {
+            items[onscreen_len++] = (SmObsOnscreen){
+                .pid = (int32_t)pid,
+                .window_id = (uint32_t)wid,
+                .layer = layer,
+            };
+        }
+        if (layer != SM_LAYER_NORMAL
+            && pid > 0
+            && !sm_is_own_pid((int32_t)pid)
+            && non_zero_len < non_zero_cap
+            && sm_is_visible_alpha(sm_ws_alpha(dict))) {
+            SmRect bounds = { 0, 0, 0, 0 };
+            if (sm_ws_bounds(dict, &bounds)
+                && bounds.width >= SM_MIN_MANAGEABLE_DIM
+                && bounds.height >= SM_MIN_MANAGEABLE_DIM) {
+                bool dup = false;
+                for (size_t k = 0; k < non_zero_len; k++) {
+                    if (non_zero[k].pid == (int32_t)pid && non_zero[k].layer == layer) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    non_zero[non_zero_len++] = (SmObsNonZeroLayer){
+                        .pid = (int32_t)pid,
+                        .layer = layer,
+                    };
+                }
+            }
+        }
     }
     CFRelease(list);
 
     *out_onscreen = items;
     *out_onscreen_len = onscreen_len;
+    if (non_zero_len > 0u) {
+        if (non_zero_len > 1u) {
+            qsort(non_zero, non_zero_len, sizeof(*non_zero), sm_cmp_non_zero_layer);
+        }
+        *out_non_zero = non_zero;
+        *out_non_zero_len = non_zero_len;
+    } else {
+        free(non_zero);
+    }
     if (onscreen_len > 0u && ids_len > 0u) {
         if (ids_len > 1u) {
             qsort(ids, ids_len, sizeof(*ids), sm_cmp_u32);
@@ -1964,13 +2140,70 @@ static bool sm_obs_copy_window_lists(
     return true;
 }
 
-static bool sm_onscreen_pid_has_layer0(const SmObsOnscreen *items, size_t len, int32_t pid) {
+static size_t sm_onscreen_pid_layer0_count(const SmObsOnscreen *items, size_t len, int32_t pid) {
+    size_t count = 0;
     for (size_t i = 0; i < len; i++) {
         if (items[i].pid == pid && items[i].layer == SM_LAYER_NORMAL) {
-            return true;
+            count++;
         }
     }
-    return false;
+    return count;
+}
+
+/* Logs once per `(AppInstanceId, layer)` (bounded by `SmObserveDiagLog`'s 256-entry cap) when a
+ * `Regular`, non-hidden, non-own, non-`loginwindow` app has no on-screen layer-0 window yet owns
+ * a visible-alpha, `>= SM_MIN_MANAGEABLE_DIM` on-screen window on a non-zero layer (#897). */
+static void sm_log_non_zero_layer_only_all(
+    const SmObsOnscreen *onscreen,
+    size_t onscreen_len,
+    const SmObsNonZeroLayer *non_zero,
+    size_t non_zero_len
+) {
+    int32_t last_pid = 0;
+    bool last_eligible = false;
+    SmAppId last_app_id = { 0, 0, 0 };
+    NSString *last_bundle = nil;
+    for (size_t i = 0; i < non_zero_len; i++) {
+        int32_t pid = non_zero[i].pid;
+        if (pid != last_pid) {
+            last_pid = pid;
+            last_eligible = false;
+            last_bundle = nil;
+            if (pid <= 0 || sm_onscreen_pid_layer0_count(onscreen, onscreen_len, pid) > 0u) {
+                continue;
+            }
+            NSRunningApplication *application =
+                [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+            if (application == nil
+                || sm_is_own_running_app(application, pid)
+                || application.isHidden
+                || application.activationPolicy != NSApplicationActivationPolicyRegular) {
+                continue;
+            }
+            NSString *bundle_ns = application.bundleIdentifier;
+            const char *utf8 = bundle_ns != nil ? bundle_ns.UTF8String : NULL;
+            if (utf8 != NULL && strcmp(utf8, kLockScreenBundleId) == 0) {
+                continue;
+            }
+            last_bundle = (utf8 != NULL && utf8[0] != '\0') ? bundle_ns : @"unknown";
+            last_app_id = (SmAppId){
+                .launched_at = sm_launch_time_for_app(application, pid),
+                .pid = pid,
+                .reserved = 0,
+            };
+            last_eligible = true;
+        }
+        if (!last_eligible) {
+            continue;
+        }
+        char detail[96];
+        snprintf(detail, sizeof(detail),
+                 "no on-screen layer-0 window; visible window on layer=%lld",
+                 (long long)non_zero[i].layer);
+        const char *bundle_id = last_bundle.UTF8String;
+        sm_log_observe_once(last_app_id, bundle_id != NULL ? bundle_id : "unknown",
+                            "non-zero-layer", detail);
+    }
 }
 
 static bool sm_onscreen_lookup(
@@ -2031,11 +2264,11 @@ static bool sm_observe_application(
     size_t *fs_len,
     size_t *fs_cap
 ) {
-    if (pid <= 0 || sm_obs_is_own_app(application, pid) || application.isHidden) {
+    if (pid <= 0 || sm_is_own_running_app(application, pid) || application.isHidden) {
         return false;
     }
     SmAppId app_id = {
-        .launched_at = sm_obs_launch_time(application, pid),
+        .launched_at = sm_launch_time_for_app(application, pid),
         .pid = pid,
         .reserved = 0,
     };
@@ -2157,23 +2390,24 @@ static bool sm_observe_application(
         sm_ax_set_timeout(el, SM_AX_TIMEOUT_DEFAULT_SEC);
 
         bool have_wid = false;
+        AXError wid_err = kAXErrorFailure;
         SmWindowId win_id = { app_id.launched_at, pid, 0 };
         if (!listed && has_focused_id) {
             have_wid = true;
             win_id = focused_id;
         } else {
             CGWindowID wid = 0;
-            if (sm_ax_get_window(el, &wid) == kAXErrorSuccess) {
+            wid_err = sm_ax_get_window(el, &wid);
+            if (wid_err == kAXErrorSuccess) {
                 have_wid = true;
                 win_id.window_id = wid;
             }
         }
         if (!have_wid) {
-            if (sm_obs_is_non_standard_element(el)) {
+            if (sm_check_missing_window_id(el, wid_err, reason, sizeof(reason))) {
                 skipped_without_wid++;
                 continue;
             }
-            snprintf(reason, sizeof(reason), "physical window ID unavailable");
             failed = true;
             break;
         }
@@ -2262,10 +2496,8 @@ static bool sm_observe_application(
     bool emit_focused = has_focused_id
         && sm_onscreen_lookup(onscreen, onscreen_len, pid, focused_id.window_id, NULL);
 
-    if (regular
-        && observed_count == 0
-        && !matched_onscreen_layer0
-        && sm_onscreen_pid_has_layer0(onscreen, onscreen_len, pid)) {
+    size_t cg_layer0 = sm_onscreen_pid_layer0_count(onscreen, onscreen_len, pid);
+    if (regular && observed_count == 0 && !matched_onscreen_layer0 && cg_layer0 > 0u) {
         char detail[160];
         if (win_count == 0 && focused_el == NULL) {
             snprintf(detail, sizeof(detail),
@@ -2277,7 +2509,9 @@ static bool sm_observe_application(
                      skipped_without_wid);
         } else {
             snprintf(detail, sizeof(detail),
-                     "AXWindows listed no on-screen CG layer-0 window");
+                     "AXWindows listed no on-screen CG layer-0 window "
+                     "(AXWindows=%ld, cg_layer0=%zu)",
+                     (long)win_count, cg_layer0);
         }
         sm_log_observe_once(app_id, bundle_id, "ignored", detail);
     }
@@ -2353,11 +2587,14 @@ int32_t spaceman_mac_observe_snapshot(
         }
         SmObsOnscreen *onscreen = NULL;
         size_t onscreen_len = 0;
+        SmObsNonZeroLayer *non_zero = NULL;
+        size_t non_zero_len = 0;
         uint32_t *server_ids = NULL;
         size_t server_ids_len = 0;
         bool server_known = false;
         if (!sm_obs_copy_window_lists(
                 &onscreen, &onscreen_len,
+                &non_zero, &non_zero_len,
                 &server_ids, &server_ids_len, &server_known)) {
             return SM_ERR_UNAVAILABLE;
         }
@@ -2365,6 +2602,7 @@ int32_t spaceman_mac_observe_snapshot(
         SmBuf *buf = sm_pending_begin(true);
         if (buf == NULL) {
             free(server_ids);
+            free(non_zero);
             free(onscreen);
             return SM_ERR_FAILED;
         }
@@ -2429,7 +2667,11 @@ int32_t spaceman_mac_observe_snapshot(
                 free(pids);
             }
         }
+        if (!cancelled && !buf->oom && non_zero_len > 0u) {
+            sm_log_non_zero_layer_only_all(onscreen, onscreen_len, non_zero, non_zero_len);
+        }
         free(server_ids);
+        free(non_zero);
         free(onscreen);
 
         if (cancelled) {
@@ -2448,7 +2690,7 @@ int32_t spaceman_mac_observe_snapshot(
 
         uint8_t mouse_down = spaceman_mac_left_mouse_down();
         sm_obs_patch_u8(buf, mouse_offset, mouse_down);
-        sm_obs_patch_u32(buf, count_offset, app_count);
+        sm_buf_patch_u32(buf, count_offset, app_count);
         return sm_pending_finish(buf, out, out_cap, out_len);
     }
 }
@@ -2494,7 +2736,7 @@ int32_t spaceman_mac_window_rule_probe(
     *out_len = 0;
     @autoreleasepool {
         SmAppId app_id = { .launched_at = window->launched_at, .pid = window->pid, .reserved = 0 };
-        NSRunningApplication *running = sm_obs_running_app(app_id);
+        NSRunningApplication *running = sm_running_app_for_id(app_id);
         NSString *bundle_ns = running.bundleIdentifier;
         const char *bundle_id = bundle_ns != nil ? bundle_ns.UTF8String : NULL;
         if (bundle_id == NULL) {
@@ -2551,8 +2793,8 @@ static bool sm_resolve_application_pid(NSRunningApplication *application, int32_
         CFDictionaryRef dict = (CFDictionaryRef)raw;
         int64_t layer = 0;
         int64_t owner_pid = 0;
-        if (!sm_obs_dict_i64(dict, kCGWindowLayer, &layer)
-            || !sm_obs_dict_i64(dict, kCGWindowOwnerPID, &owner_pid)) {
+        if (!sm_dict_i64(dict, kCGWindowLayer, &layer)
+            || !sm_dict_i64(dict, kCGWindowOwnerPID, &owner_pid)) {
             continue;
         }
         if ((layer != SM_LAYER_NORMAL && layer != SM_LAYER_FLOATING)
@@ -2597,7 +2839,7 @@ int32_t spaceman_mac_frontmost_app(SmAppId *out_app) {
         if (!sm_resolve_application_pid(application, &pid)) {
             return SM_ERR_NOT_FOUND;
         }
-        out_app->launched_at = sm_obs_launch_time(application, pid);
+        out_app->launched_at = sm_launch_time_for_app(application, pid);
         out_app->pid = pid;
         out_app->reserved = 0;
         return SM_OK;
@@ -3002,4 +3244,166 @@ SM_TEST_HOOK int32_t spaceman_mac_test_observe_pure(
     }
 
     return SM_ERR_INVALID;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_focused_offscreen_rescuable(void) {
+    static const int64_t kAllowedLayers[3] = { 0, 3, 8 };
+    static const char *const kAllowedSubroles[8] = {
+        NULL,
+        "",
+        "AXUnknown",
+        "AXStandardWindow",
+        "AXDialog",
+        "AXSystemDialog",
+        "AXFloatingWindow",
+        "AXSystemFloatingWindow",
+    };
+    static const char *const kRejectedSubroles[4] = {
+        "AXTooltip",
+        "AXHelpTag",
+        "AXPopover",
+        "AXDesktop",
+    };
+    static const int64_t kRejectedLayers[6] = { -1, 1, 4, 20, 25, 101 };
+
+    int32_t check = 1;
+    for (size_t li = 0; li < 3u; li++) {
+        for (size_t si = 0; si < 8u; si++) {
+            if (!sm_is_rescuable_focused_offscreen_window(kAllowedLayers[li], kAllowedSubroles[si])) {
+                return check;
+            }
+            check++;
+        }
+        for (size_t ri = 0; ri < 4u; ri++) {
+            if (sm_is_rescuable_focused_offscreen_window(kAllowedLayers[li], kRejectedSubroles[ri])) {
+                return check;
+            }
+            check++;
+        }
+    }
+    for (size_t li = 0; li < 6u; li++) {
+        if (sm_is_rescuable_focused_offscreen_window(kRejectedLayers[li], "AXDialog")) {
+            return check;
+        }
+        check++;
+    }
+    return 0;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_missing_window_id(void) {
+    /* InvalidUIElement is always skipped. */
+    if (!sm_should_skip_missing_window_id(
+            kAXErrorInvalidUIElement,
+            kAXErrorFailure, NULL,
+            kAXErrorFailure, NULL,
+            kAXErrorSuccess, false)) {
+        return 1;
+    }
+    /* Non-transient missing AXRole or AXSubrole is skipped. */
+    static const AXError kMissing[3] = {
+        kAXErrorNoValue,
+        kAXErrorAttributeUnsupported,
+        kAXErrorInvalidUIElement,
+    };
+    for (size_t i = 0; i < 3u; i++) {
+        if (!sm_should_skip_missing_window_id(
+                kAXErrorFailure,
+                kMissing[i], NULL,
+                kAXErrorFailure, NULL,
+                kAXErrorSuccess, false)) {
+            return 2 + (int32_t)i;
+        }
+        if (!sm_should_skip_missing_window_id(
+                kAXErrorFailure,
+                kAXErrorSuccess, "AXWindow",
+                kMissing[i], NULL,
+                kAXErrorSuccess, false)) {
+            return 5 + (int32_t)i;
+        }
+    }
+    /* Non-window role and non-standard/empty subroles are skipped even on Failure. */
+    if (!sm_should_skip_missing_window_id(
+            kAXErrorFailure,
+            kAXErrorSuccess, "AXScrollArea",
+            kAXErrorFailure, NULL,
+            kAXErrorSuccess, false)) {
+        return 8;
+    }
+    if (!sm_should_skip_missing_window_id(
+            kAXErrorFailure,
+            kAXErrorSuccess, "AXWindow",
+            kAXErrorSuccess, "AXDesktop",
+            kAXErrorSuccess, false)) {
+        return 9;
+    }
+    if (!sm_should_skip_missing_window_id(
+            kAXErrorFailure,
+            kAXErrorSuccess, "AXWindow",
+            kAXErrorSuccess, "",
+            kAXErrorSuccess, false)) {
+        return 10;
+    }
+    /* Minimized AXStandardWindow without a CGWindowID is skipped. */
+    if (!sm_should_skip_missing_window_id(
+            kAXErrorFailure,
+            kAXErrorSuccess, "AXWindow",
+            kAXErrorSuccess, "AXStandardWindow",
+            kAXErrorSuccess, true)) {
+        return 11;
+    }
+    /* Non-minimized or unreadable AXStandardWindow stays Unavailable. */
+    if (sm_should_skip_missing_window_id(
+            kAXErrorFailure,
+            kAXErrorSuccess, "AXWindow",
+            kAXErrorSuccess, "AXStandardWindow",
+            kAXErrorSuccess, false)) {
+        return 12;
+    }
+    if (sm_should_skip_missing_window_id(
+            kAXErrorFailure,
+            kAXErrorSuccess, "AXWindow",
+            kAXErrorSuccess, "AXStandardWindow",
+            kAXErrorCannotComplete, false)) {
+        return 13;
+    }
+    /* Transient _AXUIElementGetWindow or role/subrole errors stay Unavailable. */
+    static const AXError kTransient[2] = { kAXErrorCannotComplete, kAXErrorAPIDisabled };
+    for (size_t i = 0; i < 2u; i++) {
+        if (sm_should_skip_missing_window_id(
+                kTransient[i],
+                kAXErrorSuccess, "AXScrollArea",
+                kAXErrorSuccess, "AXDesktop",
+                kAXErrorSuccess, true)) {
+            return 14 + (int32_t)i;
+        }
+        if (sm_should_skip_missing_window_id(
+                kAXErrorNoValue,
+                kTransient[i], NULL,
+                kAXErrorSuccess, "AXDesktop",
+                kAXErrorSuccess, false)) {
+            return 16 + (int32_t)i;
+        }
+        if (sm_should_skip_missing_window_id(
+                kAXErrorNoValue,
+                kAXErrorSuccess, "AXWindow",
+                kTransient[i], NULL,
+                kAXErrorSuccess, false)) {
+            return 18 + (int32_t)i;
+        }
+    }
+    if (sm_should_skip_missing_window_id(
+            kAXErrorNoValue,
+            kAXErrorSuccess, "AXWindow",
+            kAXErrorFailure, NULL,
+            kAXErrorSuccess, false)) {
+        return 20;
+    }
+    if (sm_should_skip_missing_window_id(
+            kAXErrorNoValue,
+            kAXErrorFailure, NULL,
+            kAXErrorFailure, NULL,
+            kAXErrorSuccess, false)) {
+        return 21;
+    }
+    return 0;
 }

@@ -56,6 +56,8 @@ pub struct WorkspaceRuntime {
     priv parked: ParkTable
     priv recently_restored_apps: std.BTreeMap<spaceman.AppInstanceId, (spaceman.Rect, std.time.Instant)>
     priv parked_app_dialogs: std.BTreeMap<u32, spaceman.PhysicalWindowId>
+    /// Window IDs already logged by `modal_rescue_log_reject` (bounded to 256, #963).
+    priv modal_reject_logged: std.BTreeSet<u32>
     priv inaccessible_since: std.BTreeMap<spaceman.PhysicalWindowId, std.time.Instant>
     priv inaccessible_checked: std.BTreeMap<spaceman.PhysicalWindowId, std.time.Instant>
     /// Consecutive refuted restore writes per `inaccessible_since` window (#968).
@@ -162,6 +164,7 @@ pub fn WorkspaceRuntime.new(
         parked: park_table_from_frames(move parked)
         recently_restored_apps: std.BTreeMap.new()
         parked_app_dialogs: std.BTreeMap.new()
+        modal_reject_logged: std.BTreeSet.new()
         inaccessible_since: std.BTreeMap.new()
         inaccessible_checked: std.BTreeMap.new()
         inaccessible_restore_failures: std.BTreeMap.new()

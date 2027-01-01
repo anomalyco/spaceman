@@ -165,6 +165,7 @@ priv const SM_STICKY_ACTIVE_SPACE_CHANGED: u32 = 1u32 << 6
 priv const SM_STICKY_DISPLAYS_CHANGED: u32 = 1u32 << 8
 priv const SM_STICKY_SWIPE_TAP_DISABLED: u32 = 1u32 << 9
 priv const SM_STICKY_SESSION_LOCKED: u32 = 1u32 << 10
+priv const SM_STICKY_POWER_OFF: u32 = 1u32 << 11
 
 // Event ring kinds.
 priv const SM_EVENT_HOTKEY: u16 = 1u16

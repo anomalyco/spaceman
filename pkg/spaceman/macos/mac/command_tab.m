@@ -139,50 +139,6 @@
 /* 1. Low-level POSIX I/O, path validation, and `command-tab.json` marker    */
 /* ========================================================================= */
 
-static bool sm_ct_valid_utf8(const uint8_t *bytes, size_t len) {
-    size_t i = 0;
-    while (i < len) {
-        uint8_t b0 = bytes[i];
-        if (b0 < 0x80u) {
-            i += 1;
-        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
-            if (i + 1 >= len || (bytes[i + 1] & 0xC0u) != 0x80u) {
-                return false;
-            }
-            i += 2;
-        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
-            if (i + 2 >= len) {
-                return false;
-            }
-            uint8_t b1 = bytes[i + 1];
-            uint8_t b2 = bytes[i + 2];
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
-                return false;
-            }
-            if ((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u)) {
-                return false;
-            }
-            i += 3;
-        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
-            if (i + 3 >= len) {
-                return false;
-            }
-            uint8_t b1 = bytes[i + 1];
-            uint8_t b2 = bytes[i + 2];
-            uint8_t b3 = bytes[i + 3];
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
-                return false;
-            }
-            if ((b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 >= 0x90u)) {
-                return false;
-            }
-            i += 4;
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
 
 /* Copies and validates an absolute UTF-8 file path into `out` (size `PATH_MAX`).
  * Leaves `SM_CT_MARKER_SUFFIX_ROOM` bytes so atomic temp siblings always fit. */
@@ -200,7 +156,7 @@ static bool sm_ct_copy_file_path(
     if (memchr(path, '\0', (size_t)path_len) != NULL) {
         return false;
     }
-    if (!sm_ct_valid_utf8(path, (size_t)path_len)) {
+    if (!sm_is_valid_utf8(path, (size_t)path_len)) {
         return false;
     }
     memcpy(out, path, (size_t)path_len);

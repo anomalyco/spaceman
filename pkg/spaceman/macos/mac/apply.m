@@ -37,10 +37,6 @@ static SmAppId sm_win_app(SmWindowId id) {
     return (SmAppId){ .launched_at = id.launched_at, .pid = id.pid, .reserved = 0 };
 }
 
-static uint64_t sm_abs_diff_u64(uint64_t a, uint64_t b) {
-    return a >= b ? (a - b) : (b - a);
-}
-
 static uint32_t sm_abs_diff_i32(int32_t a, int32_t b) {
     int64_t diff = (int64_t)a - (int64_t)b;
     if (diff < 0) {
@@ -67,17 +63,6 @@ static bool sm_size_approx_eq(SmRect a, SmRect b, int32_t tolerance) {
 
 static bool sm_rect_approx_eq(SmRect a, SmRect b, int32_t tolerance) {
     return sm_pos_approx_eq(a, b, tolerance) && sm_size_approx_eq(a, b, tolerance);
-}
-
-static bool sm_rect_contains_center(SmRect outer, SmRect inner) {
-    int64_t cx = (int64_t)inner.x + (int64_t)inner.width / 2;
-    int64_t cy = (int64_t)inner.y + (int64_t)inner.height / 2;
-    int64_t left = (int64_t)outer.x;
-    int64_t top = (int64_t)outer.y;
-    return cx >= left
-        && cx < left + (int64_t)outer.width
-        && cy >= top
-        && cy < top + (int64_t)outer.height;
 }
 
 static bool sm_rect_fits(SmRect outer, SmRect inner, int32_t tolerance) {
@@ -121,54 +106,11 @@ static bool sm_should_continue(bool interruptible) {
         || (spaceman_mac_cancel_get() == 0u && spaceman_mac_stop_requested() == 0u);
 }
 
-static uint64_t sm_round_u64(double value) {
-    if (isnan(value) || value <= 0.0) {
-        return 0;
-    }
-    double rounded = round(value);
-    if (rounded >= 18446744073709551616.0) {
-        return UINT64_MAX;
-    }
-    return (uint64_t)rounded;
-}
-
-static bool sm_same_launch(uint64_t observed, uint64_t recorded) {
-    return observed == recorded
-        || (observed != 0
-            && recorded != 0
-            && sm_abs_diff_u64(observed, recorded) <= SM_LAUNCH_TOLERANCE_MS);
-}
-
 static bool sm_kernel_incarnation_matches(SmAppId app) {
     uint64_t started = 0;
     bool zombie = false;
-    if (!sm_proc_start_ms(app.pid, &started, &zombie)) {
-        return false;
-    }
-    return sm_same_launch(started, app.launched_at)
-        || (app.launched_at != 0
-            && started > app.launched_at
-            && (started - app.launched_at) <= SM_KERNEL_START_LAG_MS);
-}
-
-static NSRunningApplication *sm_running_app_matching(SmAppId app) {
-    if (app.pid <= 0) {
-        return nil;
-    }
-    NSRunningApplication *running =
-        [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)app.pid];
-    if (running == nil) {
-        return nil;
-    }
-    uint64_t observed = 0;
-    NSDate *date = running.launchDate;
-    if (date != nil) {
-        observed = sm_round_u64(date.timeIntervalSince1970 * 1000.0);
-    } else {
-        bool zombie = false;
-        (void)sm_proc_start_ms(app.pid, &observed, &zombie);
-    }
-    return sm_same_launch(observed, app.launched_at) ? running : nil;
+    return sm_proc_start_ms(app.pid, &started, &zombie)
+        && sm_kernel_start_matches_launch(started, app.launched_at);
 }
 
 static bool sm_is_non_standard_window_element(AXUIElementRef element) {
@@ -1351,14 +1293,6 @@ typedef struct SmOnscreenEntry {
     int64_t layer;
 } SmOnscreenEntry;
 
-static bool sm_dict_i64_local(CFDictionaryRef dict, CFStringRef key, int64_t *out) {
-    const void *raw = CFDictionaryGetValue(dict, key);
-    if (raw == NULL || CFGetTypeID((CFTypeRef)raw) != CFNumberGetTypeID()) {
-        return false;
-    }
-    return CFNumberGetValue((CFNumberRef)raw, kCFNumberSInt64Type, out) != 0;
-}
-
 static bool sm_copy_onscreen_entries(SmOnscreenEntry **out_entries, size_t *out_len) {
     *out_entries = NULL;
     *out_len = 0;
@@ -1388,9 +1322,9 @@ static bool sm_copy_onscreen_entries(SmOnscreenEntry **out_entries, size_t *out_
         int64_t layer = 0;
         int64_t wid = 0;
         int64_t pid = 0;
-        if (!sm_dict_i64_local(dict, kCGWindowLayer, &layer)
-            || !sm_dict_i64_local(dict, kCGWindowNumber, &wid)
-            || !sm_dict_i64_local(dict, kCGWindowOwnerPID, &pid)) {
+        if (!sm_dict_i64(dict, kCGWindowLayer, &layer)
+            || !sm_dict_i64(dict, kCGWindowNumber, &wid)
+            || !sm_dict_i64(dict, kCGWindowOwnerPID, &pid)) {
             continue;
         }
         if (layer != SM_LAYER_NORMAL && layer != SM_LAYER_FLOATING) {
@@ -1440,7 +1374,7 @@ static SmApplyResult sm_apply_observed_one(
         return sm_make_result(id, target, false, zero, SM_OUTCOME_DEFERRED);
     }
     SmAppId app_id = sm_win_app(id);
-    NSRunningApplication *running = sm_running_app_matching(app_id);
+    NSRunningApplication *running = sm_running_app_for_id(app_id);
     if (running == nil) {
         return sm_make_result(id, target, false, zero, SM_OUTCOME_GONE);
     }
@@ -1981,7 +1915,7 @@ uint8_t spaceman_mac_confirms_no_windows(const SmAppId *app) {
         return 0u;
     }
     @autoreleasepool {
-        NSRunningApplication *running = sm_running_app_matching(*app);
+        NSRunningApplication *running = sm_running_app_for_id(*app);
         if (running == nil || running.isHidden) {
             return 0u;
         }
@@ -2013,7 +1947,7 @@ uint8_t spaceman_mac_confirms_set_aside(const SmWindowId *window) {
     }
     @autoreleasepool {
         SmAppId app = sm_win_app(*window);
-        NSRunningApplication *running = sm_running_app_matching(app);
+        NSRunningApplication *running = sm_running_app_for_id(app);
         if (running != nil) {
             if (running.isHidden || sm_managed_window_is_minimized(*window)) {
                 return 1u;

@@ -543,22 +543,57 @@ priv fn clear_recently_restored_if_hidden(
     )
 }
 
+priv const MODAL_VISIBLE_STRIP_PX: i64 = 16
+priv const MODAL_REJECT_LOG_CAP: u64 = 256
+
+/// Requires `>= MIN_TILE_EXTENT` on both axes and neither center nor `> 16 px` overlap on both
+/// axes of any screen, catching dialogs clamped to a thin bottom/top or side strip (#963).
+priv fn is_offscreen_modal_bounds(frame: spaceman.Rect, screens: [spaceman.Rect]) -> bool {
+    if frame.width < spaceman.MIN_TILE_EXTENT || frame.height < spaceman.MIN_TILE_EXTENT {
+        return false
+    }
+    for screen in screens {
+        let (width, height) = frame.overlap(screen)
+        if screen.contains_center(frame)
+            || (width > MODAL_VISIBLE_STRIP_PX && height > MODAL_VISIBLE_STRIP_PX)
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Logs a title-free, document-free rejection once per window ID (bounded to
+/// `MODAL_REJECT_LOG_CAP` entries, clearing on overflow to match upstream #963).
+priv fn modal_rescue_log_reject(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    at: Option<(i64, spaceman.Rect)>,
+    reason: str,
+) needs { Backend } {
+    if runtime.modal_reject_logged.len() >= MODAL_REJECT_LOG_CAP
+        && !runtime.modal_reject_logged.contains(window.window_id)
+    {
+        runtime.modal_reject_logged.clear()
+    }
+    if runtime.modal_reject_logged.insert(window.window_id) {
+        let location = match at {
+            .Some((layer, frame)) => "layer=$layer frame=$frame"
+            .None => "none"
+        }
+        Backend.log("skip off-screen focused dialog $window ($location): reason=$reason")
+    }
+}
+
 /// Whether `frame` is a genuine off-screen unmanaged window (not tiny chrome, not in a menu
-/// bar or Dock strip, not partially visible on screen, and not already at `centered_on`).
+/// bar or Dock strip, not meaningfully visible on screen, and not already at `centered_on`).
 priv fn is_offscreen_modal_geometry(
     frame: spaceman.Rect,
     screens: [spaceman.Rect],
     display: spaceman.Rect,
 ) -> bool {
-    if frame.width < spaceman.MIN_TILE_EXTENT
-        || frame.height < spaceman.MIN_TILE_EXTENT
-        || modal_rescue_any_screen_contains_center(screens, frame)
-        || frame.shows_wider_than(screens, 2)
-    {
-        return false
-    }
     let target = frame.centered_on(display)
-    target.x != frame.x || target.y != frame.y
+    is_offscreen_modal_bounds(frame, screens) && (target.x != frame.x || target.y != frame.y)
 }
 
 /// Detects and validates a frontmost focused unmanaged window sitting completely off every
@@ -599,31 +634,35 @@ priv fn detect_offscreen_focused_modal(
     if !has_parked_app && !runtime.recently_restored_apps.contains(window.app) {
         return .None
     }
-    let .Some((frame, _layer)) = Backend.modal_window_frame(window) else {
+    let .Some((frame, layer)) = Backend.modal_window_frame(window) else {
+        modal_rescue_log_reject(mut runtime, window, .None, "no-modal-layer-entry")
         return .None
     }
     let screens = outputs.screens()
-    if frame.width < spaceman.MIN_TILE_EXTENT
-        || frame.height < spaceman.MIN_TILE_EXTENT
-        || modal_rescue_any_screen_contains_center(screens.view_of(), frame)
-        || frame.shows_wider_than(screens.view_of(), 2)
-    {
+    if !is_offscreen_modal_bounds(frame, screens.view_of()) {
+        if !modal_rescue_any_screen_contains_center(screens.view_of(), frame) {
+            modal_rescue_log_reject(mut runtime, window, .Some((layer, frame)), "bounds")
+        }
         if focus_tracker_guarded_window(runtime.focus) == .Some(window) {
             focus_tracker_clear_modal_rescue_pending(mut runtime.focus)
         }
         return .None
     }
-    let rescuable: Option<bool> = match modal_rescue_probe_rescuable(window) {
+    let (rescuable, reason): (Option<bool>, str) = match modal_rescue_probe_rescuable(window) {
         .Ok(true) => if runtime.config.has_ignore_rules() {
             match stale_window_ignored(mut runtime, window, frame) {
-                .Some(ignored) => .Some(!ignored)
-                .None => .None
+                .Some(ignored) => (.Some(!ignored), "ignore-rule")
+                .None => (.None, "ignore-rule-unresolved")
             }
         } else {
-            .Some(true)
+            (.Some(true), "not-rescuable")
         }
-        .Ok(false) => .Some(false)
-        .Err(_) => .None
+        .Ok(false) => (.Some(false), "not-rescuable")
+        .Err(.Gone) => (.None, "ax-gone")
+        .Err(.Unavailable) => (.None, "ax-unavailable")
+    }
+    if rescuable != .Some(true) {
+        modal_rescue_log_reject(mut runtime, window, .Some((layer, frame)), reason)
     }
     match rescuable {
         .Some(true) => {}
@@ -840,11 +879,7 @@ priv fn modal_rescue_offscreen_app_windows_inner(
         if !allowed || !apps.contains(candidate.window.app) {
             continue
         }
-        if candidate.frame.width < spaceman.MIN_TILE_EXTENT
-            || candidate.frame.height < spaceman.MIN_TILE_EXTENT
-            || modal_rescue_any_screen_contains_center(screens.view_of(), candidate.frame)
-            || candidate.frame.shows_wider_than(screens.view_of(), 2)
-        {
+        if !is_offscreen_modal_bounds(candidate.frame, screens.view_of()) {
             continue
         }
         candidates.push(candidate)
