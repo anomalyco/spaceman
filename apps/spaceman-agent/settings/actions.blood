@@ -97,68 +97,30 @@ priv fn apply_beta_update_channel(
     std.sys.Fs,
     std.sys.Clock,
 } {
-    let queued = match target {
-        .None => match try spaceman.store.apply_config_edit_at(
-            paths.config,
-            .SetUpdateChannel { channel: .None },
-        ) {
-            .Ok(edited) => {
-                apply_edited_config_to_host(state, paths, edited)
-                if clear_beta_channel_override(paths.updates_dir) is .Err(message) {
-                    state.with_mutex { mut s =>
-                        s.settings.ui_error = .Some(message.clone())
-                    }
-                }
-                push_host_action(state, .Ui { action: .CheckForUpdates })
-                true
-            }
-            .Err(failure) => {
-                let message = failure.to_str()
+    let queued = match try spaceman.store.apply_beta_update_channel_at(
+        paths.config,
+        paths.updates_dir,
+        target,
+        running_version,
+        { candidate => release.is_version(candidate) },
+    ) {
+        .Ok(outcome) => {
+            let spaceman.store.BetaChannelEdit { edited, marker_error } = move outcome
+            apply_edited_config_to_host(state, paths, edited)
+            if marker_error is .Some(message) {
                 state.with_mutex { mut s =>
                     s.settings.ui_error = .Some(message.clone())
                 }
-                false
             }
+            push_host_action(state, .Ui { action: .CheckForUpdates })
+            true
         }
-        .Some(config_channel) => {
-            let previous_override = read_beta_channel_override(paths.updates_dir, running_version)
-            match write_beta_channel_override(paths.updates_dir, config_channel, running_version) {
-                .Err(message) => {
-                    state.with_mutex { mut s =>
-                        s.settings.ui_error = .Some(message.clone())
-                    }
-                    false
-                }
-                .Ok(()) => match try spaceman.store.apply_config_edit_at(
-                    paths.config,
-                    .SetUpdateChannel { channel: .Some(config_channel) },
-                ) {
-                    .Ok(edited) => {
-                        apply_edited_config_to_host(state, paths, edited)
-                        push_host_action(state, .Ui { action: .CheckForUpdates })
-                        true
-                    }
-                    .Err(failure) => {
-                        match previous_override {
-                            .Some(previous) => {
-                                let _ = write_beta_channel_override(
-                                    paths.updates_dir,
-                                    previous,
-                                    running_version,
-                                )
-                            }
-                            .None => {
-                                let _ = clear_beta_channel_override(paths.updates_dir)
-                            }
-                        }
-                        let message = failure.to_str()
-                        state.with_mutex { mut s =>
-                            s.settings.ui_error = .Some(message.clone())
-                        }
-                        false
-                    }
-                }
+        .Err(failure) => {
+            let message = failure.to_str()
+            state.with_mutex { mut s =>
+                s.settings.ui_error = .Some(message.clone())
             }
+            false
         }
     }
     push_settings_update(state, paths, .IfChanged, .Force)

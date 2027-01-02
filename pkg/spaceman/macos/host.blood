@@ -768,10 +768,7 @@ priv fn is_stamped_release_channel(channel: str) -> bool {
     channel == "beta" || channel == "stable" || channel == "dev"
 }
 
-/// Returns the non-empty `CFBundleShortVersionString` when `SpacemanReleaseChannel` is `"beta"`,
-/// `"stable"`, or `"dev"`. Callers validate the returned version with `release.is_version`, the
-/// single Release v1 version contract (also enforced at build time by `spaceman-dev check-version`).
-pub fn stamped_bundle_version() -> Option<str> needs { Host } {
+priv fn read_stamped_bundle_release() -> Option<(str, str)> needs { Host } {
     let channel = match try Host.bundle_info_string("SpacemanReleaseChannel") {
         .Ok(.Some(value)) => value
         .Ok(.None) | .Err(_) => return .None
@@ -780,8 +777,27 @@ pub fn stamped_bundle_version() -> Option<str> needs { Host } {
         return .None
     }
     match try Host.bundle_info_string("CFBundleShortVersionString") {
-        .Ok(.Some(value)) if !value.is_empty() => .Some(value)
+        .Ok(.Some(value)) if !value.is_empty() => .Some((move channel, move value))
         .Ok(_) | .Err(_) => .None
+    }
+}
+
+/// Returns the non-empty `CFBundleShortVersionString` when `SpacemanReleaseChannel` is `"beta"`,
+/// `"stable"`, or `"dev"`. Callers validate the returned version with `release.is_version`, the
+/// single Release v1 version contract (also enforced at build time by `spaceman-dev check-version`).
+pub fn stamped_bundle_version() -> Option<str> needs { Host } {
+    match read_stamped_bundle_release() {
+        .Some((_, version)) => .Some(version)
+        .None => .None
+    }
+}
+
+/// Returns the non-empty `CFBundleShortVersionString` only when `SpacemanReleaseChannel` is
+/// `"beta"`. Callers validate the returned version with `release.is_version`.
+pub fn stamped_beta_bundle_version() -> Option<str> needs { Host } {
+    match read_stamped_bundle_release() {
+        .Some((channel, version)) if channel == "beta" => .Some(version)
+        .Some(_) | .None => .None
     }
 }
 

@@ -88,6 +88,7 @@ pub fn dispatch_at(
     rest: [str],
     config_path: Option<str>,
     version: str,
+    beta_version: Option<str> = .None,
 ) -> Option<Outcome> needs { std.sys.Env, std.sys.Fs } {
     match command {
         "-h" | "--help" => return .Some(Outcome.ok(root_help(executable, version)))
@@ -104,7 +105,7 @@ pub fn dispatch_at(
                 )
             })
         }
-        "config" => return .Some(run_config(executable, rest, config_path))
+        "config" => return .Some(run_config(executable, rest, config_path, beta_version))
         "rules" => return .Some(run_rules(executable, rest, config_path))
         "workspaces" => return .Some(run_workspaces(executable, rest, config_path))
         _ => {}
@@ -312,6 +313,7 @@ priv fn prepare_invocation_with_version(
     executable: str,
     args: [std.bytes.Bytes],
     version: str,
+    beta_version: Option<str> = .None,
 ) -> PreparedInvocation needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if args.is_empty() {
         print_usage(executable)
@@ -349,7 +351,9 @@ priv fn prepare_invocation_with_version(
         rest.push(move decoded)
     }
 
-    if dispatch_at(executable, command, rest.view_of(), .None, version) is .Some(outcome) {
+    if dispatch_at(executable, command, rest.view_of(), .None, version, beta_version)
+        is .Some(outcome)
+    {
         return .Handled { exit_code: emit_outcome(outcome) }
     }
 
@@ -394,6 +398,34 @@ priv fn resolve_cli_version(stamped: Option<str>) -> str {
         .Some(candidate) if release.is_version(candidate) => candidate.clone()
         _ => VERSION
     }
+}
+
+/// Returns the validated running beta version only for a `beta`-stamped `anomaly.spaceman` bundle
+/// (matching `Updater.classify` so dev and unbundled binaries never write an override marker).
+priv fn resolve_beta_cli_version(
+    bundle_id: Option<str>,
+    stamped_beta: Option<str>,
+) -> Option<str> {
+    let .Some(id) = bundle_id else { return .None }
+    if id != spaceman.store.RELEASE_BUNDLE_ID {
+        return .None
+    }
+    match stamped_beta {
+        .Some(candidate) if release.is_version(candidate) => .Some(candidate.clone())
+        _ => .None
+    }
+}
+
+priv fn is_config_write_invocation(args: [std.bytes.Bytes]) -> bool {
+    if args.len() < 2 {
+        return false
+    }
+    let .Ok(first) = try args[0].to_str() else { return false }
+    if first != "config" {
+        return false
+    }
+    let .Ok(second) = try args[1].to_str() else { return false }
+    second == "set" || second == "reset"
 }
 
 priv fn is_version_or_root_help_invocation(args: [std.bytes.Bytes]) -> bool {
@@ -492,6 +524,7 @@ priv fn run_live_macos_with_version(
     executable: str,
     args: [std.bytes.Bytes],
     version: str,
+    beta_version: Option<str>,
 ) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -503,7 +536,8 @@ priv fn run_live_macos_with_version(
     spaceman.macos.Host,
     spaceman.macos.Platform,
 } {
-    let (command, rest) = match prepare_invocation_with_version(executable, args, version) {
+    let (command, rest) =
+        match prepare_invocation_with_version(executable, args, version, beta_version) {
         .Handled { exit_code } => return exit_code
         .Command { command, rest } => (move command, move rest)
     }
@@ -558,32 +592,44 @@ pub fn run_live_as(
         VERSION
     }
 
+    let beta_version: Option<str> = .None
     if !is_stateless_cli_invocation(args) {
-        let is_dev_bundle = match try spaceman.macos.Host.bundle_id() {
-            .Ok(id) => id == spaceman.store.DEV_BUNDLE_ID
+        let bundle_id: Option<str> = match try spaceman.macos.Host.bundle_id() {
+            .Ok(id) => .Some(id)
             .Err(error) => match error.kind {
-                .NotFound | .Unsupported => false
+                .NotFound | .Unsupported => .None
                 _ => {
                     std.sys.Stdio.eprintln("failed to read bundle identifier: ${error.to_str()}")
                     return 2u8
                 }
             }
         }
+        let is_dev_bundle = match bundle_id {
+            .Some(id) => id == spaceman.store.DEV_BUNDLE_ID
+            .None => false
+        }
         if is_dev_bundle {
             match prepare_dev_cli_env_patch() {
                 .Err(exit_code) => return exit_code
                 .Ok(.Some(patch)) => {
                     let code = provide { std.sys.Env.Overlay(move patch) } {
-                        run_live_macos_with_version(executable, args, version)
+                        run_live_macos_with_version(executable, args, version, .None)
                     }
                     return code
                 }
                 .Ok(.None) => {}
             }
+        } else if is_config_write_invocation(args)
+            && bundle_id == .Some(spaceman.store.RELEASE_BUNDLE_ID)
+        {
+            beta_version = resolve_beta_cli_version(
+                bundle_id,
+                spaceman.macos.stamped_beta_bundle_version(),
+            )
         }
     }
 
-    run_live_macos_with_version(executable, args, version)
+    run_live_macos_with_version(executable, args, version, beta_version)
 }
 
 /// Process entry point for the `spaceman` CLI binary.

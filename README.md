@@ -163,9 +163,10 @@ Previously deferred features now shipped (none remain deferred):
 - **In-app update-channel switching:** available in Settings > General; `config.toml` and the CLI
   stay strictly `stable` | `dev` for backward compatibility, and `beta`-stamped builds stay on
   `beta` unless a version-matched mode-`0600` `updates/beta-channel-override` marker matches an
-  explicit `update_channel` (written when switching in Settings, cleared on cross-channel apply),
-  so leftover Rust channel settings are ignored; cross-channel switches require explicit
-  confirmation.
+  explicit `update_channel` (updated when switching in Settings or via `spaceman config set` /
+  `reset update_channel` on a `beta`-stamped `anomaly.spaceman` bundle editing the active
+  Application Support `config.toml`, and cleared on cross-channel apply), so leftover Rust channel
+  settings are ignored; cross-channel switches require explicit confirmation.
 - **Four-step Setup Tour / onboarding wizard:** `pkg/spaceman/onboarding.blood` +
   `pkg/spaceman/onboarding/`, `pkg/spaceman/macos/mac/onboarding.m`, and
   `pkg/spaceman/macos/mac/onboarding_stage.m` (`SM_WIRE_ONBOARDING = 17`,

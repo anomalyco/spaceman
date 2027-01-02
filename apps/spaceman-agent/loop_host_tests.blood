@@ -4,7 +4,7 @@
 /// `run_probe_loop`, and `InputPort.Live`.
 namespace spaceman_agent
 
-priv struct HostTestSpyState {
+pub struct HostTestSpyState {
     priv status_calls: u64
     priv fail_status: bool
     priv last_status: Option<spaceman.macos.StatusItem.Snapshot>
@@ -47,7 +47,7 @@ priv fn release_host_test_spy_state(move state: std.sync.Shared<std.sync.Mutex<H
     std.sync.Shared.release_mutex(move state)
 }
 
-priv layer Host.TestSpy(
+pub layer Host.TestSpy(
     move state: std.sync.Shared<std.sync.Mutex<HostTestSpyState>>,
 ): spaceman.macos.Host {
     defer release_host_test_spy_state(move state)
@@ -279,7 +279,7 @@ priv layer Host.TestSpy(
 }
 
 @derive(Copy)
-priv struct HostPlatformSpyState {
+pub struct HostPlatformSpyState {
     priv wake_calls: u64
     priv cancel_menu_calls: u64
     priv login_status: spaceman.runtime.LoginItemStatus
@@ -307,7 +307,7 @@ priv fn release_host_platform_spy_state(
     std.sync.Shared.release_mutex(move state)
 }
 
-priv layer Platform.HostTestSpy(
+pub layer Platform.HostTestSpy(
     move state: std.sync.Shared<std.sync.Mutex<HostPlatformSpyState>>,
 ): spaceman.macos.Platform {
     defer release_host_platform_spy_state(move state)
@@ -2970,6 +2970,305 @@ test "loop_host_live_space_signal_keeps_gesture_distinct_and_changed_wins" {
                     assert spaceman.runtime.LoopHost.take_space_signal() == .None
                 }
             }
+        }
+    }
+}
+
+test "worker_config_read_retries_after_transient_read_error" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-lh-worker-retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        assert test_write_text(paths.config, "version = 1\n[settings]\nhud = false\n")
+        let .Some(actual_stamp) = file_stamp_option(settings_file_stamp(paths.config)) else {
+            assert false
+            return
+        }
+        let prior_mtime = std.time.Timestamp { ns: actual_stamp.modified.ns - 1_000_000_000i64 }
+        let prior_stamp = SettingsFileStamp {
+            file_id: actual_stamp.file_id
+            modified: prior_mtime
+            size: actual_stamp.size
+        }
+
+        // 1. Direct `commit_worker_config_read` check (also runs under root / `CAP_DAC_OVERRIDE`).
+        let synth_log = std.path.join(tmp.path(), "synth.log")
+        let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+            host_platform_spy_state_new(),
+        )
+        provide { Platform.HostTestSpy(move platform_spy) } {
+            let cursor = WorkerConfigCursor {
+                last_mtime: .Some(prior_mtime)
+                last_file_stamp: .Some(prior_stamp)
+            }
+            let read_err = spaceman.store.Error { kind: .Read, message: "permission denied" }
+            assert commit_worker_config_read(
+                mut cursor,
+                .Some(actual_stamp),
+                .Err(read_err.clone()),
+                synth_log,
+            ).is_none()
+            assert commit_worker_config_read(
+                mut cursor,
+                .Some(actual_stamp),
+                .Err(read_err.clone()),
+                synth_log,
+            ).is_none()
+            assert cursor.last_file_stamp == .Some(prior_stamp)
+            assert cursor.last_mtime == .Some(prior_mtime)
+            assert cursor.read_failure_logged
+            assert count_lines_containing(
+                test_read_text(synth_log) ?? "",
+                "kept the previous config:",
+            ) == 1u64
+
+            // `.Invalid` advances the stamp and resets `read_failure_logged`.
+            let invalid_stamp = SettingsFileStamp {
+                file_id: actual_stamp.file_id
+                modified: actual_stamp.modified
+                size: actual_stamp.size + 1u64
+            }
+            let invalid_err = spaceman.store.Error { kind: .Invalid, message: "bad toml" }
+            assert commit_worker_config_read(
+                mut cursor,
+                .Some(invalid_stamp),
+                .Err(invalid_err),
+                synth_log,
+            ).is_none()
+            assert cursor.last_file_stamp == .Some(invalid_stamp)
+            assert cursor.last_mtime == .Some(actual_stamp.modified)
+            assert !cursor.read_failure_logged
+            assert count_lines_containing(
+                test_read_text(synth_log) ?? "",
+                "kept the previous config:",
+            ) == 2u64
+
+            // A later `.Read` streak logs once again and keeps `invalid_stamp`, then `.Ok`
+            // commits `actual_stamp` and clears `read_failure_logged`.
+            assert commit_worker_config_read(
+                mut cursor,
+                .Some(actual_stamp),
+                .Err(read_err),
+                synth_log,
+            ).is_none()
+            assert cursor.last_file_stamp == .Some(invalid_stamp)
+            assert cursor.read_failure_logged
+            assert count_lines_containing(
+                test_read_text(synth_log) ?? "",
+                "kept the previous config:",
+            ) == 3u64
+
+            let loaded = spaceman.store.load_config_at(paths.config)?
+            let committed = commit_worker_config_read(
+                mut cursor,
+                .Some(actual_stamp),
+                .Ok(move loaded),
+                synth_log,
+            )
+            assert committed is .Some(reloaded) && !reloaded.hud()
+            assert cursor.last_file_stamp == .Some(actual_stamp)
+            assert cursor.last_mtime == .Some(actual_stamp.modified)
+            assert !cursor.read_failure_logged
+        }
+
+        // 2. Live `run_worker_loop` over a real `0000 -> 0600` transition with identical
+        // `(file_id, modified, size)` stamp (guarded against root / `CAP_DAC_OVERRIDE`).
+        let fd = std.sys.Fs.open(paths.config, .Read)?
+        defer settings_test_restore_mode_and_close(move fd)
+        std.sys.set_file_mode(fd, 0o000u32)?
+        if (try load_config_or_default_at(paths.config)) is .Err(first_err) {
+            assert first_err.kind is .Read
+            let (writer, runner) = StateWriter.new("")
+            let init = WorkerInit {
+                paths: paths.clone()
+                scope: .Both
+                parked: std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+                config: spaceman.config.Config.default()
+                config_stamp: .Some(prior_mtime)
+                config_file_stamp: .Some(prior_stamp)
+                workspace_state: .None
+                window_memory: spaceman.WindowMemory.default()
+                initial_outputs: .None
+                build_version: VERSION
+                pid: 1234u32
+            }
+            let cmd_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerCommand>()
+            let cmd_tx = cmd_rx.sink()
+            let res_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerResult>()
+            let res_tx = res_rx.sink()
+            let toast_rx = std.sync.Channel.unbounded<spaceman.runtime.UiHudEvent.Toast>()
+            let toast_tx = toast_rx.sink()
+            let ready = std.sync.Shared.new_atomic<bool>(false)
+            let done = std.sync.Shared.new_atomic<bool>(false)
+            let handoff = WorkerHandles.into_handoff(WorkerHandles {
+                init: move init
+                writer: move writer
+                commands: move cmd_rx
+                results: move res_tx
+                toasts: move toast_tx
+                ready: move ready
+                done: move done
+            })
+            let worker_platform = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+                host_platform_spy_state_new(),
+            )
+            let log_path = paths.agent_log.clone()
+            provide {
+                Platform.HostTestSpy(move worker_platform),
+                Log.AgentFile(move log_path),
+            } {
+                scope {
+                    let writer_task = fork { run_state_writer(runner) }
+                    let worker_task = fork { run_worker(handoff) }
+                    let timeout_ns = 5_000u64 * AGENT_NANOS_PER_MILLI
+
+                    assert cmd_tx.send(.State { outputs: .None }).is_ok()
+                    let got_first = res_rx.recv_timeout(timeout_ns) is .Ok(.State)
+                    let got_second = if got_first {
+                        assert cmd_tx.send(.State { outputs: .None }).is_ok()
+                        res_rx.recv_timeout(timeout_ns) is .Ok(.State)
+                    } else {
+                        false
+                    }
+                    let while_unreadable = test_read_text(paths.agent_log) ?? ""
+
+                    let restored_mode = (try std.sys.set_file_mode(fd, 0o600u32)).is_ok()
+                    let same_stamp = file_stamp_option(settings_file_stamp(paths.config))
+                        == .Some(actual_stamp)
+                    let got_third = if got_second && restored_mode {
+                        assert cmd_tx.send(.State { outputs: .None }).is_ok()
+                        res_rx.recv_timeout(timeout_ns) is .Ok(.State)
+                    } else {
+                        false
+                    }
+                    let after_restore = test_read_text(paths.agent_log) ?? ""
+
+                    match cmd_tx.send(.Stop) { .Ok(()) | .Err(_) => {} }
+                    cmd_tx.close()
+                    std.tasks.Task.join_ok(move worker_task)
+                    std.tasks.Task.join_ok(move writer_task)
+
+                    assert got_first
+                    assert got_second
+                    assert count_lines_containing(while_unreadable, "kept the previous config:")
+                        == 1u64
+                    assert count_lines_containing(while_unreadable, "reloaded config") == 0u64
+                    assert restored_mode
+                    assert same_stamp
+                    assert got_third
+                    assert count_lines_containing(after_restore, "reloaded config") == 1u64
+                }
+            }
+            std.sync.Sink.release(move cmd_tx)
+            std.sync.Channel.release(move res_rx)
+            std.sync.Channel.release(move toast_rx)
+            WorkerHandles.release_handoff(move handoff)
+            StateWriter.release_runner(move runner)
+        }
+    }
+}
+
+test "load_startup_state_clears_config_stamp_on_transient_read_error" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-lh-startup-cfg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        assert test_write_text(paths.config, "version = 1\n[settings]\nhud = false\n")
+        let .Some(actual_stamp) = file_stamp_option(settings_file_stamp(paths.config)) else {
+            assert false
+            return
+        }
+
+        // 1. Direct helper check (also runs under root / `CAP_DAC_OVERRIDE`).
+        assert startup_config_file_stamp(
+            .Some(actual_stamp),
+            .Err(spaceman.store.Error { kind: .Read, message: "permission denied" }),
+        ).is_none()
+        assert startup_config_file_stamp(
+            .Some(actual_stamp),
+            .Err(spaceman.store.Error { kind: .Invalid, message: "bad toml" }),
+        ) == .Some(actual_stamp)
+        assert startup_config_file_stamp(
+            .Some(actual_stamp),
+            .Ok(spaceman.config.Config.default()),
+        ) == .Some(actual_stamp)
+
+        let host_spy = std.sync.Shared.new_mutex<HostTestSpyState>(host_test_spy_state_new())
+        let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+            host_platform_spy_state_new(),
+        )
+        let log_path = paths.agent_log.clone()
+        provide {
+            Host.TestSpy(move host_spy),
+            Platform.HostTestSpy(move platform_spy),
+            Log.AgentFile(move log_path),
+        } {
+            // 2. Valid config records its observed file stamp.
+            let .Some(ok_state) = load_startup_state(paths, .Both) else {
+                assert false
+                return
+            }
+            assert !ok_state.config.hud()
+            assert ok_state.config_file_stamp == .Some(actual_stamp)
+            assert ok_state.config_stamp == .Some(actual_stamp.modified)
+
+            // 3. Unreadable config (`0000`) falls back to defaults with `.None` stamps so a later
+            // worker/probe pass retries once readability recovers at the same stamp.
+            {
+                let fd = std.sys.Fs.open(paths.config, .Read)?
+                defer settings_test_restore_mode_and_close(move fd)
+                std.sys.set_file_mode(fd, 0o000u32)?
+                if (try load_config_or_default_at(paths.config)) is .Err(read_err) {
+                    assert read_err.kind is .Read
+                    let .Some(unreadable_state) = load_startup_state(paths, .Both) else {
+                        assert false
+                        return
+                    }
+                    assert unreadable_state.config.hud()
+                    assert unreadable_state.config_file_stamp.is_none()
+                    assert unreadable_state.config_stamp.is_none()
+
+                    std.sys.set_file_mode(fd, 0o600u32)?
+                    assert file_stamp_option(settings_file_stamp(paths.config))
+                        == .Some(actual_stamp)
+                    let (results, _, _) = run_test_worker_once(
+                        paths,
+                        unreadable_state.config_stamp,
+                        [.State { outputs: .None }, .Stop],
+                    )
+                    assert results.len() == 1u64
+                    assert count_lines_containing(
+                        test_read_text(paths.agent_log) ?? "",
+                        "reloaded config",
+                    ) == 1u64
+                }
+            }
+
+            // 4. Invalid TOML falls back to defaults while keeping its stamp to avoid re-parsing.
+            assert test_write_text(paths.config, "not valid toml [[[\n")
+            let .Some(bad_stamp) = file_stamp_option(settings_file_stamp(paths.config)) else {
+                assert false
+                return
+            }
+            let .Some(bad_state) = load_startup_state(paths, .Both) else {
+                assert false
+                return
+            }
+            assert bad_state.config.hud()
+            assert bad_state.config_file_stamp == .Some(bad_stamp)
+            assert bad_state.config_stamp == .Some(bad_stamp.modified)
         }
     }
 }

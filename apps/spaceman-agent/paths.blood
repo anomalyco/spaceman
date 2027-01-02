@@ -218,7 +218,7 @@ pub fn AgentPaths.resolve(
         journal_rotated: std.path.join(support_dir, spaceman.ROTATED_JOURNAL_FILE)
         agent_log: std.path.join(support_dir, spaceman.store.AGENT_LOG_FILE)
         control_socket: std.path.join(support_dir, spaceman.control.SOCKET_FILE)
-        updates_dir: std.path.join(support_dir, "updates")
+        updates_dir: std.path.join(support_dir, spaceman.store.UPDATES_DIR_NAME)
         support_dir: move support_dir
         support_overridden
         config: move config

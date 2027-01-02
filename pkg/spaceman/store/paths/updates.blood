@@ -1,0 +1,299 @@
+/// Shared `updates/` directory guard and version-matched `updates/beta-channel-override` marker
+/// persistence used by both `spaceman-agent` and `spaceman-cli`.
+///
+/// `spaceman.store` intentionally stays free of the `release` package dependency so its declared
+/// capabilities stay `[.Fs, .Env, .Clock]`; callers pass `release.is_version` as `is_valid_version`
+/// to enforce the single Release v1 version contract.
+namespace spaceman.store
+
+/// Subdirectory under Application Support holding updater state and markers.
+pub const UPDATES_DIR_NAME: str = "updates"
+
+/// Mode-`0600` marker recording an explicit switch off a `.Beta`-stamped build to `stable` or `dev`.
+pub const BETA_CHANNEL_OVERRIDE_FILE: str = "beta-channel-override"
+
+priv const MAX_BETA_CHANNEL_OVERRIDE_BYTES: u64 = 256u64
+
+priv fn is_safe_updates_abs_path(path: str) -> bool {
+    // Reject trailing `/`, `/.`, and `/..` so `lstat` and `O_NOFOLLOW` never dereference a
+    // symlinked `updates` directory.
+    !path.is_empty()
+        && path.starts_with("/")
+        && !path.ends_with("/")
+        && !path.ends_with("/.")
+        && !path.ends_with("/..")
+        && !path.contains("\0")
+}
+
+/// Ensures `directory` exists as a real (non-symlink) directory with mode `0700`.
+pub fn ensure_updates_dir_at(directory: str) needs { std.sys.Fs } fails { Error } {
+    if !is_safe_updates_abs_path(directory) {
+        fail Error { kind: .Invalid, message: "updates directory must be an absolute path" }
+    }
+    match try std.sys.Fs.lstat(directory) {
+        .Ok(dir_stat) => {
+            if !(dir_stat.kind is .Dir) {
+                fail Error { kind: .Invalid, message: "updates path is not a directory" }
+            }
+        }
+        .Err(error) => {
+            if !(error.kind is .NotFound) {
+                fail Error {
+                    kind: .Read
+                    message: "could not inspect updates directory: ${format_os_error(error)}"
+                }
+            }
+            match try std.sys.Fs.create_dir_mode(directory, OWNER_ONLY_DIR_MODE) {
+                .Ok(()) => {}
+                .Err(create_error) => {
+                    if !(create_error.kind is .Exists) {
+                        fail Error {
+                            kind: .Write
+                            message: "could not create updates directory: ${format_os_error(create_error)}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let opened = try std.sys.Fs.open(directory, .ReadNonBlockNoFollow)
+    let fd = match move opened {
+        .Ok(handle) => handle
+        .Err(error) => fail Error {
+            kind: .Read
+            message: "could not open updates directory: ${format_os_error(error)}"
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fd_stat = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(meta) => meta
+        .Err(error) => fail Error {
+            kind: .Read
+            message: "could not stat updates directory: ${format_os_error(error)}"
+        }
+    }
+    if !(fd_stat.kind is .Dir) {
+        fail Error { kind: .Invalid, message: "updates path is not a directory" }
+    }
+    match try std.sys.set_file_mode(fd, OWNER_ONLY_DIR_MODE) {
+        .Ok(()) => {}
+        .Err(error) => fail Error {
+            kind: .Write
+            message: "could not set updates directory mode: ${format_os_error(error)}"
+        }
+    }
+}
+
+/// Parses an `updates/beta-channel-override` payload (`<stable|dev>\t<beta_version>\n`), returning
+/// the override channel only when `running_version` passes `is_valid_version` and matches exactly.
+priv fn parse_beta_channel_override(
+    text: str,
+    running_version: str,
+    is_valid_version: str -> bool,
+) -> Option<spaceman.UpdateChannel> {
+    if text.is_empty() || text.len() > MAX_BETA_CHANNEL_OVERRIDE_BYTES || !text.ends_with("\n") {
+        return .None
+    }
+    if has_whitespace_or_control(running_version) || !is_valid_version(running_version) {
+        return .None
+    }
+    let body = text[0u64..text.len() - 1u64].clone()
+    let parts = body.split("\t")
+    if parts.len() != 2u64 {
+        return .None
+    }
+    let raw_channel = parts[0u64]
+    let raw_version = parts[1u64]
+    if has_whitespace_or_control(raw_channel) || has_whitespace_or_control(raw_version) {
+        return .None
+    }
+    let .Some(channel) = spaceman.UpdateChannel.parse(raw_channel) else {
+        return .None
+    }
+    if raw_version != running_version {
+        return .None
+    }
+    .Some(channel)
+}
+
+/// Reads `updates/beta-channel-override` (bounded to 256 bytes, non-symlink regular file inside a
+/// non-symlink `updates_dir`) and returns the recorded `.Stable` or `.Dev` channel only when it
+/// matches `running_version`. Missing, unreadable, symlinked, oversized, or malformed markers fail
+/// closed to `.None`.
+pub fn read_beta_channel_override_at(
+    updates_dir: str,
+    running_version: str,
+    is_valid_version: str -> bool,
+) -> Option<spaceman.UpdateChannel> needs { std.sys.Fs } {
+    if !is_safe_updates_abs_path(updates_dir) {
+        return .None
+    }
+    match try std.sys.Fs.lstat(updates_dir) {
+        .Ok(meta) if meta.kind is .Dir => {}
+        .Ok(_) | .Err(_) => return .None
+    }
+    let path = std.path.join(updates_dir, BETA_CHANNEL_OVERRIDE_FILE)
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(
+        path,
+        MAX_BETA_CHANNEL_OVERRIDE_BYTES,
+    ) else {
+        return .None
+    }
+    let .Ok(text) = try bytes.to_str() else {
+        return .None
+    }
+    parse_beta_channel_override(text, running_version, is_valid_version)
+}
+
+/// Atomically writes `updates/beta-channel-override` (mode `0600`) recording an explicit switch
+/// from a `.Beta`-stamped `running_version` to `.Stable` or `.Dev`, creating `updates_dir` with
+/// mode `0700` if needed.
+pub fn write_beta_channel_override_at(
+    updates_dir: str,
+    channel: spaceman.UpdateChannel,
+    running_version: str,
+    is_valid_version: str -> bool,
+) needs { std.sys.Fs } fails { Error } {
+    if has_whitespace_or_control(running_version) || !is_valid_version(running_version) {
+        fail Error { kind: .Invalid, message: "invalid beta build version for channel override" }
+    }
+    let label = channel.to_str()
+    let encoded = "$label\t$running_version\n"
+    if encoded.len() > MAX_BETA_CHANNEL_OVERRIDE_BYTES {
+        fail Error { kind: .Invalid, message: "beta-channel-override exceeds maximum size" }
+    }
+    ensure_updates_dir_at(updates_dir)?
+    let path = std.path.join(updates_dir, BETA_CHANNEL_OVERRIDE_FILE)
+    match try write_atomic_owner_only(path, std.bytes.of_str(encoded)) {
+        .Ok(()) => {}
+        .Err(error) => fail Error {
+            kind: .Write
+            message: "could not write beta-channel-override: ${format_os_error(error)}"
+        }
+    }
+}
+
+/// Removes `updates/beta-channel-override` if present, refusing a symlinked or non-directory
+/// `updates_dir`. Returns `true` when a marker was removed and `false` when it did not exist.
+pub fn clear_beta_channel_override_at(
+    updates_dir: str,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if !is_safe_updates_abs_path(updates_dir) {
+        fail Error { kind: .Invalid, message: "invalid beta-channel-override path" }
+    }
+    match try std.sys.Fs.lstat(updates_dir) {
+        .Ok(meta) => {
+            if !(meta.kind is .Dir) {
+                fail Error { kind: .Invalid, message: "updates path is not a directory" }
+            }
+        }
+        .Err(error) => {
+            if error.kind is .NotFound {
+                return false
+            }
+            fail Error {
+                kind: .Write
+                message: "could not remove beta-channel-override: ${format_os_error(error)}"
+            }
+        }
+    }
+    let path = std.path.join(updates_dir, BETA_CHANNEL_OVERRIDE_FILE)
+    match try std.sys.Fs.remove(path) {
+        .Ok(()) => true
+        .Err(error) => if error.kind is .NotFound {
+            false
+        } else {
+            fail Error {
+                kind: .Write
+                message: "could not remove beta-channel-override: ${format_os_error(error)}"
+            }
+        }
+    }
+}
+
+/// Outcome of [`apply_beta_update_channel_at`]. When `target` is `.None` and `config.toml` cleared
+/// `update_channel` (so the build already resolves back to `beta`), a marker-removal failure is
+/// returned in `marker_error` instead of discarding the committed edit.
+pub struct BetaChannelEdit {
+    pub edited: spaceman.config.EditedConfig
+    pub marker_error: Option<str>
+}
+
+/// Updates `settings.update_channel` in `config_path` and `updates/beta-channel-override` in
+/// `updates_dir` under a single exclusive [`ConfigLock`] so Settings and `spaceman-cli` cannot
+/// interleave marker and config writes.
+///
+/// Reads, validates, and renders `config.toml` before touching the marker. When `target` is
+/// `.Some(channel)`, writes the marker before `config.toml` and restores or removes the marker on
+/// a best-effort basis if writing `config.toml` fails. When `target` is `.None`, commits
+/// `config.toml` first and records any marker-removal error in `BetaChannelEdit.marker_error`.
+pub fn apply_beta_update_channel_at(
+    config_path: str,
+    updates_dir: str,
+    target: Option<spaceman.UpdateChannel>,
+    running_version: str,
+    is_valid_version: str -> bool,
+) -> BetaChannelEdit needs { std.sys.Fs } fails { Error } {
+    let lock = acquire_store_config_lock(config_path)?
+    defer ConfigLock.release(move lock)
+
+    let (source, _, was_missing) = read_config_for_edit(config_path)?
+    let prepared = try {
+        spaceman.config.apply_edit(source, .SetUpdateChannel { channel: target })?
+    } catch {
+        error => fail Error { kind: .Invalid, message: error.to_str() }
+    }
+    let prior: PriorConfigPresence = if was_missing { .Missing } else { .Present }
+    match target {
+        .None => {
+            let edited = finish_config_edit_write(config_path, move prepared, prior, .IfChanged)?
+            let marker_error: Option<str> = match try clear_beta_channel_override_at(updates_dir) {
+                .Ok(_) => .None
+                .Err(error) => .Some(error.to_str())
+            }
+            BetaChannelEdit { edited: move edited, marker_error }
+        }
+        .Some(channel) => {
+            let previous = read_beta_channel_override_at(
+                updates_dir,
+                running_version,
+                is_valid_version,
+            )
+            write_beta_channel_override_at(
+                updates_dir,
+                channel,
+                running_version,
+                is_valid_version,
+            )?
+            let edited = match try finish_config_edit_write(
+                config_path,
+                move prepared,
+                prior,
+                .IfChanged,
+            ) {
+                .Ok(saved) => saved
+                .Err(error) => {
+                    match previous {
+                        .Some(prior_channel) => {
+                            match try write_beta_channel_override_at(
+                                updates_dir,
+                                prior_channel,
+                                running_version,
+                                is_valid_version,
+                            ) {
+                                .Ok(()) | .Err(_) => {}
+                            }
+                        }
+                        .None => {
+                            match try clear_beta_channel_override_at(updates_dir) {
+                                .Ok(_) | .Err(_) => {}
+                            }
+                        }
+                    }
+                    fail error
+                }
+            }
+            BetaChannelEdit { edited: move edited, marker_error: .None }
+        }
+    }
+}

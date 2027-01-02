@@ -171,20 +171,19 @@ pub fn format_config_error(error: std.sys.IoError) -> str {
     format_os_error(error)
 }
 
-priv fn edit_config_locked(
-    path: str,
-    policy: ConfigWritePolicy,
-    transform: (str, spaceman.config.Config) -> std.Result<spaceman.config.EditedConfig, Error>,
-) -> spaceman.config.EditedConfig needs { std.sys.Fs } fails { Error } {
-    let lock = try {
+priv fn acquire_store_config_lock(path: str) -> ConfigLock needs { std.sys.Fs } fails { Error } {
+    try {
         ConfigLock.acquire(path)?
     } catch {
         error => fail Error { kind: .Lock, message: "failed to lock $path: ${format_config_error(error)}" }
     }
-    defer ConfigLock.release(move lock)
+}
 
+priv fn read_config_for_edit(
+    path: str,
+) -> (str, spaceman.config.Config, bool) needs { std.sys.Fs } fails { Error } {
     let maybe_source = read_config_source_at(path)?
-    let (source, parsed, was_missing) = match move maybe_source {
+    match move maybe_source {
         .Some(text) => {
             // Validate the existing file up front so invalid configs fail with the oracle's
             // `<path>: <error>` message rather than being edited or reported as a write refusal.
@@ -193,11 +192,20 @@ priv fn edit_config_locked(
         }
         .None => ("version = 1\n", spaceman.config.Config.default(), true)
     }
+}
 
-    let edited = match transform(source, parsed) {
-        .Ok(result) => result
-        .Err(error) => fail error
-    }
+@derive(Copy, Eq)
+priv enum PriorConfigPresence {
+    Present
+    Missing
+}
+
+priv fn finish_config_edit_write(
+    path: str,
+    move edited: spaceman.config.EditedConfig,
+    prior: PriorConfigPresence,
+    policy: ConfigWritePolicy,
+) -> spaceman.config.EditedConfig needs { std.sys.Fs } fails { Error } {
     if edited.changed || policy is .Always {
         let rendered_bytes = std.bytes.of_str(edited.source)
         try {
@@ -207,10 +215,27 @@ priv fn edit_config_locked(
         }
         return edited
     }
-    if was_missing {
+    if prior is .Missing {
         edited.revision = spaceman.config.MISSING_CONFIG_REVISION
     }
     edited
+}
+
+priv fn edit_config_locked(
+    path: str,
+    policy: ConfigWritePolicy,
+    transform: (str, spaceman.config.Config) -> std.Result<spaceman.config.EditedConfig, Error>,
+) -> spaceman.config.EditedConfig needs { std.sys.Fs } fails { Error } {
+    let lock = acquire_store_config_lock(path)?
+    defer ConfigLock.release(move lock)
+
+    let (source, parsed, was_missing) = read_config_for_edit(path)?
+    let edited = match transform(source, parsed) {
+        .Ok(result) => result
+        .Err(error) => fail error
+    }
+    let prior: PriorConfigPresence = if was_missing { .Missing } else { .Present }
+    finish_config_edit_write(path, move edited, prior, policy)?
 }
 
 priv fn apply_config_edit_with_policy(

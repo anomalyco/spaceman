@@ -40,6 +40,28 @@ priv fn resolve_guard_path(path: str) -> Option<str> needs { std.sys.Fs } {
     .Some(std.path.normalize(std.path.resolve_finish(walk)))
 }
 
+/// Whether `candidate` and `target` refer to the same `config.toml` destination, checking
+/// canonical on-disk paths first and falling back to symlink-expanding normalization (preserving
+/// dangling symlinks and not-yet-created trailing components). Fails closed to `false` on empty
+/// paths, symlink loops, or unresolvable relative paths.
+pub fn is_same_config_target(candidate: str, target: str) -> bool needs { std.sys.Fs } {
+    if candidate.is_empty() || target.is_empty() {
+        return false
+    }
+    if candidate == target {
+        return true
+    }
+    if (try std.sys.Fs.resolve(candidate)) is .Ok(resolved_candidate)
+        && (try std.sys.Fs.resolve(target)) is .Ok(resolved_target)
+    {
+        return resolved_candidate == resolved_target
+    }
+    match (resolve_guard_path(candidate), resolve_guard_path(target)) {
+        (.Some(left), .Some(right)) => left == right
+        _ => false
+    }
+}
+
 priv fn guard_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
     match try stat_follow(path) {
         .Ok(meta) => meta.file_id()
