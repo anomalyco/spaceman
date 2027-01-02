@@ -2,6 +2,13 @@
 /// siblings, cross-app quit handoffs, or stale frontmost apps left behind across a restart.
 namespace spaceman.runtime
 
+/// What `focus_requests_focus_fallback` does when no visible window remains on the workspace.
+@derive(Copy, Eq, Show)
+priv enum FallbackEmptyPolicy {
+    KeepFocus
+    FocusDesktop
+}
+
 /// #746: minimizing (Cmd+M) or hiding (Cmd+H) the previously focused window on a visible workspace
 /// can make macOS hand focus to a parked sibling of the same app on a hidden workspace; so can
 /// closing it (#876, #1065), which the window server proves by no longer listing it, or, while its
@@ -78,6 +85,8 @@ priv fn guard_set_aside_sibling_focus(
                 } else {
                     focus_tracker_clear_live_shown_focus(mut runtime.focus)
                 }
+                let empty_policy: FallbackEmptyPolicy =
+                    if closed { .FocusDesktop } else { .KeepFocus }
                 focus_requests_focus_fallback(
                     mut runtime,
                     previous_workspace,
@@ -85,6 +94,7 @@ priv fn guard_set_aside_sibling_focus(
                     .Some(previous),
                     .None,
                     departed,
+                    empty_policy,
                     outputs,
                     server_snapshot,
                 )
@@ -122,6 +132,7 @@ priv fn guard_set_aside_sibling_focus(
                     .Some(previous),
                     .Some(previous.app),
                     departed,
+                    .FocusDesktop,
                     outputs,
                     server_snapshot,
                 )
@@ -192,6 +203,7 @@ priv fn focus_requests_guard_exited_departure(
             guard_window,
             .Some(guard_app),
             departed,
+            .FocusDesktop,
             outputs,
             server_snapshot,
         )
@@ -415,6 +427,8 @@ priv fn focus_requests_fallback_eligible(
 
 /// Focuses the next visible, live, non-set-aside window on `workspace` (preferring MRU order),
 /// skipping `excluded_window`, every window of `excluded_app`, and apps already confirmed exited.
+/// When none remains and `empty_policy` is `.FocusDesktop`, hands the keyboard from a parked
+/// `focused` window to Finder's desktop (#1098).
 priv fn focus_requests_focus_fallback(
     mut runtime: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
@@ -422,6 +436,7 @@ priv fn focus_requests_focus_fallback(
     excluded_window: Option<spaceman.PhysicalWindowId>,
     excluded_app: Option<spaceman.AppInstanceId>,
     departed: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>,
+    empty_policy: FallbackEmptyPolicy,
     outputs: DisplayOutputs,
     server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
 ) needs { Backend } {
@@ -461,7 +476,22 @@ priv fn focus_requests_focus_fallback(
             }
         }
     }
-    if fallback is .Some(target) {
+    let chosen: Option<spaceman.PhysicalWindowId> = match fallback {
+        .Some(candidate) => .Some(candidate)
+        .None => if empty_policy is .FocusDesktop {
+            focus_requests_foreign_pin_fallback(
+                mut runtime,
+                workspace,
+                excluded_window,
+                excluded_app,
+                outputs,
+                server_snapshot,
+            )
+        } else {
+            .None
+        }
+    }
+    if chosen is .Some(target) {
         let left: Vec<Option<spaceman.PhysicalWindowId>> = [focused]
         if request_focus(mut runtime, target, left.view_of()) {
             let _ = note_requested_shown_focus(mut runtime, target, workspace, outputs)
@@ -469,7 +499,104 @@ priv fn focus_requests_focus_fallback(
                 focus_tracker_set_guard_departed(mut runtime.focus, pair)
             }
         }
+    } else if empty_policy is .FocusDesktop && focused is .Some(holder) {
+        focus_requests_leave_focus_to_desktop(mut runtime, holder)
     }
+}
+
+/// Finds an eligible unparked, non-AX-blocked pinned float homed on another workspace that
+/// currently stands on `workspace` (preferring MRU order, then sorted window order), without
+/// changing `shown_focus_candidates` for repeat-switch cycling.
+priv fn focus_requests_foreign_pin_fallback(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    excluded_window: Option<spaceman.PhysicalWindowId>,
+    excluded_app: Option<spaceman.AppInstanceId>,
+    outputs: DisplayOutputs,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> Option<spaceman.PhysicalWindowId> needs { Backend } {
+    let foreign: Vec<spaceman.PhysicalWindowId> = []
+    for (window, owner) in runtime.workspaces.floating_entries() {
+        if owner != workspace
+            && runtime.workspaces.is_pinned(window)
+            && !park_table_contains(runtime.parked, window)
+            && !Backend.is_app_accessibility_blocked(window.app)
+        {
+            foreign.push(window)
+        }
+    }
+    if foreign.is_empty() {
+        return .None
+    }
+    foreign.sort()
+    let ordered: Vec<spaceman.PhysicalWindowId> = []
+    for entry in runtime.focus.mru.entries() {
+        if foreign.contains(entry.window) && !ordered.contains(entry.window) {
+            ordered.push(entry.window)
+        }
+    }
+    for window in foreign {
+        if !ordered.contains(window) {
+            ordered.push(window)
+        }
+    }
+    let visible = visible_workspaces(runtime, outputs)
+    for candidate in ordered {
+        if !focus_requests_fallback_eligible(
+            runtime,
+            candidate,
+            excluded_window,
+            excluded_app,
+            server_snapshot,
+        ) {
+            continue
+        }
+        if visible_workspace_under(mut runtime, candidate, visible.view_of()) is .Some(shown)
+            && shown.workspace == workspace
+        {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Hands the keyboard from `holder`, parked on a hidden workspace, to Finder's desktop (#1098).
+/// Skipped when `holder` is not parked, Finder is not known to run, or Finder owns any window
+/// Spaceman tracks (parked, tiled, floating, pinned, or in the Scratchpad), which could come
+/// forward or pull in its macOS desktop instead.
+priv fn focus_requests_leave_focus_to_desktop(
+    mut runtime: WorkspaceRuntime,
+    holder: spaceman.PhysicalWindowId,
+) needs { Backend } {
+    if !park_table_contains(runtime.parked, holder) {
+        return
+    }
+    let .Some(finder) = Backend.desktop_application() else {
+        return
+    }
+    if focus_requests_app_owns_tracked_window(runtime, finder) {
+        return
+    }
+    if Backend.focus_desktop(holder) {
+        // Prevent an earlier close-button click from being attributed to another display by
+        // `settle_empty_desktop_click` if the pointer moved before the next cycle.
+        focus_tracker_note_focus_at(mut runtime.focus, Backend.now())
+        Backend.log("focus follow: no window left to focus; gave the keyboard to the desktop")
+    }
+}
+
+priv fn focus_requests_app_owns_tracked_window(
+    runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+) -> bool {
+    if (park_table_keys(runtime.parked).any { window => window.app == app }) {
+        return true
+    }
+    if runtime.workspaces.app_owns_windows(app) {
+        return true
+    }
+    let scratchpad = runtime.workspaces.scratchpad()
+    scratchpad.entries().any { entry => entry.window.app == app }
 }
 
 /// Disarms a resumed-restart `PendingWindow` upgrade window once `RESUMED_GUARD_PENDING_MS` passes

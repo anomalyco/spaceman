@@ -270,6 +270,31 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   backoff; only `.Changed` calls `agent_clear_focus_cues` (Mission Control still clears cues on its
   own path), so held three- or four-finger swipes no longer blink the focus border or inactive
   display dimming.
+- **Upstream `c5340e52` (`#1101`, fixing `#1098`):** adds `desktop_application` and `focus_desktop`
+  across `Backend`, `Platform`, and `focus.m` (`spaceman_mac_desktop_app`,
+  `spaceman_mac_focus_desktop`), plus `FallbackEmptyPolicy` on `focus_requests_focus_fallback`. When
+  closing the last visible window on a workspace (same-app close, cross-app quit, or delayed
+  window report after a `focused = .None` exit cycle) leaves no fallback window and focus landed on
+  a parked window, Spaceman hands the keyboard to Finder's desktop (`AXFrontmost = true` and
+  `activateWithOptions:0`, with no window opened or raised) so typing does not reach the hidden
+  window. Blood tightenings over `#1101`: reuses Blood's existing non-empty-snapshot cross-app quit
+  and `DepartureGuard` exit guards (omitting `#1101`'s `note_closed_focus` / `input_since_or` check,
+  so Blood still guards when `recent_input` is `.None` and holds a lingering exited app's delayed
+  handoff even if input arrived before the parked window was reported); prefers an eligible
+  foreign-homed pinned float visibly standing on the emptied workspace before focusing Finder;
+  records `focus_tracker_note_focus_at` on handoff so a prior close-button click is not attributed
+  to another display; skips early when `desktop_application()` is `.None` or `finder_pid ==
+  holder.pid`; also skips
+  when Finder owns a hidden Scratchpad window (in addition to parked, tiled, floating, and pinned
+  windows); fails closed on `AXWindows` errors and checks
+  `CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements)` (never
+  reading `kCGWindowName`) to block when Finder owns a visible-alpha layer-0 window at least
+  `100x100` pt on any Space (failing closed on non-finite/negative alpha or bounds, while ignoring
+  idle Finder helper surfaces such as `64x64` and menu-bar strips); and re-checks both
+  `spaceman_mac_focused_window == holder` (including `launched_at`) and
+  that Finder is still neither hidden nor terminated before activating. Remaining limits: skipped
+  when Finder is hidden, terminated, or has a window open; switching to an empty workspace,
+  `move-window`, and `Cmd+M`/`Cmd+H` remain unchanged.
 - **Second-and-later tiled window recall under a first-window route rule:** when an app has a default
   first-window `route` rule, the first tiled window follows the rule and subsequent tiled windows
   already matched by recall return to their remembered enabled, in-scope workspace (`.Inferred`).

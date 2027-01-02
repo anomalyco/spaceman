@@ -288,6 +288,14 @@ pub layer Backend.Live(
         spaceman.macos.Platform.focus_window(window)
     }
 
+    fn desktop_application() -> Option<spaceman.AppInstanceId> {
+        spaceman.macos.Platform.desktop_application()
+    }
+
+    fn focus_desktop(holder: spaceman.PhysicalWindowId) -> bool {
+        spaceman.macos.Platform.focus_desktop(holder)
+    }
+
     fn window_has_multiple_tabs(window: spaceman.PhysicalWindowId) -> bool {
         spaceman.macos.Platform.window_has_multiple_tabs(window)
     }

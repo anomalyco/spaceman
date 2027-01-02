@@ -239,6 +239,11 @@ SM_TEST_HOOK int32_t spaceman_mac_test_focus_sequence(
     uint8_t *out_calls, uint64_t out_calls_cap,
     uint32_t *out_info, uint64_t out_info_cap
 );
+/* Pure Finder-desktop focus handoff hook (`focus.m`); zero NSWorkspace/AX/WindowServer IPC.
+ * Exercises `sm_is_finder_desktop_entry`, `sm_finder_window_blocks_desktop`,
+ * `sm_finder_cg_list_has_blocking_window`, and `sm_focus_desktop_with`.
+ * Returns 0 on success or a positive failing check index. */
+SM_TEST_HOOK int32_t spaceman_mac_test_focus_desktop(void);
 /* Pure display geometry/sleep hook (`displays.m`); zero CoreGraphics/AppKit IPC.
  *   mode 0: sm_rect_from_appkit(*a, primary_height) -> *out_rect, returns 1.
  *   mode 1: sm_menu_bar_strip(*a, *b, out_rect) -> returns 1 if present, 0 if hidden.

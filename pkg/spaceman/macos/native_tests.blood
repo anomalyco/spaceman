@@ -99,6 +99,7 @@ priv shareable extern service TestNative {
         mut out_calls: [u8],
         mut out_info: [u32],
     ) -> i32 = "spaceman_mac_test_focus_sequence"
+    priv fn test_focus_desktop() -> i32 = "spaceman_mac_test_focus_desktop"
     priv fn test_display_logic(
         mode: u8,
         a: SmRect,
@@ -3419,6 +3420,15 @@ test "native frame write order, refused writes, and Little Arc re-anchor match o
         assert arc.calls == "PSSPSP"
         assert arc.actual == native_rect(right_half.x, right_half.y, corner.width, corner.height)
         assert arc.outcome == SM_OUTCOME_CONSTRAINED
+    }
+}
+
+test "native focus_desktop guards desktop entries, Finder windows, and activation" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        assert TestNative.test_focus_desktop() == 0i32
     }
 }
 

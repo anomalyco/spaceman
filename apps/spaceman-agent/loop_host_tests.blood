@@ -497,6 +497,8 @@ priv layer Platform.HostTestSpy(
     }
     fn raise_window(_window: spaceman.PhysicalWindowId) -> bool { false }
     fn focus_window(_window: spaceman.PhysicalWindowId) -> bool { false }
+    fn desktop_application() -> Option<spaceman.AppInstanceId> { .None }
+    fn focus_desktop(_holder: spaceman.PhysicalWindowId) -> bool { false }
     fn warp_pointer(_point: (i32, i32)) -> bool { false }
     fn window_has_multiple_tabs(_window: spaceman.PhysicalWindowId) -> bool { false }
     fn detach_tab(_window: spaceman.PhysicalWindowId) -> spaceman.runtime.TabDetachResult {
