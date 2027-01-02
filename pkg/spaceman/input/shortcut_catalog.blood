@@ -66,7 +66,7 @@ priv const RECORDER_NEEDS_MODIFIER: str = "Add ⌥, ⌃ or ⌘"
 priv const RECORDER_SHIFT_ALONE: str = "⇧ alone isn't enough: add ⌥, ⌃ or ⌘"
 priv const RECORDER_UNSUPPORTED: str = "That key can't be a shortcut"
 
-priv const CATALOG_ACTIONS: [ShortcutCatalog.Action; 24] = [
+priv const CATALOG_ACTIONS: [ShortcutCatalog.Action; 25] = [
     ShortcutCatalog.Action { section: .SwitchAndMove, command: "back-and-forth", title: "Previous workspace" },
     ShortcutCatalog.Action { section: .SwitchAndMove, command: "move-workspace next", title: "Move workspace to next display" },
     ShortcutCatalog.Action { section: .SwitchAndMove, command: "switch next", title: "Step to next workspace on display" },
@@ -76,6 +76,7 @@ priv const CATALOG_ACTIONS: [ShortcutCatalog.Action; 24] = [
     ShortcutCatalog.Action { section: .TilingAndWindows, command: "focus next", title: "Next window" },
     ShortcutCatalog.Action { section: .TilingAndWindows, command: "focus prev", title: "Previous window" },
     ShortcutCatalog.Action { section: .TilingAndWindows, command: "focus recent", title: "Last used window" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "focus recent --global", title: "Last used window (all workspaces)" },
     ShortcutCatalog.Action { section: .TilingAndWindows, command: "focus left", title: "Focus left" },
     ShortcutCatalog.Action { section: .TilingAndWindows, command: "focus down", title: "Focus down" },
     ShortcutCatalog.Action { section: .TilingAndWindows, command: "focus up", title: "Focus up" },
@@ -94,7 +95,7 @@ priv const CATALOG_ACTIONS: [ShortcutCatalog.Action; 24] = [
 ]
 
 /// Builds all Settings > Shortcuts rows: numbered and named workspace summary/split rows, the 6
-/// recordable Switch & move actions, and the 18 recordable Tiling & windows actions.
+/// recordable Switch & move actions, and the 19 recordable Tiling & windows actions.
 pub fn ShortcutCatalog.rows(
     shortcuts: Shortcuts,
     named_workspaces: [WorkspaceId],

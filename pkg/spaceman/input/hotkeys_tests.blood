@@ -171,6 +171,7 @@ test "pin shortcut runs the same action as ctl pin" {
 
 test "last used window shortcut runs the same action as ctl focus recent" {
     assert Shortcuts.Command.FocusRecent.to_worker_action() == .FocusRecent
+    assert Shortcuts.Command.FocusRecentGlobal.to_worker_action() == .FocusRecentGlobal
 }
 
 test "registrations carry switch move layout and float actions including zero key" {

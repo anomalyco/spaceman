@@ -185,6 +185,7 @@ pub fn Shortcuts.Command.to_worker_action(command: Shortcuts.Command) -> WorkerA
         .FocusNext => .CycleFocus
         .FocusPrev => .CycleFocusPrevious
         .FocusRecent => .FocusRecent
+        .FocusRecentGlobal => .FocusRecentGlobal
         .MoveDirection(direction) => .Reorder(direction)
         .Layout => .ToggleLayout
         .Fullscreen => .ToggleFullscreenLayout

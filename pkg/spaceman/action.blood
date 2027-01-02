@@ -104,6 +104,7 @@ pub enum WorkerAction {
     CycleFocus
     CycleFocusPrevious
     FocusRecent
+    FocusRecentGlobal
     Focus { direction: Direction }
     Reorder { direction: Direction }
     ToggleLayout
@@ -176,6 +177,7 @@ pub fn WorkerAction.queued_acknowledgement(action: WorkerAction) -> str {
         .CycleFocus => "focus cycle queued"
         .CycleFocusPrevious => "reverse focus cycle queued"
         .FocusRecent => "focus recent queued"
+        .FocusRecentGlobal => "focus recent --global queued"
         .Focus(_) => "focus queued"
         .Reorder(_) => "directional move queued"
         .ToggleLayout => "layout toggle queued"

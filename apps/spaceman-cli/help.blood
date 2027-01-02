@@ -282,6 +282,7 @@ pub fn ctl_help(executable: str) -> str {
         "Windows & layout:",
         "  focus <left|down|up|right|next|prev|recent>",
         "                             Move focus by direction or cycle through the workspace's windows",
+        "  focus recent --global      Focus the last used window across all workspaces",
         "  move-direction <left|down|up|right>",
         "                             Reorder the focused window in a direction",
         "  layout                     Toggle the workspace split axis",

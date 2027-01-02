@@ -684,3 +684,17 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   combined with `--slot` or `--window` in both `parse_command` and `WorkspaceRuntime`). Blood-only:
   no `capabilities` field is added to `ctl status`, zero `config.toml` changes, and `root_usage` /
   `root_help` stay unchanged (only `COMMAND_USAGE` and `ctl_help` are extended).
+- **Global last-used-window toggle `focus recent --global` (`#1099`):** adds `spaceman ctl focus
+  recent --global` (plus `[shortcuts.bindings]` support and an unbound `Last used window (all
+  workspaces)` row in Settings > Shortcuts right after `Last used window`, with no default chord) to
+  toggle between the two most recently focused managed windows across all enabled, in-scope
+  workspaces and displays (reusing `WindowMru`, `focus_target_tile_from` for visible and pinned
+  windows, and `switch_target` for hidden workspaces; jumping to the most recent live MRU entry when
+  no visible managed window is focused, such as on an empty workspace, and probing MRU entries
+  lazily while skipping hidden workspaces whose switch already failed in the same call). Intentionally
+  omitted from `is_user_switch_input` so same-workspace focus failures do not show a workspace-switch
+  HUD toast. Blood-only: zero
+  `config.toml` schema changes, and `root_usage` / `root_help` / `config_help` stay unchanged (only
+  the `control` and `shortcuts` `COMMAND_USAGE` constants and `ctl_help` are extended). Users who
+  bind `focus recent --global` and later
+  downgrade to Rust `0.3.11` must remove that binding from `[shortcuts.bindings]`.

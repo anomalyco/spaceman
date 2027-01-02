@@ -30,6 +30,7 @@ pub fn CommandOrigin.from_action(action: spaceman.WorkerAction) -> CommandOrigin
         | .CycleFocus
         | .CycleFocusPrevious
         | .FocusRecent
+        | .FocusRecentGlobal
         | .Focus(_)
         | .MoveFocused(_)
         | .MoveFocusedFollow(_)

@@ -108,6 +108,7 @@ priv fn app_loop_action_changes_workspace(action: spaceman.WorkerAction) -> bool
         | .WorkspaceBackAndForth
         | .Swipe
         | .SwitchTarget
+        | .FocusRecentGlobal
         | .MoveFocusedFollow
         | .MoveFocusedStep { follow: .Follow, .. }
         | .MoveWorkspaceToDisplay => true

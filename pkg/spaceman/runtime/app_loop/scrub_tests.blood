@@ -176,6 +176,8 @@ test "scrub: rapid chained and reverse flicks override stale snapshot until sett
             target: .None
             origin: .Direct
         })
+        assert app_loop_action_changes_workspace(.FocusRecentGlobal)
+        assert !app_loop_action_changes_workspace(.FocusRecent)
         assert app_loop_action_changes_workspace(.MoveFocusedFollow { workspace: ws2 })
         assert app_loop_action_changes_workspace(.MoveFocusedStep { step: .Next, follow: .Follow })
         assert app_loop_action_changes_workspace(.MoveWorkspaceToDisplay { target: .Next })
