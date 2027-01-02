@@ -187,6 +187,7 @@ pub fn config_help(executable: str) -> str {
         "  labs.swipe_scrub            true | false  Interactive finger-tracked swipe picker in the HUD",
         "  labs.focus_border           true | false  Highlight ring around the focused window",
         "  labs.dim_inactive_displays  true | false  Subtle dark wash over inactive displays",
+        "  labs.fullscreen_ignores_caps  true | false  Fullscreen Layout ignores the single-window size caps",
         "",
         "Notes:",
         "  - Respects SPACEMAN_CONFIG and SPACEMAN_APPLICATION_SUPPORT.",

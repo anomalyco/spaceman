@@ -1837,6 +1837,190 @@ test "layout: layout applies gaps padding and the single window width" {
     }
 }
 
+priv fn LayoutSuite.fullscreen_caps_config(
+    max_width: i32,
+    max_height: i32,
+    lab: spaceman.ToggleState,
+) -> spaceman.config.Config {
+    let flag = if lab is .On { "true" } else { "false" }
+    test_parse_config(
+        "version = 1\n[settings]\nsingle_window_max_width = $max_width\nsingle_window_max_height = $max_height\n[settings.gaps]\ninner = 10\nleft = 20\ntop = 30\n[labs]\nfullscreen_ignores_caps = $flag\n",
+    )
+}
+
+/// #1105: with the Lab on, Fullscreen Layout fills the padded work area past both caps, and
+/// leaving it or turning the Lab off brings them back (including within `FRAME_TOLERANCE`).
+test "layout: fullscreen layout ignores the caps only with its lab on" {
+    provide { Backend.Memory } {
+        let capped = test_rect(190, 165, 640, 500)
+        let filled = test_rect(20, 30, 980, 770)
+        let lone = test_window(10)
+        let one = spaceman.WorkspaceId.one()
+        let output = test_outputs().main().frame
+        fake_update_state { mut s =>
+            s.honors_tolerance = true
+            s.observation = .Some(LayoutSuite.observe_at_origin([lone]))
+            s.focused = .Some(lone)
+            s.frontmost = .Some(lone.app)
+            s.frames.insert(lone, test_frame(0))
+        }
+        let runtime = test_runtime_with_config(LayoutSuite.fullscreen_caps_config(640, 500, .On))
+
+        LayoutSuite.retile(mut runtime)
+        assert test_frame_of(lone) == capped
+
+        let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, test_outputs()))
+        assert test_frame_of(lone) == filled
+        assert navigation_tiles(runtime, test_outputs())[0].frame == filled
+        assert focus_window_frame(mut runtime, lone, one, output) == .Some(filled)
+
+        let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, test_outputs()))
+        assert test_frame_of(lone) == capped
+
+        let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, test_outputs()))
+        assert test_frame_of(lone) == filled
+        runtime.replace_config(LayoutSuite.fullscreen_caps_config(640, 500, .Off))
+        assert runtime.exact_spacing_workspaces.contains(one)
+        LayoutSuite.retile(mut runtime)
+        assert test_frame_of(lone) == capped
+        assert navigation_tiles(runtime, test_outputs())[0].frame == capped
+        assert focus_window_frame(mut runtime, lone, one, output) == .Some(capped)
+
+        runtime.replace_config(LayoutSuite.fullscreen_caps_config(640, 500, .On))
+        assert runtime.exact_spacing_workspaces.contains(one)
+        LayoutSuite.retile(mut runtime)
+        assert test_frame_of(lone) == filled
+
+        // A 2 pt cap sits inside FRAME_TOLERANCE; toggling the Lab alone still triggers an exact write.
+        let near_capped = test_rect(21, 31, 978, 768)
+        runtime.replace_config(LayoutSuite.fullscreen_caps_config(978, 768, .Off))
+        LayoutSuite.retile(mut runtime)
+        assert test_frame_of(lone) == near_capped
+        runtime.replace_config(LayoutSuite.fullscreen_caps_config(978, 768, .On))
+        assert runtime.exact_spacing_workspaces.contains(one)
+        LayoutSuite.retile(mut runtime)
+        assert test_frame_of(lone) == filled
+        assert !runtime.exact_spacing_workspaces.contains(one)
+    }
+}
+
+/// #1105: stacks, gesture previews, cross-display drag outlines, and zero-bound-tile Ghost Slots
+/// all follow `fullscreen_ignores_caps` in Fullscreen Layout while Split targets stay capped.
+test "layout: fullscreen_ignores_caps covers stacks, drag previews, and ghost slots" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main_output = outputs.displays()[0].frame
+        let one = spaceman.WorkspaceId.one()
+        let six = test_ws(6)
+        let capped_main = test_rect(190, 165, 640, 500)
+        let filled_main = test_rect(20, 30, 980, 770)
+        let capped_secondary = test_rect(1190, 165, 640, 500)
+        let filled_secondary = test_rect(1020, 30, 980, 770)
+        let left = test_window(10)
+        let right = test_window(11)
+        Backend.TestControl.set_frame(left, test_frame(0))
+        Backend.TestControl.set_frame(right, test_frame(100))
+
+        let runtime = test_runtime_with_config(LayoutSuite.fullscreen_caps_config(640, 500, .On))
+        test_bind(mut runtime, one, left)
+        test_bind(mut runtime, one, right)
+
+        // Two-window stack fills the padded work area when on, caps when off, and splits on exit.
+        runtime.workspaces.set_deck(one, .Monocle)
+        let _ = layout_workspace(mut runtime, one, main_output)
+        assert test_frame_of(left) == filled_main
+        assert test_frame_of(right) == filled_main
+
+        runtime.replace_config(LayoutSuite.fullscreen_caps_config(640, 500, .Off))
+        let _ = layout_workspace(mut runtime, one, main_output)
+        assert test_frame_of(left) == capped_main
+        assert test_frame_of(right) == capped_main
+
+        // Gesture preview places the non-dragged sibling using the active Fullscreen Layout frame.
+        runtime.replace_config(LayoutSuite.fullscreen_caps_config(640, 500, .On))
+        let main_settings = layout_settings(runtime, main_output)
+        let preview_placements = runtime.workspaces.engine(one).placements(main_settings)
+        assert apply_gesture_preview(mut runtime, move preview_placements, one, main_settings, left) == 0
+        assert test_frame_of(right) == filled_main
+
+        runtime.workspaces.set_deck(one, .Split)
+        let _ = layout_workspace(mut runtime, one, main_output)
+        assert test_frame_of(left).width < filled_main.width
+        assert test_frame_of(right).width < filled_main.width
+
+        // Cross-display drag outline onto an empty Split workspace stays capped; Monocle follows the Lab.
+        let (_, _, split_outline) = drag_preview_cross_display_drop(
+            mut runtime,
+            left,
+            one,
+            main_settings,
+            six,
+            .Default,
+            outputs,
+        )
+        assert split_outline is .Some(outline) && outline.frame == capped_secondary
+
+        // Monocle workspace with only an unresolved slot (zero bound tiles) renders a Ghost Slot
+        // using `fullscreen_frame` when on and reverts to the capped frame when off.
+        let unresolved_window = test_window(20)
+        let secondary_window = test_window(21)
+        runtime.workspaces.with_engine(six) { engine =>
+            engine.insert_slot(spaceman.Slot {
+                id: spaceman.SlotId.new(50)
+                binding: .Unresolved { previous: unresolved_window, candidates: [], since: 1 }
+            })
+        }
+        runtime.workspaces.set_deck(six, .Monocle)
+        assert runtime.workspaces.deck(six) is .Monocle
+        let now = Backend.now()
+        runtime.pending_launches.insert("com.example.App", PendingLaunch {
+            bundle_id: "com.example.App"
+            workspace: six
+            launched_at: now
+            order: 1
+            ghost_slot: .Some(spaceman.SlotId.new(99))
+            satisfied: false
+            claimant: .None
+        })
+        let visible = visible_workspaces(runtime, outputs)
+        let ghosts_on = ghost_displays(runtime, visible.view_of())
+        assert ghosts_on.len() == 1
+        assert ghosts_on[0].slots.len() == 1
+        assert ghosts_on[0].slots[0].frame == filled_secondary
+
+        runtime.replace_config(LayoutSuite.fullscreen_caps_config(640, 500, .Off))
+        let ghosts_off = ghost_displays(runtime, visible.view_of())
+        assert ghosts_off.len() == 1
+        assert ghosts_off[0].slots[0].frame == capped_secondary
+
+        // Occupied Monocle target workspace drag outline follows the Lab in both states.
+        Backend.TestControl.set_frame(secondary_window, test_rect(1000, 0, 500, 500))
+        test_bind(mut runtime, six, secondary_window)
+        let (_, _, monocle_off_outline) = drag_preview_cross_display_drop(
+            mut runtime,
+            left,
+            one,
+            main_settings,
+            six,
+            .Default,
+            outputs,
+        )
+        assert monocle_off_outline is .Some(outline) && outline.frame == capped_secondary
+
+        runtime.replace_config(LayoutSuite.fullscreen_caps_config(640, 500, .On))
+        let (_, _, monocle_on_outline) = drag_preview_cross_display_drop(
+            mut runtime,
+            left,
+            one,
+            main_settings,
+            six,
+            .Default,
+            outputs,
+        )
+        assert monocle_on_outline is .Some(outline) && outline.frame == filled_secondary
+    }
+}
+
 test "layout: layout pads the edges outer covers and skips the one set to zero" {
     provide { Backend.Memory } {
         let left = test_window(10)

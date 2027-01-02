@@ -582,6 +582,7 @@ priv fn handle_settings_action(
             let live_action: Option<spaceman.runtime.UiAction> = match feature {
                 .FocusBorder | .DimInactiveDisplays =>
                     .Some(.SetFocusLab { feature, state: toggle })
+                .FullscreenIgnoresCaps => .Some(.Retile)
                 .Scratchpad
                 | .Activity
                 | .FocusFollowsMouse

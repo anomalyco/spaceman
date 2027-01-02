@@ -230,6 +230,22 @@ priv fn CliCase.example_anchor_comments() -> Vec<str> {
     ]
 }
 
+/// Exact single-line addition to `spaceman config` help ported from upstream #1107 (#1105).
+priv fn CliCase.config_help_delta() -> CliByteDelta {
+    CliByteDelta {
+        before: "  labs.dim_inactive_displays  true | false  Subtle dark wash over inactive displays\n",
+        after: "  labs.dim_inactive_displays  true | false  Subtle dark wash over inactive displays\n  labs.fullscreen_ignores_caps  true | false  Fullscreen Layout ignores the single-window size caps\n",
+    }
+}
+
+/// Exact suffix addition to the unknown-Lab `valid Labs:` list ported from upstream #1107 (#1105).
+priv fn CliCase.valid_labs_delta() -> CliByteDelta {
+    CliByteDelta {
+        before: "labs.dim_inactive_displays\n",
+        after: "labs.dim_inactive_displays, labs.fullscreen_ignores_caps\n",
+    }
+}
+
 priv fn CliCase.push_root_cases(mut cases: Vec<CliCase>) {
     cases.push(CliCase { name: "root_no_args", args: [] })
     cases.push(CliCase { name: "root_version_short", args: ["-V"] })
@@ -242,7 +258,11 @@ priv fn CliCase.push_root_cases(mut cases: Vec<CliCase>) {
         argv0: "/opt/custom/bin/my-spaceman",
     })
     cases.push(CliCase { name: "root_help_cmd", args: ["help"] })
-    cases.push(CliCase { name: "root_help_config", args: ["help", "config"] })
+    cases.push(CliCase {
+        name: "root_help_config",
+        args: ["help", "config"],
+        stdout_delta: .Some(CliCase.config_help_delta()),
+    })
     cases.push(CliCase { name: "root_help_rules", args: ["help", "rules"] })
     cases.push(CliCase { name: "root_help_workspaces", args: ["help", "workspaces"] })
     cases.push(CliCase { name: "root_help_config_check", args: ["help", "config-check"] })
@@ -250,9 +270,21 @@ priv fn CliCase.push_root_cases(mut cases: Vec<CliCase>) {
     cases.push(CliCase { name: "root_help_replay", args: ["help", "replay"] })
     cases.push(CliCase { name: "root_help_bogus", args: ["help", "bogus"] })
     cases.push(CliCase { name: "root_unknown_cmd", args: ["unknown"] })
-    cases.push(CliCase { name: "config_help_long", args: ["config", "--help"] })
-    cases.push(CliCase { name: "config_no_sub", args: ["config"] })
-    cases.push(CliCase { name: "config_unknown_sub", args: ["config", "bogus"] })
+    cases.push(CliCase {
+        name: "config_help_long",
+        args: ["config", "--help"],
+        stdout_delta: .Some(CliCase.config_help_delta()),
+    })
+    cases.push(CliCase {
+        name: "config_no_sub",
+        args: ["config"],
+        stderr_delta: .Some(CliCase.config_help_delta()),
+    })
+    cases.push(CliCase {
+        name: "config_unknown_sub",
+        args: ["config", "bogus"],
+        stderr_delta: .Some(CliCase.config_help_delta()),
+    })
     cases.push(CliCase { name: "rules_help_short", args: ["rules", "-h"] })
     cases.push(CliCase { name: "rules_no_sub", args: ["rules"] })
     cases.push(CliCase { name: "workspaces_help_long", args: ["workspaces", "--help"] })
@@ -354,7 +386,11 @@ priv fn CliCase.push_config_cases(mut cases: Vec<CliCase>, populated: str) {
     })
     cases.push(CliCase { name: "config_get_default_missing", args: ["config", "get", "gaps.outer"] })
     cases.push(CliCase { name: "config_get_unknown_key", args: ["config", "get", "nope"] })
-    cases.push(CliCase { name: "config_get_retired_lab", args: ["config", "get", "labs.four_finger_swipe"] })
+    cases.push(CliCase {
+        name: "config_get_retired_lab",
+        args: ["config", "get", "labs.four_finger_swipe"],
+        stderr_delta: .Some(CliCase.valid_labs_delta()),
+    })
     cases.push(CliCase { name: "config_get_workspace_order_rejected", args: ["config", "get", "workspace_order"] })
 
     // config set (every setting type, --json, invalid, out-of-range)

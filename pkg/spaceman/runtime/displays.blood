@@ -139,6 +139,16 @@ priv fn layout_settings(runtime: WorkspaceRuntime, output: spaceman.Rect) -> spa
     }
 }
 
+/// The frame every tile gets in Fullscreen Layout: a lone tile's, or the whole padded work area
+/// with `[labs] fullscreen_ignores_caps` (#1105).
+priv fn fullscreen_frame(runtime: WorkspaceRuntime, settings: spaceman.Settings) -> spaceman.Rect {
+    if runtime.config.labs().fullscreen_ignores_caps {
+        settings.usable()
+    } else {
+        settings.single()
+    }
+}
+
 /// The last known display canvas for `workspace`, or an empty rect before
 /// any display outputs have been observed.
 priv fn known_workspace_canvas(

@@ -16,6 +16,7 @@ pub struct LabsDocument {
     pub swipe_scrub: Option<bool> = .None
     pub focus_border: Option<bool> = .None
     pub dim_inactive_displays: Option<bool> = .None
+    pub fullscreen_ignores_caps: Option<bool> = .None
     /// Explicit values for `spaceman.RETIRED_LAB_KEYS`, indexed in the same order.
     priv retired: [Option<bool>; 11] = [UNSET_RETIRED_LAB; 11]
 }
@@ -75,6 +76,7 @@ pub fn LabsDocument.from_config(config: spaceman.LabsConfig) -> LabsDocument {
         swipe_scrub: .Some(config.swipe_scrub)
         focus_border: .Some(config.focus_border)
         dim_inactive_displays: .Some(config.dim_inactive_displays)
+        fullscreen_ignores_caps: .Some(config.fullscreen_ignores_caps)
     }
 }
 
@@ -110,6 +112,7 @@ pub fn LabsDocument.active(document: LabsDocument) -> Option<LabsDocument> {
         swipe_scrub: document.swipe_scrub
         focus_border: document.focus_border
         dim_inactive_displays: document.dim_inactive_displays
+        fullscreen_ignores_caps: document.fullscreen_ignores_caps
     }
     if active.is_empty() { .None } else { .Some(active) }
 }
@@ -125,6 +128,7 @@ pub fn LabsDocument.get(document: LabsDocument, feature: spaceman.LabFeature) ->
         .SwipeScrub => document.swipe_scrub
         .FocusBorder => document.focus_border
         .DimInactiveDisplays => document.dim_inactive_displays
+        .FullscreenIgnoresCaps => document.fullscreen_ignores_caps
     }
 }
 
@@ -143,6 +147,7 @@ pub fn LabsDocument.set(
         .SwipeScrub => document.swipe_scrub = value
         .FocusBorder => document.focus_border = value
         .DimInactiveDisplays => document.dim_inactive_displays = value
+        .FullscreenIgnoresCaps => document.fullscreen_ignores_caps = value
     }
 }
 

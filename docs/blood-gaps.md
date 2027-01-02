@@ -115,7 +115,7 @@ their original `v0.0.22`/`v0.0.23` verification notes where not re-probed (inclu
   recorded in `docs/plan.md` section 7). Candidate for upstream `anomalyco/blood`.
 - **`pkg/toml` `toml.Value` lacks key/value source spans:** `toml.Value` carries no key or value
   spans, and `pkg/toml` parse diagnostics report a single-line line/column message rather than the
-  Rust `toml` crate's multi-line caret/snippet block. This accounts for the 3 explicit
+  Rust `toml` crate's multi-line caret/snippet block. This accounts for the 3 explicit `pkg/toml`
   `CLI_ALLOWED_NON_EXACT` cases in `apps/spaceman-dev/cli/compare.blood` (`config_check_sub_invalid`,
   `config_check_invalid_toml`, and `config_check_unknown_field`, where the exact serde
   unknown-field message line is still asserted via `stderr_contains`).

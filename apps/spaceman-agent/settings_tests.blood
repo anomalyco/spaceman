@@ -177,6 +177,7 @@ test "settings_secure_input_pauses_checks_default_modifier_and_bindings" {
 test "settings_labs_list_and_supported_gate" {
     assert settings_supported_lab("window_overlay") == .Some(.WindowOverlay)
     assert settings_supported_lab("scratchpad") == .Some(.Scratchpad)
+    assert settings_supported_lab("fullscreen_ignores_caps") == .Some(.FullscreenIgnoresCaps)
     assert settings_supported_lab("focus_follows_mouse") == .Some(.FocusFollowsMouse)
     assert settings_supported_lab("activity") == .Some(.Activity)
     assert settings_supported_lab("focus_border") == .Some(.FocusBorder)
@@ -189,15 +190,27 @@ test "settings_labs_list_and_supported_gate" {
         spaceman.LabsConfig { window_overlay: true },
         spaceman.Modifiers.OPTION,
     )
-    assert rows.len() == 7u64
+    assert rows.len() == 8u64
     assert rows[0].key == "window_overlay" && rows[0].enabled && rows[0].supported
     assert rows[0].subtitle == "Hold ⌥⇧ over a window to move, float, pin, or swap it"
     assert rows[1].key == "scratchpad" && !rows[1].enabled && rows[1].supported
-    assert rows[2].key == "focus_follows_mouse" && rows[2].supported
-    assert rows[3].key == "focus_border" && rows[3].supported && rows[3].group == "Focus"
-    assert rows[4].key == "dim_inactive_displays" && rows[4].supported && rows[4].group == "Focus"
-    assert rows[5].key == "command_tab" && rows[5].supported && rows[5].group == "Switching"
-    assert rows[6].key == "swipe_scrub" && rows[6].supported && rows[6].group == "Switching"
+    assert rows[2].key == "fullscreen_ignores_caps"
+        && rows[2].slug == "fullscreen-ignores-caps"
+        && rows[2].group == "Window tools"
+        && rows[2].title == "Fullscreen ignores size caps"
+        && rows[2].subtitle == "Fullscreen Layout ignores the single-window width and height caps"
+        && !rows[2].enabled
+        && rows[2].supported
+    assert rows[3].key == "focus_follows_mouse" && rows[3].supported
+    assert rows[4].key == "focus_border" && rows[4].supported && rows[4].group == "Focus"
+    assert rows[5].key == "dim_inactive_displays" && rows[5].supported && rows[5].group == "Focus"
+    assert rows[6].key == "command_tab" && rows[6].supported && rows[6].group == "Switching"
+    assert rows[7].key == "swipe_scrub" && rows[7].supported && rows[7].group == "Switching"
+    let enabled_rows = settings_build_labs(
+        spaceman.LabsConfig { fullscreen_ignores_caps: true },
+        spaceman.Modifiers.OPTION,
+    )
+    assert enabled_rows[2].enabled
     for row in rows {
         let parsed = spaceman.LabFeature.parse(row.key)
         assert parsed.is_some()
@@ -1482,6 +1495,24 @@ test "settings_action_set_lab_gating_and_live_action" {
         let labs = spaceman.store.load_config_at(paths.config)?.labs()
         assert labs.is_enabled(.FocusBorder)
         assert labs.is_enabled(.DimInactiveDisplays)
+
+        // Fullscreen-ignores-caps persists and enqueues an immediate `.Retile` like `.SetSpacing`.
+        assert handle_settings_action(
+            shared,
+            paths,
+            .SetLab { key: "fullscreen_ignores_caps", state: .On },
+        )
+        assert spaceman.store.load_config_at(paths.config)?.labs().is_enabled(.FullscreenIgnoresCaps)
+        assert handle_settings_action(
+            shared,
+            paths,
+            .SetLab { key: "fullscreen_ignores_caps", state: .Off },
+        )
+        assert !spaceman.store.load_config_at(paths.config)?.labs().is_enabled(.FullscreenIgnoresCaps)
+        let retile_actions = shared.with_mutex { mut s => std.mem.replace(mut s.actions, []) }
+        assert retile_actions.len() == 2u64
+        assert retile_actions[0] is .Ui { action } && action is .Retile
+        assert retile_actions[1] is .Ui { action } && action is .Retile
     }
 }
 

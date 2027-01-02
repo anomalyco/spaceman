@@ -127,10 +127,31 @@ test "parity-cli catalog has 196 unique cases and valid allowlist" {
     let names = std.BTreeSet.new<str>()
     for item in cases {
         assert names.insert(item.name.clone())
+        if item.stdout_delta.is_some() || item.stderr_delta.is_some() {
+            assert cli_allowed_non_exact_reason(item.name).is_some()
+            assert !item.expect_write
+            assert item.stderr_mode is .Exact
+        }
+        if item.stdout_delta.is_some() {
+            assert !item.is_json
+        }
     }
     for entry in CLI_ALLOWED_NON_EXACT {
         let (key, reason) = entry
         assert names.contains(key)
         assert !reason.trim().is_empty()
     }
+}
+
+test "parity-cli byte delta requires a unique non-empty anchor and exact replacement" {
+    let delta = CliByteDelta { before: "mid\n", after: "mid\nnext\n" }
+    assert cli_matches_byte_delta("top\nmid\nbot\n", "top\nmid\nnext\nbot\n", delta)
+    assert !cli_matches_byte_delta("top\nmid\nbot\n", "top\nmid\nnext\nbot!\n", delta)
+    assert !cli_matches_byte_delta("top\nmid\nbot\n", "top\nmid\nbot\n", delta)
+    assert !cli_matches_byte_delta("top\nother\nbot\n", "top\nother\nnext\nbot\n", delta)
+    assert !cli_matches_byte_delta("mid\nmid\n", "mid\nnext\nmid\n", delta)
+    assert !cli_matches_byte_delta("aaa", "aba", CliByteDelta { before: "aa", after: "ab" })
+    assert !cli_matches_byte_delta("abc", "abc", CliByteDelta { before: "", after: "x" })
+    assert !cli_matches_byte_delta("abc", "abc", CliByteDelta { before: "b", after: "b" })
+    assert !cli_matches_byte_delta("a", "ab", CliByteDelta { before: "ab", after: "abc" })
 }
