@@ -295,6 +295,27 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   that Finder is still neither hidden nor terminated before activating. Remaining limits: skipped
   when Finder is hidden, terminated, or has a window open; switching to an empty workspace,
   `move-window`, and `Cmd+M`/`Cmd+H` remain unchanged.
+- **Upstream `88008132` (`#1107`, fixing `#1105`):** adds the 9th active Lab, `[labs]
+  fullscreen_ignores_caps` (off by default; `LabFeature.FullscreenIgnoresCaps`, shown as
+  `Fullscreen ignores size caps` under Settings > Labs > Window tools with deep-link slug
+  `fullscreen-ignores-caps`, editable via `spaceman config get|set|reset
+  labs.fullscreen_ignores_caps`, and documented in `config.example.toml`). When enabled,
+  `fullscreen_frame` returns `settings.usable()` (keeping outer/per-edge and per-display padding)
+  instead of `settings.single()` across all seven Fullscreen Layout frame sites: `project_deck`,
+  `navigation_tiles_for`, `focus_window_frame`, `apply_gesture_preview`, abandoned-gesture restore
+  while the mouse button is held, cross-display `.Monocle` drag outlines, and `.Monocle` Ghost
+  Slots with zero bound tiles; leaving Fullscreen Layout or turning the Lab off caps lone windows
+  and stacks again,
+  and `WorkspaceRuntime.replace_config` calls `mark_all_exact_spacing` when the switch changes.
+  Blood tightening over `#1107`: toggling `fullscreen_ignores_caps` in Settings > Labs queues
+  `UiAction.Retile` (matching `SetSpacing`, ignored while paused) so the active layout updates
+  immediately instead of waiting for the next fallback refresh. Root CLI help is unchanged; against
+  the frozen `0.3.11` oracle, `apps/spaceman-dev/cli/compare.blood` allowlists the 5 directly
+  affected `parity-cli` cases (`root_help_config`, `config_help_long`, `config_no_sub`,
+  `config_unknown_sub`, and `config_get_retired_lab`, bringing `CLI_ALLOWED_NON_EXACT` from 3 to 8)
+  via strict single-occurrence `CliByteDelta` checks so every other byte remains exact. Opted-in
+  users downgrading to Rust `0.3.11` must remove `fullscreen_ignores_caps` from `[labs]` (or turn
+  the switch off in Settings > Labs before downgrading).
 - **Second-and-later tiled window recall under a first-window route rule:** when an app has a default
   first-window `route` rule, the first tiled window follows the rule and subsequent tiled windows
   already matched by recall return to their remembered enabled, in-scope workspace (`.Inferred`).

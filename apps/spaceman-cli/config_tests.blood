@@ -709,7 +709,12 @@ test "config_gets_sets_and_resets_labs_activity" {
         assert require_stderr(bad)?.contains("expected 'true' or 'false'")
         let unknown = run_command_at(path, "config", ["get", "labs.warp_drive"])?
         assert unknown.exit_code == 1
-        assert require_stderr(unknown)?.contains("unknown Lab")
+        let unknown_err = require_stderr(unknown)?
+        assert unknown_err.contains("unknown Lab")
+        assert unknown_err.contains("labs.dim_inactive_displays, labs.fullscreen_ignores_caps")
+        assert config_help("spaceman").contains(
+            "  labs.fullscreen_ignores_caps  true | false  Fullscreen Layout ignores the single-window size caps",
+        )
     }
 }
 

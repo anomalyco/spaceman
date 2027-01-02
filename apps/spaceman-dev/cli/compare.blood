@@ -7,9 +7,10 @@ priv const CLI_DIFF_CONTEXT: u64 = 3
 priv const CLI_DIFF_MAX_LINES: u64 = 40
 
 /// Explicit allowlist for deterministic byte-level divergences against the frozen Rust oracle.
-/// Permitted strictly for third-party Rust `toml`-crate parse-error caret/snippet formatting
-/// (never for missing-file errors, semantic error wording, or config writes).
-priv const CLI_ALLOWED_NON_EXACT: [(str, str); 3] = [
+/// Permitted strictly for third-party Rust `toml`-crate parse-error caret/snippet formatting or
+/// intentionally ported post-oracle upstream CLI additions pinned to an exact `CliByteDelta`
+/// (never for missing-file errors, unrelated error wording, or config writes).
+priv const CLI_ALLOWED_NON_EXACT: [(str, str); 8] = [
     (
         "config_check_sub_invalid",
         "third-party Rust toml crate renders a multi-line caret/snippet parse error; Blood pkg/toml reports a single-line line/column message",
@@ -21,6 +22,26 @@ priv const CLI_ALLOWED_NON_EXACT: [(str, str); 3] = [
     (
         "config_check_unknown_field",
         "third-party Rust toml crate wraps serde unknown-field errors in a multi-line caret/snippet header; Blood pkg/toml Value carries no key spans, so the exact serde unknown-field message line is asserted via stderr_contains",
+    ),
+    (
+        "root_help_config",
+        "ported upstream #1107 (#1105) adds the single labs.fullscreen_ignores_caps line to config help (checked via exact stdout_delta)",
+    ),
+    (
+        "config_help_long",
+        "ported upstream #1107 (#1105) adds the single labs.fullscreen_ignores_caps line to config help (checked via exact stdout_delta)",
+    ),
+    (
+        "config_no_sub",
+        "ported upstream #1107 (#1105) adds the single labs.fullscreen_ignores_caps line to config usage help (checked via exact stderr_delta)",
+    ),
+    (
+        "config_unknown_sub",
+        "ported upstream #1107 (#1105) adds the single labs.fullscreen_ignores_caps line to config usage help (checked via exact stderr_delta)",
+    ),
+    (
+        "config_get_retired_lab",
+        "ported upstream #1107 (#1105) appends labs.fullscreen_ignores_caps to the valid Labs list (checked via exact stderr_delta)",
     ),
 ]
 
@@ -37,6 +58,13 @@ priv enum CliCaseSetup {
     Journal { now_ms: i64 }
 }
 
+/// Exact single-occurrence byte replacement permitted on an allowlisted case for an intentionally
+/// ported post-oracle upstream CLI addition; every other byte in the stream must match.
+priv struct CliByteDelta {
+    priv before: str
+    priv after: str
+}
+
 priv struct CliExtraFile {
     priv path: str
     priv content: Vec<u8>
@@ -48,6 +76,8 @@ priv struct CliCase {
     priv initial_config: Option<Vec<u8>> = .None
     priv argv0: str = "spaceman"
     priv is_json: bool = false
+    priv stdout_delta: Option<CliByteDelta> = .None
+    priv stderr_delta: Option<CliByteDelta> = .None
     priv stderr_mode: CliStderrMode = .Exact
     priv stderr_contains: Vec<str> = Vec.new()
     priv expected_comments: Vec<str> = Vec.new()
@@ -94,6 +124,46 @@ priv fn cli_allowed_non_exact_reason(name: str) -> Option<str> {
         }
     }
     .None
+}
+
+/// Returns `true` iff `delta.before` is non-empty, differs from `delta.after`, appears at exactly
+/// one byte offset in `oracle` (including overlapping matches), and replacing that single slice
+/// with `delta.after` yields `blood` byte-for-byte.
+priv fn cli_matches_byte_delta(oracle: [u8], blood: [u8], delta: CliByteDelta) -> bool {
+    let before: [u8] = delta.before
+    let after: [u8] = delta.after
+    let before_len = before.len()
+    let after_len = after.len()
+    if before_len == 0 || oracle.len() < before_len || std.bytes.eq(before, after) {
+        return false
+    }
+    let found: Option<u64> = .None
+    let limit = oracle.len() - before_len
+    let index: u64 = 0
+    while index <= limit {
+        if std.bytes.eq(oracle[index..(index + before_len)], before) {
+            if found.is_some() {
+                return false
+            }
+            found = .Some(index)
+        }
+        index = index + 1
+    }
+    let .Some(position) = found else {
+        return false
+    }
+    let suffix_start = position + before_len
+    let suffix_len = oracle.len() - suffix_start
+    if blood.len() < position
+        || blood.len() - position < after_len
+        || blood.len() - position - after_len != suffix_len
+    {
+        return false
+    }
+    let blood_suffix_start = position + after_len
+    std.bytes.eq(oracle[0..position], blood[0..position])
+        && std.bytes.eq(after, blood[position..blood_suffix_start])
+        && std.bytes.eq(oracle[suffix_start..oracle.len()], blood[blood_suffix_start..blood.len()])
 }
 
 /// Replaces every occurrence of `env_root`'s UTF-8 bytes in `data` with `<ROOT>`.
@@ -518,6 +588,12 @@ priv fn cli_compare_case(
             ) {
                 exact = false
                 non_exact_diffs.push(cli_unified_diff("stdout", o_out, b_out))
+            } else if allow_reason is .Some
+                && item.stdout_delta is .Some(delta)
+                && cli_matches_byte_delta(o_out, b_out, delta)
+            {
+                exact = false
+                non_exact_diffs.push(cli_unified_diff("stdout", o_out, b_out))
             } else {
                 reasons.push(cli_unified_diff("stdout", o_out, b_out))
                 exact = false
@@ -538,8 +614,16 @@ priv fn cli_compare_case(
         match item.stderr_mode {
             .Exact => {
                 if !std.bytes.eq(o_err, b_err) {
-                    reasons.push(cli_unified_diff("stderr", o_err, b_err))
                     exact = false
+                    let diff = cli_unified_diff("stderr", o_err, b_err)
+                    if allow_reason is .Some
+                        && item.stderr_delta is .Some(delta)
+                        && cli_matches_byte_delta(o_err, b_err, delta)
+                    {
+                        non_exact_diffs.push(diff)
+                    } else {
+                        reasons.push(diff)
+                    }
                 }
             }
             .NonEmpty => {
@@ -646,7 +730,10 @@ priv fn cli_compare_case(
                             reasons.push(cli_unified_diff("config.toml", o_config, b_config))
                         } else if !std.bytes.eq(o_config, b_config) {
                             let diff = cli_unified_diff("config.toml", o_config, b_config)
-                            if allow_reason is .Some {
+                            if allow_reason is .Some
+                                && item.stdout_delta.is_none()
+                                && item.stderr_delta.is_none()
+                            {
                                 non_exact_diffs.push(diff)
                             } else {
                                 reasons.push("  config.toml byte mismatch (parsed TOML equal):")
@@ -896,6 +983,84 @@ priv fn cli_verify_red_witness() -> Option<str> {
     }
     if cli_compare_case(tick_case, t_a, t_far).ok {
         return .Some("red-witness: missed 15s age drift")
+    }
+
+    let d_out_oracle = CliRunResult {
+        returncode: 0,
+        stdout: std.bytes.of_str("head\nanchor\ntail\n"),
+        stderr: Vec.new(),
+        config_bytes: .None,
+    }
+    let d_out_exact = CliRunResult {
+        returncode: 0,
+        stdout: std.bytes.of_str("head\nanchor\nadded\ntail\n"),
+        stderr: Vec.new(),
+        config_bytes: .None,
+    }
+    let d_out_drift = CliRunResult {
+        returncode: 0,
+        stdout: std.bytes.of_str("head!\nanchor\nadded\ntail\n"),
+        stderr: Vec.new(),
+        config_bytes: .None,
+    }
+    let unallowed_out_delta = CliCase {
+        name: "witness-stdout-delta",
+        args: ["config", "--help"],
+        stdout_delta: .Some(CliByteDelta { before: "anchor\n", after: "anchor\nadded\n" }),
+    }
+    if cli_compare_case(unallowed_out_delta, d_out_oracle, d_out_exact).ok {
+        return .Some("red-witness: non-allowlisted stdout_delta must fail")
+    }
+    let allowed_out_delta = CliCase {
+        name: "config_help_long",
+        args: ["config", "--help"],
+        stdout_delta: .Some(CliByteDelta { before: "anchor\n", after: "anchor\nadded\n" }),
+    }
+    let allowed_out_outcome = cli_compare_case(allowed_out_delta, d_out_oracle, d_out_exact)
+    if !allowed_out_outcome.ok || allowed_out_outcome.exact {
+        return .Some("red-witness: allowlisted exact stdout_delta must pass as non-exact")
+    }
+    if cli_compare_case(allowed_out_delta, d_out_oracle, d_out_drift).ok {
+        return .Some("red-witness: allowlisted stdout_delta must reject unrelated byte drift")
+    }
+
+    let d_err_oracle = CliRunResult {
+        returncode: 1,
+        stdout: Vec.new(),
+        stderr: std.bytes.of_str("valid: a\n"),
+        config_bytes: .None,
+    }
+    let d_err_exact = CliRunResult {
+        returncode: 1,
+        stdout: Vec.new(),
+        stderr: std.bytes.of_str("valid: a, b\n"),
+        config_bytes: .None,
+    }
+    let d_err_drift = CliRunResult {
+        returncode: 1,
+        stdout: Vec.new(),
+        stderr: std.bytes.of_str("valid: a, b!\n"),
+        config_bytes: .None,
+    }
+    let unallowed_err_delta = CliCase {
+        name: "witness-stderr-delta",
+        args: ["config", "get", "labs.old"],
+        stderr_delta: .Some(CliByteDelta { before: "a\n", after: "a, b\n" }),
+    }
+    if cli_compare_case(unallowed_err_delta, d_err_oracle, d_err_exact).ok {
+        return .Some("red-witness: non-allowlisted stderr_delta must fail")
+    }
+    let allowed_err_delta = CliCase {
+        name: "config_get_retired_lab",
+        args: ["config", "get", "labs.old"],
+        stderr_delta: .Some(CliByteDelta { before: "a\n", after: "a, b\n" }),
+    }
+    let allowed_err_outcome = cli_compare_case(allowed_err_delta, d_err_oracle, d_err_exact)
+    if !allowed_err_outcome.ok || allowed_err_outcome.exact {
+        return .Some("red-witness: allowlisted exact stderr_delta must pass as non-exact")
+    }
+    if cli_compare_case(allowed_err_delta, d_err_oracle, d_err_drift).ok {
+        return .Some("red-witness: allowlisted stderr_delta must reject unrelated byte drift")
     }
 
     .None

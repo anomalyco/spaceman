@@ -258,6 +258,7 @@ pub fn WorkspaceRuntime.replace_config(
 ) needs { Backend } {
     if config.spacing() != runtime.config.spacing()
         || config.display_gaps() != runtime.config.display_gaps()
+        || config.labs().fullscreen_ignores_caps != runtime.config.labs().fullscreen_ignores_caps
     {
         mark_all_exact_spacing(mut runtime)
     }
@@ -826,7 +827,10 @@ priv fn navigation_tiles_for(
     for resolved in visible {
         let settings = layout_settings(runtime, resolved.output)
         let placements = runtime.workspaces.engine(resolved.workspace).placements(settings)
-        runtime.workspaces.deck(resolved.workspace).place(mut placements, settings.single())
+        runtime.workspaces.deck(resolved.workspace).place(
+            mut placements,
+            fullscreen_frame(runtime, settings),
+        )
         let display: Option<spaceman.Rect> = .Some(settings.usable())
         for placement in placements {
             if placement.window is .Some(window) {

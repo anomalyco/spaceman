@@ -288,9 +288,10 @@ pub enum LabFeature {
     SwipeScrub
     FocusBorder
     DimInactiveDisplays
+    FullscreenIgnoresCaps
 }
 
-pub const LAB_FEATURES: [LabFeature; 8] = [
+pub const LAB_FEATURES: [LabFeature; 9] = [
     .Scratchpad,
     .Activity,
     .FocusFollowsMouse,
@@ -299,6 +300,7 @@ pub const LAB_FEATURES: [LabFeature; 8] = [
     .SwipeScrub,
     .FocusBorder,
     .DimInactiveDisplays,
+    .FullscreenIgnoresCaps,
 ]
 
 /// Retired `[labs]` keys still accepted when loading existing `config.toml` files.
@@ -326,6 +328,7 @@ pub fn LabFeature.key(feature: LabFeature) -> str {
         .SwipeScrub => "swipe_scrub"
         .FocusBorder => "focus_border"
         .DimInactiveDisplays => "dim_inactive_displays"
+        .FullscreenIgnoresCaps => "fullscreen_ignores_caps"
     }
 }
 
@@ -358,6 +361,7 @@ pub struct LabsConfig {
     pub swipe_scrub: bool = false
     pub focus_border: bool = false
     pub dim_inactive_displays: bool = false
+    pub fullscreen_ignores_caps: bool = false
 }
 
 impl std.Default for LabsConfig {
@@ -374,6 +378,7 @@ pub fn LabsConfig.from_fn(enabled: LabFeature -> bool) -> LabsConfig {
         swipe_scrub: enabled(.SwipeScrub)
         focus_border: enabled(.FocusBorder)
         dim_inactive_displays: enabled(.DimInactiveDisplays)
+        fullscreen_ignores_caps: enabled(.FullscreenIgnoresCaps)
     }
 }
 
@@ -387,5 +392,6 @@ pub fn LabsConfig.is_enabled(config: LabsConfig, feature: LabFeature) -> bool {
         .SwipeScrub => config.swipe_scrub
         .FocusBorder => config.focus_border
         .DimInactiveDisplays => config.dim_inactive_displays
+        .FullscreenIgnoresCaps => config.fullscreen_ignores_caps
     }
 }

@@ -301,6 +301,7 @@ priv fn settings_lab_is_supported(feature: spaceman.LabFeature) -> bool {
     match feature {
         .WindowOverlay
         | .Scratchpad
+        | .FullscreenIgnoresCaps
         | .FocusFollowsMouse
         | .FocusBorder
         | .DimInactiveDisplays
@@ -346,7 +347,7 @@ priv fn settings_lab_row(
     }
 }
 
-/// Builds the 7 rows of Settings > Labs (Activity is always in the sidebar so it has no row here).
+/// Builds the 8 rows of Settings > Labs (Activity is always in the sidebar so it has no row here).
 priv fn settings_build_labs(
     labs: spaceman.LabsConfig,
     modifier: spaceman.Modifiers,
@@ -366,6 +367,13 @@ priv fn settings_build_labs(
             group: "Window tools"
             title: "Scratchpad"
             subtitle: "Stash a window with ⌥⇧\\ and toggle it with ⌥\\"
+        }),
+        settings_lab_row(labs, SettingsLabSpec {
+            feature: .FullscreenIgnoresCaps
+            slug: "fullscreen-ignores-caps"
+            group: "Window tools"
+            title: "Fullscreen ignores size caps"
+            subtitle: "Fullscreen Layout ignores the single-window width and height caps"
         }),
         settings_lab_row(labs, SettingsLabSpec {
             feature: .FocusFollowsMouse

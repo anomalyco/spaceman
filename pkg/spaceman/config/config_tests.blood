@@ -739,6 +739,22 @@ test "swipe_scrub is off by default and round trips" {
     assert spaceman.LabFeature.parse("swipe_scrub") == .Some(.SwipeScrub)
 }
 
+test "fullscreen_ignores_caps is off by default and round trips" {
+    assert !(spaceman.LabsConfig {}).fullscreen_ignores_caps
+    assert !Config.parse("version = 1\n")?.labs().fullscreen_ignores_caps
+    assert Config.parse("version = 1\n[labs]\nfullscreen_ignores_caps = true\n")?.labs().fullscreen_ignores_caps
+    let raw = LabsDocument.parse("fullscreen_ignores_caps = true\nphysical_displays = true\n")?
+    assert raw.active() == .Some(LabsDocument { fullscreen_ignores_caps: .Some(true) })
+    let labs = raw.to_config()
+    assert labs.fullscreen_ignores_caps
+    assert labs.is_enabled(.FullscreenIgnoresCaps)
+    let written = LabsDocument.from_config(labs).to_toml_str()
+    assert written.contains("fullscreen_ignores_caps = true")
+    assert LabsDocument.parse(written)?.to_config() == labs
+    assert spaceman.LabFeature.parse("fullscreen_ignores_caps") == .Some(.FullscreenIgnoresCaps)
+    assert !spaceman.LabFeature.is_retired("fullscreen_ignores_caps")
+}
+
 test "retired labs deserialize to default and round trip cleanly" {
     assert LabsDocument.parse("physical_displays = true\n")?.to_config() == spaceman.LabsConfig {}
     let legacy = "\nportrait_edge_rows = true\nphysical_displays = true\nrecent_focus = true\nswipe_switch = true\nempty_workspace_focus = true\nfloat_follows_display = true\nworkspace_steps = true\nfour_finger_swipe = true\nsingle_window_height = true\nroute_all_windows = true\nmenu_bar_icon_style = true\nactivity = true\n"

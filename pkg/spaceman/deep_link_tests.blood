@@ -68,11 +68,13 @@ test "deep links parse labs URLs" {
 }
 
 test "deep links parse per-feature URLs" {
-    let cases: [(str, Option<DeepLink.Pane>, Option<str>, Option<str>); 12] = [
+    let cases: [(str, Option<DeepLink.Pane>, Option<str>, Option<str>); 14] = [
         ("spaceman://features/scrolling-strip", .Some(.Labs), .Some("swipe-scrub"), .Some("swipe-scrub")),
         ("spaceman://features/swipe-scrub", .Some(.Labs), .Some("swipe-scrub"), .Some("swipe-scrub")),
         ("spaceman://labs/swipe-scrub", .Some(.Labs), .Some("swipe-scrub"), .Some("swipe-scrub")),
         ("spaceman://settings/labs/swipe-scrub", .Some(.Labs), .Some("swipe-scrub"), .Some("swipe-scrub")),
+        ("spaceman://labs/fullscreen-ignores-caps", .Some(.Labs), .Some("fullscreen-ignores-caps"), .Some("fullscreen-ignores-caps")),
+        ("spaceman://settings/labs/fullscreen-ignores-caps", .Some(.Labs), .Some("fullscreen-ignores-caps"), .Some("fullscreen-ignores-caps")),
         ("spaceman://features/workspaces", .Some(.Workspaces), .None, .None),
         ("spaceman://features/rules", .Some(.Rules), .None, .None),
         ("spaceman://features/shortcuts", .Some(.Shortcuts), .None, .None),
