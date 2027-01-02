@@ -71,7 +71,8 @@ named workspaces `A`–`Z` keep the regular move.
 
 **Fullscreen Layout** (`Option+Shift+F`, indicated by a filled menu-bar glyph) gives every tiled
 window the full padded display area (centered within `single_window_max_width` and
-`single_window_max_height` when set) and raises the focused tile. `Option+H/K` and `Option+L/J` step
+`single_window_max_height` when set, unless `[labs] fullscreen_ignores_caps = true`) and raises the
+focused tile. `Option+H/K` and `Option+L/J` step
 backward and forward through the stack without wrapping, continuing onto adjacent displays past
 either end; Option-backtick wraps through tiles and floats, and Command-backtick cycles same-app
 windows as usual. Leaving the workspace parks stacked windows back-to-front so covered tiles never
@@ -302,7 +303,8 @@ feature, or Lab:
 - `spaceman://settings[/<pane>[/<focus>]]`: `general`, `layout`, `rules`, `workspaces`,
   `shortcuts`, `activity` (falls back to `general` while `[labs] activity = false`), or `labs`
 - `spaceman://labs[/<slug>]`: `scratchpad`, `activity`, `focus-follows-mouse`, `window-overlay`,
-  `command-tab`, `swipe-scrub`, `focus-border`, or `dim-inactive-displays`
+  `command-tab`, `swipe-scrub`, `focus-border`, `dim-inactive-displays`, or
+  `fullscreen-ignores-caps`
 - `spaceman://features/<slug>`: feature jump such as `workspaces`, `rules`, `shortcuts`, `gaps`,
   `hud`, `menu-bar-icon`, `mouse-follows-focus`, or `single-window-height`
 

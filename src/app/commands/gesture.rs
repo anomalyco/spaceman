@@ -116,7 +116,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     .placements(&settings);
                 self.workspaces
                     .deck(overlay.workspace)
-                    .place(&mut placements, settings.single());
+                    .place(&mut placements, self.fullscreen_frame(&settings));
                 let _ = self.backend.apply_managed_during_drag(
                     &placements,
                     &settings,
@@ -277,7 +277,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     ) -> usize {
         self.workspaces
             .deck(workspace)
-            .place(&mut placements, settings.single());
+            .place(&mut placements, self.fullscreen_frame(settings));
         let results =
             self.backend
                 .apply_managed_during_drag(&placements, settings, dragged, cancelled);

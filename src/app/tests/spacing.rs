@@ -52,6 +52,67 @@ fn layout_applies_gaps_padding_and_the_single_window_width() {
     assert_eq!(runtime.backend.frames[&right], lone);
 }
 
+/// #1105: with the Lab on, Fullscreen Layout fills the padded work area past both caps, and
+/// leaving it or turning the Lab off brings them back.
+#[test]
+fn fullscreen_layout_ignores_the_caps_only_with_its_lab_on() {
+    let config = |on: bool| {
+        Config::parse(&format!(
+            "version = 1\n[settings]\nsingle_window_max_width = 640\n\
+             single_window_max_height = 500\n[settings.gaps]\ninner = 10\nleft = 20\ntop = 30\n\
+             [labs]\nfullscreen_ignores_caps = {on}\n"
+        ))
+        .unwrap()
+    };
+    let capped = crate::Rect {
+        x: 190,
+        y: 165,
+        width: 640,
+        height: 500,
+    };
+    let filled = crate::Rect {
+        x: 20,
+        y: 30,
+        width: 980,
+        height: 770,
+    };
+    let lone = window(10);
+    let mut fake = FakeBackend {
+        observation: Some(observe_windows(&[&lone])),
+        focused: Some(lone.clone()),
+        frontmost: Some(lone.app.clone()),
+        ..FakeBackend::default()
+    };
+    fake.frames.insert(lone.clone(), frame(0));
+    let mut runtime = WorkspaceRuntime::with_backend_and_config(
+        ManagementScope::Both,
+        ToleranceAwareBackend(fake),
+        HashMap::new(),
+        config(true),
+    );
+    let toggle = |runtime: &mut WorkspaceRuntime<ToleranceAwareBackend>| {
+        runtime
+            .toggle_fullscreen_layout(outputs(), &AtomicBool::new(false))
+            .unwrap();
+    };
+
+    retile(&mut runtime);
+    assert_eq!(runtime.backend.0.frames[&lone], capped);
+    toggle(&mut runtime);
+    assert_eq!(runtime.backend.0.frames[&lone], filled);
+    assert_eq!(runtime.navigation_tiles(&outputs())[0].frame, filled);
+    toggle(&mut runtime);
+    assert_eq!(runtime.backend.0.frames[&lone], capped);
+
+    toggle(&mut runtime);
+    runtime.replace_config(config(false));
+    retile(&mut runtime);
+    assert_eq!(runtime.backend.0.frames[&lone], capped);
+    runtime.replace_config(config(true));
+    retile(&mut runtime);
+    assert_eq!(runtime.backend.0.frames[&lone], filled);
+}
+
 #[test]
 fn layout_pads_the_edges_outer_covers_and_skips_the_one_set_to_zero() {
     let (left, right) = (window(10), window(11));

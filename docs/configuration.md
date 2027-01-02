@@ -214,7 +214,8 @@ top = 0
 
 `single_window_max_width` and `single_window_max_height` (`0` for off, or `320`–`16384` pt) center a
 lone tiled window or any Fullscreen Layout stack inside the padded work area on wide displays. Each
-axis cap works independently (`Settings › Layout › Wide displays`).
+axis cap works independently (`Settings › Layout › Wide displays`). With `[labs]
+fullscreen_ignores_caps = true`, Fullscreen Layout ignores both caps (see [Labs](#labs)).
 
 Settings › Layout edits gaps with one `Window gaps` slider, or per-channel under `Customize
 separately` (`Between windows`, `Screen edges`, and each edge). Via CLI (`spaceman config
@@ -290,7 +291,7 @@ glyph and label; the menu still lists every display), or `"off"` (no menu-bar it
 `[labs]` gates experimental features, all `false` by default. With all switches off, no extra
 shortcuts register and behavior is unchanged. Unknown keys are config errors, though retired Lab
 booleans from earlier releases remain accepted on read so upgrades never break existing files.
-Settings › Labs groups the eight switches under `Focus`, `Window tools`, `Switching`, and `Diagnostics`, and
+Settings › Labs groups the nine switches under `Focus`, `Window tools`, `Switching`, and `Diagnostics`, and
 `spaceman config set|get|reset labs.<key>` edits them from Terminal:
 
 ```toml
@@ -303,6 +304,7 @@ command_tab = false         # cross-workspace ⌘Tab Desk Switcher with crash wa
 swipe_scrub = false         # finger-tracked Workspace HUD swipe picker
 focus_border = false        # highlight ring around the focused window
 dim_inactive_displays = false # subtle dark wash over inactive displays
+fullscreen_ignores_caps = false # Fullscreen Layout ignores the single-window size caps
 ```
 
 - `scratchpad`: enables `Option+\` / `Option+Shift+\` and `spaceman ctl scratchpad` live (see
@@ -326,6 +328,9 @@ dim_inactive_displays = false # subtle dark wash over inactive displays
   returns immediately on pause, quit, or crash (see [Controls › ⌘Tab Switcher](controls.md#tab-switcher-lab)).
 - `focus_border`: draws a subtle click-through highlight ring around the focused window.
 - `dim_inactive_displays`: dims inactive displays when multiple displays are connected.
+- `fullscreen_ignores_caps` (`Fullscreen ignores size caps`): Fullscreen Layout fills the padded work
+  area instead of stopping at `single_window_max_width` and `single_window_max_height`. Gaps and
+  screen-edge padding stay, and a lone window is capped again when you leave Fullscreen Layout.
 - `swipe_scrub`: turns horizontal trackpad workspace swipes into a finger-tracked Workspace HUD
   picker that previews across workspaces and commits one switch on release (see
   [Controls](controls.md)).
