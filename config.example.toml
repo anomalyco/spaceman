@@ -163,6 +163,9 @@ monitor = "main"
 # swipe_scrub = true turns trackpad workspace swipes into an interactive Workspace
 # HUD picker: glide across multiple workspaces (or back to cancel) while fingers
 # stay down, and commit one workspace switch when you lift.
+# fullscreen_ignores_caps = true lets Fullscreen Layout fill the padded work area
+# past single_window_max_width and single_window_max_height; leaving it caps a
+# lone window again.
 #
 # [labs]
 # scratchpad = false
@@ -173,3 +176,4 @@ monitor = "main"
 # swipe_scrub = false
 # focus_border = false
 # dim_inactive_displays = false
+# fullscreen_ignores_caps = false

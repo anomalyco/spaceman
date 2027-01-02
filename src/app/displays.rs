@@ -67,6 +67,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .with_layout(self.config.layout())
     }
 
+    /// The frame every tile gets in Fullscreen Layout: a lone tile's, or the whole padded work
+    /// area with `[labs] fullscreen_ignores_caps` (#1105).
+    pub(super) fn fullscreen_frame(&self, settings: &Settings) -> crate::Rect {
+        if self.config.labs().fullscreen_ignores_caps {
+            settings.usable()
+        } else {
+            settings.single()
+        }
+    }
+
     /// The last known display canvas for `workspace`, or an empty rect before
     /// any display outputs have been observed.
     pub(super) fn known_workspace_canvas(&self, workspace: WorkspaceId) -> crate::Rect {

@@ -145,7 +145,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// Rules apply to windows from now on; named workspaces and display assignments update.
     /// New named workspaces get their hotkeys at the next restart.
     pub(super) fn replace_config(&mut self, config: Config) {
-        if config.spacing() != self.config.spacing() {
+        if config.spacing() != self.config.spacing()
+            || config.labs().fullscreen_ignores_caps != self.config.labs().fullscreen_ignores_caps
+        {
             self.exact_spacing_workspaces
                 .extend(WorkspaceId::all_slots());
         }
@@ -660,7 +662,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .placements(&settings);
             self.workspaces
                 .deck(resolved.workspace)
-                .place(&mut placements, settings.single());
+                .place(&mut placements, self.fullscreen_frame(&settings));
             let display = Some(settings.usable());
             tiles.extend(placements.into_iter().filter_map(|placement| {
                 placement.window.map(|window| NavigationTile {

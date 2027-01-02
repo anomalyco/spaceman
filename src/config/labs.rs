@@ -196,6 +196,9 @@ define_labs! {
         FocusBorder => focus_border ("focus_border"),
         /// Subtle dark wash over inactive displays when multiple displays are connected (#886).
         DimInactiveDisplays => dim_inactive_displays ("dim_inactive_displays"),
+        /// Fullscreen Layout fills the padded work area, past `single_window_max_width` and
+        /// `single_window_max_height` (#1105).
+        FullscreenIgnoresCaps => fullscreen_ignores_caps ("fullscreen_ignores_caps"),
     ],
     retired: [
         portrait_edge_rows,

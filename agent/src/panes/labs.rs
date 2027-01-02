@@ -34,6 +34,10 @@ fn scratchpad_copy(_: Modifiers) -> String {
     "Stash a window with ⌥⇧\\ and toggle it with ⌥\\".to_owned()
 }
 
+fn fullscreen_ignores_caps_copy(_: Modifiers) -> String {
+    "Fullscreen Layout ignores the single-window width and height caps".to_owned()
+}
+
 fn command_tab_copy(_: Modifiers) -> String {
     "Cycles windows across every workspace, most recent first".to_owned()
 }
@@ -84,6 +88,11 @@ const GROUPS: [(&str, &str, &[Lab]); 4] = [
                 window_overlay_copy,
             ),
             (LabFeature::Scratchpad, "Scratchpad", scratchpad_copy),
+            (
+                LabFeature::FullscreenIgnoresCaps,
+                "Fullscreen ignores size caps",
+                fullscreen_ignores_caps_copy,
+            ),
         ],
     ),
     (
