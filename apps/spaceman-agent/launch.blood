@@ -252,6 +252,20 @@ priv fn seed_first_run_config_if_missing(
     }
 }
 
+/// Clears the initial `config.toml` stamp when startup hit a transient `Error.Kind.Read` failure
+/// so the probe and worker retry once readability recovers even with the same
+/// `(file_id, modified, size)` stamp. Invalid configs keep `observed` to avoid re-parsing the
+/// same broken file on every tick.
+priv fn startup_config_file_stamp(
+    observed: Option<SettingsFileStamp>,
+    raw_config: std.Result<spaceman.config.Config, spaceman.store.Error>,
+) -> Option<SettingsFileStamp> {
+    match raw_config {
+        .Err(error) if error.kind is .Read => .None
+        .Ok(_) | .Err(_) => observed
+    }
+}
+
 priv fn load_startup_state(
     paths: AgentPaths,
     management_scope: spaceman.runtime.ManagementScope,
@@ -273,9 +287,10 @@ priv fn load_startup_state(
         }
     }
 
-    let config_file_stamp = file_stamp_option(settings_file_stamp(paths.config))
-    let config_stamp = file_stamp_modified(config_file_stamp)
+    let observed_config_stamp = file_stamp_option(settings_file_stamp(paths.config))
     let raw_config = try load_config_or_default_at(paths.config)
+    let config_file_stamp = startup_config_file_stamp(observed_config_stamp, raw_config)
+    let config_stamp = file_stamp_modified(config_file_stamp)
     let raw_workspace_state = try spaceman.store.load_workspace_state_at(paths.workspace_state)
     let metadata = spaceman.store.recover_startup_metadata(
         move raw_config,

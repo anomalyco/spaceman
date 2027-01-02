@@ -1745,3 +1745,179 @@ test "apply_validated_config_edit_at_rejects_under_lock_without_writing" {
         assert read_config_source_at(path)? == .Some(broken)
     }
 }
+
+priv fn is_test_beta_version(candidate: str) -> bool {
+    candidate == "0.4.0-beta.7"
+}
+
+test "beta_channel_override_guards_symlinked_updates_dir_and_paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-store-beta-override")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // Relative, empty, root, trailing-slash/dot, and NUL-bearing paths are rejected.
+        let real_updates = std.path.join(root, UPDATES_DIR_NAME)
+        let bad_paths: [str; 7] = [
+            "",
+            "/",
+            "relative/updates",
+            "$real_updates/",
+            "$real_updates/.",
+            "$real_updates/..",
+            "$real_updates\0bad",
+        ]
+        for bad in bad_paths {
+            assert (try ensure_updates_dir_at(bad)).is_err()
+            assert read_beta_channel_override_at(
+                bad,
+                "0.4.0-beta.7",
+                { candidate => is_test_beta_version(candidate) },
+            ).is_none()
+            assert (try write_beta_channel_override_at(
+                bad,
+                .Stable,
+                "0.4.0-beta.7",
+                { candidate => is_test_beta_version(candidate) },
+            )).is_err()
+            assert (try clear_beta_channel_override_at(bad)).is_err()
+        }
+
+        // Validator rejection and whitespace/control versions fail without creating `updates/`.
+        assert (try write_beta_channel_override_at(
+            real_updates,
+            .Dev,
+            "0.4.0+bad",
+            { candidate => is_test_beta_version(candidate) },
+        )).is_err()
+        assert (try write_beta_channel_override_at(
+            real_updates,
+            .Dev,
+            "0.4.0 beta.7",
+            { _ => true },
+        )).is_err()
+        assert (try std.sys.Fs.lstat(real_updates)) is .Err(missing) && missing.kind is .NotFound
+        assert !clear_beta_channel_override_at(real_updates)?
+
+        // Round-trip creates `updates/` (0700) and `beta-channel-override` (0600).
+        write_beta_channel_override_at(
+            real_updates,
+            .Dev,
+            "0.4.0-beta.7",
+            { candidate => is_test_beta_version(candidate) },
+        )?
+        let marker = std.path.join(real_updates, BETA_CHANNEL_OVERRIDE_FILE)
+        assert (std.sys.Fs.lstat(real_updates)?.mode & 0o777u16) == 0o700u16
+        assert (std.sys.Fs.lstat(marker)?.mode & 0o777u16) == 0o600u16
+        assert read_beta_channel_override_at(
+            real_updates,
+            "0.4.0-beta.7",
+            { candidate => is_test_beta_version(candidate) },
+        ) == .Some(.Dev)
+        assert read_beta_channel_override_at(real_updates, "0.4.0-beta.7", { _ => false }).is_none()
+
+        // Symlinked `updates` directory (with or without trailing slash) fails closed on read,
+        // write, and clear without touching the target directory's marker.
+        let linked_updates = std.path.join(root, "updates-link")
+        std.sys.Fs.symlink(real_updates, linked_updates)?
+        for alias in [
+            linked_updates.clone(),
+            "$linked_updates/",
+            "$linked_updates/.",
+            "$linked_updates/..",
+        ] {
+            assert (try ensure_updates_dir_at(alias)).is_err()
+            assert read_beta_channel_override_at(
+                alias,
+                "0.4.0-beta.7",
+                { candidate => is_test_beta_version(candidate) },
+            ).is_none()
+            assert (try write_beta_channel_override_at(
+                alias,
+                .Stable,
+                "0.4.0-beta.7",
+                { candidate => is_test_beta_version(candidate) },
+            )).is_err()
+            assert (try clear_beta_channel_override_at(alias)).is_err()
+        }
+        assert read_beta_channel_override_at(
+            real_updates,
+            "0.4.0-beta.7",
+            { candidate => is_test_beta_version(candidate) },
+        ) == .Some(.Dev)
+
+        // Regular file at `updates` is refused by read, write, and clear.
+        let file_updates = std.path.join(root, "updates-file")
+        std.sys.Fs.write(file_updates, std.bytes.of_str("x"))?
+        assert read_beta_channel_override_at(
+            file_updates,
+            "0.4.0-beta.7",
+            { candidate => is_test_beta_version(candidate) },
+        ).is_none()
+        assert (try write_beta_channel_override_at(
+            file_updates,
+            .Stable,
+            "0.4.0-beta.7",
+            { candidate => is_test_beta_version(candidate) },
+        )).is_err()
+        assert (try clear_beta_channel_override_at(file_updates)).is_err()
+
+        // Clearing the real directory removes the marker idempotently.
+        assert clear_beta_channel_override_at(real_updates)?
+        assert !clear_beta_channel_override_at(real_updates)?
+        assert read_beta_channel_override_at(
+            real_updates,
+            "0.4.0-beta.7",
+            { candidate => is_test_beta_version(candidate) },
+        ).is_none()
+
+        // `is_same_config_target` handles dangling symlinks and differently spelled missing dirs.
+        let dotfiles = std.path.join(root, "dotfiles")
+        std.sys.Fs.make_dir_all(dotfiles)?
+        let dangling_target = std.path.join(dotfiles, "spaceman.toml")
+        let dangling_link = std.path.join(root, "config.toml")
+        std.sys.Fs.symlink(dangling_target, dangling_link)?
+        assert is_same_config_target(dangling_target, dangling_link)
+        let root_alias = std.path.join(root, "self-alias")
+        std.sys.Fs.symlink(root, root_alias)?
+        assert is_same_config_target(
+            std.path.join(root_alias, "missing-dir/config.toml"),
+            std.path.join(root, "missing-dir/config.toml"),
+        )
+        assert !is_same_config_target(std.path.join(root, "other.toml"), dangling_link)
+        assert !is_same_config_target("", dangling_link)
+        assert !is_same_config_target("", "")
+
+        // `apply_beta_update_channel_at` writes/clears under one `ConfigLock` and reports a
+        // marker-clear failure in `marker_error` after clearing `config.toml`.
+        let locked_config = std.path.join(root, "locked-config.toml")
+        let set_edit = apply_beta_update_channel_at(
+            locked_config,
+            real_updates,
+            .Some(.Stable),
+            "0.4.0-beta.7",
+            { candidate => is_test_beta_version(candidate) },
+        )?
+        assert set_edit.marker_error.is_none()
+        assert set_edit.edited.config.update_channel() == .Stable
+        assert read_beta_channel_override_at(
+            real_updates,
+            "0.4.0-beta.7",
+            { candidate => is_test_beta_version(candidate) },
+        ) == .Some(.Stable)
+        let clear_sym = apply_beta_update_channel_at(
+            locked_config,
+            linked_updates,
+            .None,
+            "0.4.0-beta.7",
+            { candidate => is_test_beta_version(candidate) },
+        )?
+        assert !clear_sym.edited.config.update_channel_explicit()
+        assert clear_sym.marker_error.is_some()
+        assert read_beta_channel_override_at(
+            real_updates,
+            "0.4.0-beta.7",
+            { candidate => is_test_beta_version(candidate) },
+        ) == .Some(.Stable)
+    }
+}

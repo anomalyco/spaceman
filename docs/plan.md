@@ -606,7 +606,9 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   Settings > General. `config.toml` and the CLI stay strictly `stable` | `dev` for backward
   compatibility (never adding or writing `beta` to `config.toml`); `beta`-stamped builds stay on
   `beta` unless a version-matched mode-`0600` `updates/beta-channel-override` marker
-  (`<stable|dev>\t<beta_version>\n`, written in Settings and cleared on cross-channel apply)
+  (`<stable|dev>\t<beta_version>\n`, updated in Settings or via `spaceman config set` /
+  `reset update_channel` on a `beta`-stamped `anomaly.spaceman` bundle editing the active
+  Application Support `config.toml`, and cleared on cross-channel apply)
   matches an explicit `settings.update_channel`, so leftover Rust channel settings are ignored.
   Cross-channel switches require explicit confirmation, while `stable`- and `dev`-stamped builds
   follow `config.update_channel()` (default `stable`). Helper subprocesses forward

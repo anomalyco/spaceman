@@ -2338,6 +2338,22 @@ test "updater_helper_binds_channel_to_resolved_config" {
     }
 }
 
+priv fn write_beta_channel_override(
+    updates_dir: str,
+    channel: spaceman.UpdateChannel,
+    running_version: str,
+) -> std.Result<(), str> needs { std.sys.Fs } {
+    match try spaceman.store.write_beta_channel_override_at(
+        updates_dir,
+        channel,
+        running_version,
+        { candidate => release.is_version(candidate) },
+    ) {
+        .Ok(()) => .Ok(())
+        .Err(error) => .Err(error.to_str())
+    }
+}
+
 test "updater_beta_channel_override_marker_storage_and_resolution" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
         let root = updater_test_scratch("beta-override")?

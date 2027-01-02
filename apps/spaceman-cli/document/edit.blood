@@ -21,6 +21,19 @@ pub fn edit_config_document_locked<T>(
     })?
 }
 
+priv fn acquire_config_lock(
+    path: str,
+) -> spaceman.store.ConfigLock needs { std.sys.Fs } fails { Error } {
+    try {
+        spaceman.store.ConfigLock.acquire(path)?
+    } catch {
+        error => fail Error {
+            kind: .Io
+            message: "failed to lock $path: ${spaceman.store.format_config_error(error)}"
+        }
+    }
+}
+
 /// `edit_config_document_locked` for an edit that removes rules: `edit` returns the zero-based
 /// positions, in the file as read, of the removed rules (`.None` for no change). Those entries
 /// leave the file with their own attached comments even when another rule holds equal values.
@@ -28,11 +41,7 @@ pub fn edit_config_document_locked_removing<T>(
     path: str,
     edit: (mut spaceman.config.Document) -> std.Result<(T, Option<Vec<u64>>), Error>,
 ) -> T needs { std.sys.Fs } fails { Error } {
-    let lock = try {
-        spaceman.store.ConfigLock.acquire(path)?
-    } catch {
-        error => fail Error { kind: .Io, message: "failed to lock $path: ${spaceman.store.format_config_error(error)}" }
-    }
+    let lock = acquire_config_lock(path)?
     defer spaceman.store.ConfigLock.release(move lock)
 
     let source = read_config_source(path)?
@@ -47,12 +56,12 @@ pub fn edit_config_document_locked_removing<T>(
     result
 }
 
-priv fn commit_config_document_edit(
+priv fn prepare_config_document_edit(
     path: str,
     source: Option<str>,
     document: spaceman.config.Document,
     removed_rules: [u64],
-) needs { std.sys.Fs } fails { Error } {
+) -> Option<str> fails { Error } {
     let rendered = render_config_document_toml(document)?
     let text = match source {
         .None => rendered
@@ -77,13 +86,29 @@ priv fn commit_config_document_edit(
         .Some(existing) => existing == text
         .None => false
     }
-    if !unchanged {
-        let bytes = std.bytes.of_str(text)
-        try {
-            spaceman.store.write_config_atomic(path, bytes)?
-        } catch {
-            error => fail Error { kind: .Io, message: "failed to write $path: ${spaceman.store.format_config_error(error)}" }
-        }
+    if unchanged { .None } else { .Some(move text) }
+}
+
+priv fn write_config_document_text(
+    path: str,
+    text: str,
+) needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    try {
+        spaceman.store.write_config_atomic(path, bytes)?
+    } catch {
+        error => fail Error { kind: .Io, message: "failed to write $path: ${spaceman.store.format_config_error(error)}" }
+    }
+}
+
+priv fn commit_config_document_edit(
+    path: str,
+    source: Option<str>,
+    document: spaceman.config.Document,
+    removed_rules: [u64],
+) needs { std.sys.Fs } fails { Error } {
+    if prepare_config_document_edit(path, source, document, removed_rules)? is .Some(text) {
+        write_config_document_text(path, text)?
     }
 }
 

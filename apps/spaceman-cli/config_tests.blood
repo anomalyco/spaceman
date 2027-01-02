@@ -932,3 +932,330 @@ test "config_gets_sets_shows_and_resets_float_new_windows" {
         assert !read_test_config(path)?.contains("float_new_windows")
     }
 }
+
+priv fn restore_dir_mode_and_close(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.set_file_mode(fd, 0o700u32) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn read_test_beta_override(
+    updates_dir: str,
+    version: str,
+) -> Option<spaceman.UpdateChannel> needs { std.sys.Fs } {
+    spaceman.store.read_beta_channel_override_at(
+        updates_dir,
+        version,
+        { candidate => release.is_version(candidate) },
+    )
+}
+
+test "config_set_and_reset_update_channel_sync_beta_override_marker" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-beta-override")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let version = "0.4.0-beta.7"
+        let beta: Option<str> = .Some("0.4.0-beta.7")
+
+        // Relative updates dir joins onto resolved cwd.
+        let cwd = std.sys.Fs.resolve(".")?
+        assert absolutize_updates_dir("rel/updates")? == std.path.join(cwd, "rel/updates")
+        assert absolutize_updates_dir("/abs/updates")? == "/abs/updates"
+
+        provide { std.sys.Env.Test } {
+            // 1. Unstamped and invalid beta versions never create `updates/` or a marker.
+            let unstamped_dir = std.path.join(root, "unstamped")
+            let unstamped_updates = std.path.join(unstamped_dir, "updates")
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", unstamped_dir)
+            let u1 = run_config("spaceman", ["set", "update_channel", "dev"], .None)
+            assert u1.exit_code == 0
+            assert !(std.sys.Fs.exists(unstamped_updates)?)
+            let u2 = run_config(
+                "spaceman",
+                ["set", "update_channel", "stable"],
+                .None,
+                .Some("0.4.0+bad"),
+            )
+            assert u2.exit_code == 0
+            assert !(std.sys.Fs.exists(unstamped_updates)?)
+
+            // 2. Fresh nonexistent support dir on a beta build: reset does not create `updates/`,
+            // then set creates `updates/` (0700) and `beta-channel-override` (0600).
+            let support = std.path.join(root, "beta-support")
+            let config_path = std.path.join(support, "config.toml")
+            let updates = std.path.join(support, "updates")
+            let marker = std.path.join(updates, spaceman.store.BETA_CHANNEL_OVERRIDE_FILE)
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", support)
+
+            let reset_empty = run_config(
+                "spaceman",
+                ["reset", "update_channel"],
+                .None,
+                beta,
+            )
+            assert reset_empty.exit_code == 0
+            assert !(std.sys.Fs.exists(updates)?)
+
+            let set_stable = run_config(
+                "spaceman",
+                ["set", "update_channel", "stable"],
+                .None,
+                beta,
+            )
+            assert set_stable.exit_code == 0
+            assert set_stable.stdout == .Some("set update_channel = stable")
+            assert (std.sys.Fs.lstat(updates)?.mode & 0o777u16) == 0o700u16
+            assert (std.sys.Fs.lstat(marker)?.mode & 0o777u16) == 0o600u16
+            assert read_test_config(marker)? == "stable\t0.4.0-beta.7\n"
+            assert read_test_beta_override(updates, version) == .Some(.Stable)
+
+            // 3. Leftover `update_channel = "stable"` without a marker still writes the marker.
+            std.sys.Fs.remove(marker)?
+            let before_stable = read_test_config(config_path)?
+            let re_set = run_config(
+                "spaceman",
+                ["set", "update_channel", "stable"],
+                .None,
+                beta,
+            )
+            assert re_set.exit_code == 0
+            assert read_test_config(config_path)? == before_stable
+            assert read_test_beta_override(updates, version) == .Some(.Stable)
+
+            // 4. `settings.update_channel` and `--json` switch the marker to `dev`; `beta` stays
+            // rejected (config.toml v1 schema is `stable | dev`).
+            let .Some(set_dev) = dispatch_at(
+                "spaceman",
+                "config",
+                ["set", "settings.update_channel", "dev", "--json"],
+                .None,
+                VERSION,
+                beta,
+            ) else {
+                assert false
+                return
+            }
+            assert set_dev.exit_code == 0
+            let dev_json = parse_stdout_json(set_dev)?
+            assert dev_json.get("key")?.as_str() == .Some("update_channel")
+            assert dev_json.get("value")?.as_str() == .Some("dev")
+            assert read_test_beta_override(updates, version) == .Some(.Dev)
+
+            let bad_beta = run_config(
+                "spaceman",
+                ["set", "update_channel", "beta"],
+                .None,
+                beta,
+            )
+            assert bad_beta.exit_code == 1
+            assert read_test_beta_override(updates, version) == .Some(.Dev)
+
+            // 5. `reset settings.update_channel` clears both `config.toml` and the marker, and
+            // resetting again when `update_channel` is already unset removes a stale marker.
+            let reset_dev = run_config(
+                "spaceman",
+                ["reset", "settings.update_channel"],
+                .None,
+                beta,
+            )
+            assert reset_dev.exit_code == 0
+            assert reset_dev.stdout == .Some("reset update_channel = stable")
+            assert !spaceman.store.load_config_at(config_path)?.update_channel_explicit()
+            assert !(std.sys.Fs.exists(marker)?)
+
+            spaceman.store.write_beta_channel_override_at(
+                updates,
+                .Stable,
+                version,
+                { candidate => release.is_version(candidate) },
+            )?
+            let reset_stale = run_config(
+                "spaceman",
+                ["reset", "update_channel", "--json"],
+                .None,
+                beta,
+            )
+            assert reset_stale.exit_code == 0
+            let reset_json = parse_stdout_json(reset_stale)?
+            assert reset_json.get("key")?.as_str() == .Some("update_channel")
+            assert reset_json.get("value")?.as_str() == .Some("stable")
+            assert !(std.sys.Fs.exists(marker)?)
+
+            // 6. Explicit `path_override` and `SPACEMAN_CONFIG` pointing at a scratch file never
+            // touch the live `updates/beta-channel-override` (even with unset HOME or invalid
+            // UTF-8 `SPACEMAN_APPLICATION_SUPPORT`).
+            let scratch = std.path.join(root, "scratch.toml")
+            let via_override = run_config(
+                "spaceman",
+                ["set", "update_channel", "dev"],
+                .Some(scratch.clone()),
+                beta,
+            )
+            assert via_override.exit_code == 0
+            assert !(std.sys.Fs.exists(marker)?)
+
+            std.sys.Env.Test.set("SPACEMAN_CONFIG", scratch)
+            let via_env = run_config(
+                "spaceman",
+                ["set", "update_channel", "stable"],
+                .None,
+                beta,
+            )
+            assert via_env.exit_code == 0
+            assert !(std.sys.Fs.exists(marker)?)
+
+            std.sys.Env.Test.set_bytes("SPACEMAN_APPLICATION_SUPPORT", [0xFFu8])?
+            let via_bad_support = run_config(
+                "spaceman",
+                ["set", "update_channel", "dev"],
+                .None,
+                beta,
+            )
+            assert via_bad_support.exit_code == 0
+            std.sys.Env.Test.unset("SPACEMAN_APPLICATION_SUPPORT")
+            std.sys.Env.Test.unset("HOME")
+            let via_no_home = run_config(
+                "spaceman",
+                ["set", "update_channel", "stable"],
+                .None,
+                beta,
+            )
+            assert via_no_home.exit_code == 0
+            assert !(std.sys.Fs.exists(marker)?)
+
+            // 7. `SPACEMAN_CONFIG` pointing at the active support `config.toml` (including via a
+            // symlinked parent alias before `config.toml` exists) does sync the marker.
+            let alias_support = std.path.join(root, "beta-alias")
+            std.sys.Fs.symlink(support, alias_support)?
+            std.sys.Fs.remove(config_path)?
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", support)
+            std.sys.Env.Test.set("SPACEMAN_CONFIG", std.path.join(alias_support, "config.toml"))
+            let via_alias = run_config(
+                "spaceman",
+                ["set", "update_channel", "dev"],
+                .None,
+                beta,
+            )
+            assert via_alias.exit_code == 0
+            assert read_test_beta_override(updates, version) == .Some(.Dev)
+            std.sys.Env.Test.unset("SPACEMAN_CONFIG")
+
+            // 8. Invalid `config.toml` fails without creating `updates/` or altering the marker.
+            let broken_dir = std.path.join(root, "broken-support")
+            let broken_config = std.path.join(broken_dir, "config.toml")
+            write_test_config(broken_dir, broken_config, "version = [\n")?
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", broken_dir)
+            assert run_config(
+                "spaceman",
+                ["set", "update_channel", "stable"],
+                .None,
+                beta,
+            ).exit_code == 1
+            assert !(std.sys.Fs.exists(std.path.join(broken_dir, "updates"))?)
+
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", support)
+            std.sys.Fs.write(config_path, std.bytes.of_str("version = [\n"))?
+            assert run_config(
+                "spaceman",
+                ["set", "update_channel", "stable"],
+                .None,
+                beta,
+            ).exit_code == 1
+            assert run_config(
+                "spaceman",
+                ["reset", "update_channel"],
+                .None,
+                beta,
+            ).exit_code == 1
+            assert read_test_beta_override(updates, version) == .Some(.Dev)
+
+            // 9. Symlinked `updates` dir refuses `set` and `reset` without modifying `config.toml`
+            // or unlinking the symlink target's marker.
+            let sym_support = std.path.join(root, "sym-support")
+            let sym_config = std.path.join(sym_support, "config.toml")
+            let sym_initial = "version = 1\n[settings]\nupdate_channel = \"dev\"\n"
+            write_test_config(sym_support, sym_config, sym_initial)?
+            std.sys.Fs.symlink(updates, std.path.join(sym_support, "updates"))?
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", sym_support)
+            assert run_config(
+                "spaceman",
+                ["set", "update_channel", "stable"],
+                .None,
+                beta,
+            ).exit_code == 1
+            assert read_test_config(sym_config)? == sym_initial
+            assert read_test_beta_override(updates, version) == .Some(.Dev)
+            assert run_config(
+                "spaceman",
+                ["reset", "update_channel"],
+                .None,
+                beta,
+            ).exit_code == 1
+            assert read_test_config(sym_config)? == sym_initial
+            assert read_test_beta_override(updates, version) == .Some(.Dev)
+
+            // 10. Failed `config.toml` write (symlink into a `0500` directory, skipped under root)
+            // rolls the marker back to absent or to the prior override channel.
+            let rb_support = std.path.join(root, "rollback-support")
+            let rb_updates = std.path.join(rb_support, "updates")
+            let rb_marker = std.path.join(rb_updates, spaceman.store.BETA_CHANNEL_OVERRIDE_FILE)
+            let ro_dir = std.path.join(root, "ro-dotfiles")
+            let ro_config = std.path.join(ro_dir, "config.toml")
+            std.sys.Fs.make_dir_all(rb_support)?
+            write_test_config(ro_dir, ro_config, "version = 1\n")?
+            std.sys.Fs.symlink(ro_config, std.path.join(rb_support, "config.toml"))?
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", rb_support)
+            let ro_fd = std.sys.Fs.open(ro_dir, .Read)?
+            defer restore_dir_mode_and_close(move ro_fd)
+            std.sys.set_file_mode(ro_fd, 0o500u32)?
+            let probe_file = std.path.join(ro_dir, "probe")
+            if (try std.sys.Fs.write(probe_file, std.bytes.of_str("x"))).is_err() {
+                let fail_none = run_config(
+                    "spaceman",
+                    ["set", "update_channel", "dev"],
+                    .None,
+                    beta,
+                )
+                assert fail_none.exit_code == 1
+                assert require_stderr(fail_none)?.contains("failed to write")
+                assert std.sys.Fs.exists(rb_updates)?
+                assert !(std.sys.Fs.exists(rb_marker)?)
+
+                spaceman.store.write_beta_channel_override_at(
+                    rb_updates,
+                    .Stable,
+                    version,
+                    { candidate => release.is_version(candidate) },
+                )?
+                let fail_prior = run_config(
+                    "spaceman",
+                    ["set", "update_channel", "dev"],
+                    .None,
+                    beta,
+                )
+                assert fail_prior.exit_code == 1
+                assert require_stderr(fail_prior)?.contains("failed to write")
+                assert read_test_beta_override(rb_updates, version) == .Some(.Stable)
+
+                // Also verify `reset` restores the prior marker when rewriting `config.toml` fails.
+                std.sys.set_file_mode(ro_fd, 0o700u32)?
+                std.sys.Fs.write(
+                    ro_config,
+                    std.bytes.of_str("version = 1\n[settings]\nupdate_channel = \"stable\"\n"),
+                )?
+                std.sys.set_file_mode(ro_fd, 0o500u32)?
+                let fail_reset = run_config(
+                    "spaceman",
+                    ["reset", "update_channel"],
+                    .None,
+                    beta,
+                )
+                assert fail_reset.exit_code == 1
+                assert require_stderr(fail_reset)?.contains("failed to write")
+                assert read_test_beta_override(rb_updates, version) == .Some(.Stable)
+            } else {
+                std.sys.Fs.remove(probe_file) ?? ()
+            }
+        }
+    }
+}

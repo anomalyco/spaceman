@@ -384,3 +384,43 @@ test "dev_cli_support_isolation_and_stateless_classification" {
         }
     }
 }
+
+test "beta_cli_version_and_config_write_classification" {
+    let empty: Vec<std.bytes.Bytes> = []
+    assert !is_config_write_invocation(empty)
+    assert !is_config_write_invocation([raw_arg("config")])
+    assert !is_config_write_invocation([raw_arg("config"), raw_arg("get"), raw_arg("update_channel")])
+    assert !is_config_write_invocation([raw_arg("config"), raw_arg("show")])
+    assert !is_config_write_invocation([raw_arg("config"), raw_arg("path")])
+    assert !is_config_write_invocation([raw_arg("ctl"), raw_arg("set")])
+    assert !is_config_write_invocation([raw_arg("config"), std.bytes.Bytes.from_vec([0xFFu8])])
+    assert is_config_write_invocation([
+        raw_arg("config"),
+        raw_arg("set"),
+        raw_arg("update_channel"),
+        raw_arg("stable"),
+    ])
+    assert is_config_write_invocation([
+        raw_arg("config"),
+        raw_arg("reset"),
+        raw_arg("settings.update_channel"),
+    ])
+
+    assert resolve_beta_cli_version(
+        .Some(spaceman.store.RELEASE_BUNDLE_ID),
+        .Some("0.4.0-beta.7"),
+    ) == .Some("0.4.0-beta.7")
+    assert resolve_beta_cli_version(
+        .Some(spaceman.store.DEV_BUNDLE_ID),
+        .Some("0.4.0-beta.7"),
+    ).is_none()
+    assert resolve_beta_cli_version(.None, .Some("0.4.0-beta.7")).is_none()
+    assert resolve_beta_cli_version(
+        .Some(spaceman.store.RELEASE_BUNDLE_ID),
+        .Some("0.4.0+bad"),
+    ).is_none()
+    assert resolve_beta_cli_version(
+        .Some(spaceman.store.RELEASE_BUNDLE_ID),
+        .None,
+    ).is_none()
+}

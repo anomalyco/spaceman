@@ -410,6 +410,7 @@ pub fn run_config(
     executable: str,
     args: [str],
     path_override: Option<str>,
+    beta_version: Option<str> = .None,
 ) -> Outcome needs { std.sys.Env, std.sys.Fs } {
     if args.is_empty() {
         return Outcome.usage(config_help(executable))
@@ -424,8 +425,8 @@ pub fn run_config(
         "path" => try run_config_path(rest.view_of(), path_override)
         "show" => try run_config_show(rest.view_of(), path_override)
         "get" => try run_config_get(rest.view_of(), path_override)
-        "set" => try run_config_set(rest.view_of(), path_override)
-        "reset" => try run_config_reset(rest.view_of(), path_override)
+        "set" => try run_config_set(rest.view_of(), path_override, beta_version)
+        "reset" => try run_config_reset(rest.view_of(), path_override, beta_version)
         "check" => try run_config_check(rest.view_of(), path_override)
         _ => {
             return Outcome.usage(
@@ -676,18 +677,201 @@ priv fn apply_config_set_at(
     }
 }
 
+priv struct BetaOverrideTarget {
+    priv updates_dir: str
+    priv version: str
+}
+
+priv fn absolutize_updates_dir(updates_dir: str) -> str needs { std.sys.Fs } fails { Error } {
+    if std.path.is_abs(updates_dir) {
+        return updates_dir.clone()
+    }
+    let cwd = match try std.sys.Fs.resolve(".") {
+        .Ok(resolved) => resolved
+        .Err(error) => fail Error {
+            kind: .Io
+            message: "could not resolve relative updates directory: ${spaceman.store.format_os_error(error)}"
+        }
+    }
+    std.path.join(cwd, updates_dir)
+}
+
+/// Resolves the `updates/` directory and validated running beta version when editing the active
+/// Application Support `config.toml` on a `beta`-stamped `anomaly.spaceman` build. Explicit
+/// `path_override` calls and `SPACEMAN_CONFIG` pointing at a different file return `.None` so
+/// editing a scratch config never mutates the live `updates/beta-channel-override` marker.
+priv fn resolve_beta_override_target(
+    path_override: Option<str>,
+    resolved_config_path: str,
+    beta_version: Option<str>,
+) -> Option<BetaOverrideTarget> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if path_override.is_some() {
+        return .None
+    }
+    let .Some(version) = beta_version else {
+        return .None
+    }
+    if !release.is_version(version) {
+        return .None
+    }
+    let has_config_env = match try std.sys.Env.var_strict("SPACEMAN_CONFIG") {
+        .Ok(value) => value.is_some()
+        .Err(_) => fail Error { message: "SPACEMAN_CONFIG must be valid UTF-8" }
+    }
+    if has_config_env {
+        let .Ok(.Some(default_config)) =
+            try spaceman.store.application_support_path("config.toml")
+        else {
+            return .None
+        }
+        if !spaceman.store.is_same_config_target(resolved_config_path, default_config) {
+            return .None
+        }
+    }
+    let raw_updates = match try spaceman.store.application_support_path(
+        spaceman.store.UPDATES_DIR_NAME,
+    ) {
+        .Ok(.Some(dir)) => dir
+        .Ok(.None) => return .None
+        .Err(error) => fail Error { message: error.to_str() }
+    }
+    let updates_dir = absolutize_updates_dir(raw_updates)?
+    .Some(BetaOverrideTarget { updates_dir, version: version.clone() })
+}
+
+priv fn restore_beta_override(
+    target: BetaOverrideTarget,
+    previous: Option<spaceman.UpdateChannel>,
+) needs { std.sys.Fs } {
+    match previous {
+        .Some(prior_channel) => {
+            match try spaceman.store.write_beta_channel_override_at(
+                target.updates_dir,
+                prior_channel,
+                target.version,
+                { candidate => release.is_version(candidate) },
+            ) {
+                .Ok(()) | .Err(_) => {}
+            }
+        }
+        .None => {
+            match try spaceman.store.clear_beta_channel_override_at(target.updates_dir) {
+                .Ok(_) | .Err(_) => {}
+            }
+        }
+    }
+}
+
+priv fn apply_beta_update_channel_set_at(
+    path: str,
+    target: BetaOverrideTarget,
+    format: OutputFormat,
+    key_name: str,
+    channel: spaceman.UpdateChannel,
+) -> str needs { std.sys.Fs } fails { Error } {
+    let lock = acquire_config_lock(path)?
+    defer spaceman.store.ConfigLock.release(move lock)
+
+    let source = read_config_source(path)?
+    let doc = parse_config_document_from_source(path, source)?
+    let (text, value) = apply_setting_value(mut doc, key_name, .UpdateChannel(channel))?
+    let pending_text = prepare_config_document_edit(path, source, doc, [])?
+
+    let previous = spaceman.store.read_beta_channel_override_at(
+        target.updates_dir,
+        target.version,
+        { candidate => release.is_version(candidate) },
+    )
+    match try spaceman.store.write_beta_channel_override_at(
+        target.updates_dir,
+        channel,
+        target.version,
+        { candidate => release.is_version(candidate) },
+    ) {
+        .Ok(()) => {}
+        .Err(error) => fail Error { kind: .Io, message: error.to_str() }
+    }
+    if pending_text is .Some(rendered) {
+        match try write_config_document_text(path, rendered) {
+            .Ok(()) => {}
+            .Err(error) => {
+                restore_beta_override(target, previous)
+                fail error
+            }
+        }
+    }
+
+    if format == .Json {
+        format_setting_json(.Some(path.clone()), key_name, value)?
+    } else {
+        text
+    }
+}
+
+priv fn apply_beta_update_channel_reset_at(
+    path: str,
+    target: BetaOverrideTarget,
+    format: OutputFormat,
+    key: ConfigKey,
+    key_name: str,
+) -> str needs { std.sys.Fs } fails { Error } {
+    let lock = acquire_config_lock(path)?
+    defer spaceman.store.ConfigLock.release(move lock)
+
+    let source = read_config_source(path)?
+    let doc = parse_config_document_from_source(path, source)?
+    let pending_text: Option<str> = if doc.settings.update_channel.is_some() {
+        doc.settings.update_channel = .None
+        prepare_config_document_edit(path, source, doc, [])?
+    } else {
+        .None
+    }
+    let (effective, value) = key.read(doc)
+    let previous = spaceman.store.read_beta_channel_override_at(
+        target.updates_dir,
+        target.version,
+        { candidate => release.is_version(candidate) },
+    )
+    match try spaceman.store.clear_beta_channel_override_at(target.updates_dir) {
+        .Ok(_) => {}
+        .Err(error) => fail Error { kind: .Io, message: error.to_str() }
+    }
+    if pending_text is .Some(rendered) {
+        match try write_config_document_text(path, rendered) {
+            .Ok(()) => {}
+            .Err(error) => {
+                restore_beta_override(target, previous)
+                fail error
+            }
+        }
+    }
+
+    if format == .Json {
+        format_setting_json(.Some(path.clone()), key_name, value)?
+    } else {
+        "reset $key_name = $effective"
+    }
+}
+
 priv fn run_config_set(
     args: [str],
     path_override: Option<str>,
+    beta_version: Option<str>,
 ) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
     let (format, key_name, parsed_value) = parse_config_set_args(args)?
     let path = resolve_config_path(path_override)?
+    if parsed_value is .UpdateChannel(channel) {
+        if resolve_beta_override_target(path_override, path, beta_version)? is .Some(target) {
+            return apply_beta_update_channel_set_at(path, target, format, key_name, channel)?
+        }
+    }
     apply_config_set_at(path, format, key_name, parsed_value)?
 }
 
 priv fn run_config_reset(
     args: [str],
     path_override: Option<str>,
+    beta_version: Option<str>,
 ) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
     let (format, positional) = split_json_flag(args)?
     if positional.len() != 1 {
@@ -696,6 +880,11 @@ priv fn run_config_reset(
     let key = ConfigKey.parse(positional[0])?
     let key_name = key.to_str()
     let path = resolve_config_path(path_override)?
+    if key is .Setting(setting) && setting == .UpdateChannel {
+        if resolve_beta_override_target(path_override, path, beta_version)? is .Some(target) {
+            return apply_beta_update_channel_reset_at(path, target, format, key, key_name)?
+        }
+    }
 
     let (text, value) = edit_config_document_locked(path, { mut doc: spaceman.config.Document =>
         let changed = match key {

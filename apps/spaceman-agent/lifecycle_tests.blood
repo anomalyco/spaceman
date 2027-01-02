@@ -1,0 +1,1051 @@
+/// Deterministic Linux-runnable unit tests for `pump_main_loop` in `lifecycle.blood`: startup
+/// wiring (untrusted, Setup failure, deep link), event-poll and pump failure-streak deduplication,
+/// toast draining, single-shot stop-signal quit, hotkey-hold ordering around fast actions and
+/// config probes, `Updater.step` rejection sync and immediate tick, and display-sleep pacing.
+namespace spaceman_agent
+
+priv const LIFECYCLE_TEST_MAX_PUMPS: u64 = 24u64
+priv const LIFECYCLE_TEST_NS_PER_MS: u64 = 1_000_000u64
+
+@derive(Copy, Eq, Show)
+priv enum LifecyclePollStep {
+    Empty
+    Fail
+    Sticky { flags: spaceman.macos.StickyFlags }
+}
+
+@derive(Copy, Eq, Show)
+priv enum LifecycleAutoRestore {
+    Immediate
+    Hold
+}
+
+priv struct LifecyclePumpStep {
+    priv advance_ms: u64 = 0u64
+    priv fail_pump: bool = false
+    priv set_stop_requested: Option<bool> = .None
+    priv set_displays_asleep: Option<bool> = .None
+    priv set_recording: Option<bool> = .None
+    priv set_updater_changed: bool = false
+    priv set_updater_status: Option<spaceman.runtime.UiUpdateStatus> = .None
+    priv set_updater_detail: Option<str> = .None
+    priv set_updater_switch_sha: Option<str> = .None
+    priv set_worker_ready_in_updater: bool = false
+    priv queue_open_settings_action: bool = false
+    priv queue_toast: Option<str> = .None
+    priv queue_probe_config: Option<str> = .None
+    priv queue_restored: bool = false
+    priv next_poll: Option<LifecyclePollStep> = .None
+}
+
+priv struct LifecycleSpyState {
+    priv polls: Vec<LifecyclePollStep> = []
+    priv poll_index: u64 = 0u64
+    priv pump_steps: Vec<LifecyclePumpStep> = []
+    priv pumps: Vec<(u32, u32)> = []
+    priv stop_requested: bool = false
+    priv fail_settings: bool = false
+    priv fail_onboarding: bool = false
+    priv settings_opens: Vec<Option<spaceman.DeepLink.Pane>> = []
+    priv onboarding_opens: u64 = 0u64
+    priv status_lines: Vec<str> = []
+    priv toasts_shown: Vec<spaceman.runtime.UiHudEvent.Toast> = []
+    priv displays_asleep: bool = false
+    priv displays_asleep_calls: u64 = 0u64
+    priv displays_asleep_calls_at_pump: Vec<u64> = []
+    priv trusted: bool = true
+    priv auto_restore: LifecycleAutoRestore = .Immediate
+    priv restore_sent_count: u64 = 0u64
+    priv quit_actions_received: u64 = 0u64
+    priv updater_changed_next: bool = false
+    priv updater_status: spaceman.runtime.UiUpdateStatus = .SourceBuild
+    priv updater_detail: Option<str> = .None
+    priv updater_switch_sha: Option<str> = .None
+    priv updater_revision: u64 = 0u64
+    priv set_worker_ready_in_updater: bool = false
+    priv registrations: u64 = 0u64
+    priv planned_modifiers: Vec<spaceman.Modifiers> = []
+    priv trace: Vec<str> = []
+    priv hit_safety_cap: bool = false
+    priv probe_seq: i64 = 1i64
+}
+
+priv fn release_lifecycle_spy_state(
+    move state: std.sync.Shared<std.sync.Mutex<LifecycleSpyState>>,
+) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn lifecycle_test_keyboard_layout() -> spaceman.KeyboardLayout {
+    let primary: [spaceman.KeyboardLayout.KeyOutput; 9] = [
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x04, character: std.text.Char('h') },
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x26, character: std.text.Char('j') },
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x28, character: std.text.Char('k') },
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x25, character: std.text.Char('l') },
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x0b, character: std.text.Char('b') },
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x09, character: std.text.Char('v') },
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x18, character: std.text.Char('=') },
+        spaceman.KeyboardLayout.KeyOutput {
+            key_code: 0x18
+            character: std.text.Char('+')
+            shift: true
+        },
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x45, character: std.text.Char('+') },
+    ]
+    spaceman.KeyboardLayout.new(
+        spaceman.KeyboardLayout.Fingerprint {
+            selected_source: "test"
+            layout_source: "test-layout"
+            ascii_source: "test-ascii"
+            primary_layout_hash: 1
+            ascii_layout_hash: 2
+        },
+        std.slice.to_vec(primary),
+        [],
+        [],
+    )
+}
+
+priv layer Clock.LifecycleManual(
+    move now_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+): std.sys.Clock {
+    defer release_atomic_u64(move now_ns)
+
+    fn now() -> u64 {
+        now_ns.with { cell => cell.load(.Acquire) }
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 1_700_000_000_000_000_000i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0i64
+    }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer Platform.LifecycleSpy(
+    move spy: std.sync.Shared<std.sync.Mutex<LifecycleSpyState>>,
+): spaceman.macos.Platform needs { spaceman.macos.Platform } {
+    defer release_lifecycle_spy_state(move spy)
+
+    fn accessibility_trusted() -> bool {
+        spy.with_mutex { s => s.trusted }
+    }
+    fn displays_asleep() -> bool {
+        spy.with_mutex { mut s =>
+            s.displays_asleep_calls += 1u64
+            s.displays_asleep
+        }
+    }
+    ..
+}
+
+priv layer Updater.LifecycleSpy(
+    move spy: std.sync.Shared<std.sync.Mutex<LifecycleSpyState>>,
+    move worker_ready: std.sync.Shared<std.sync.Atomic<bool>>,
+): Updater {
+    defer release_lifecycle_spy_state(move spy)
+    defer release_atomic_bool(move worker_ready)
+
+    fn status() -> spaceman.runtime.UiUpdateStatus {
+        spy.with_mutex { s => s.updater_status.clone() }
+    }
+    fn detail() -> Option<str> {
+        spy.with_mutex { s => s.updater_detail.clone() }
+    }
+    fn switch_sha256() -> Option<str> {
+        spy.with_mutex { s => s.updater_switch_sha.clone() }
+    }
+    fn revision() -> u64 {
+        spy.with_mutex { s => s.updater_revision }
+    }
+    fn is_ready() -> bool { false }
+    fn check_now() {}
+    fn confirm_switch_for(_sha256: str) {}
+    fn open_download() {}
+    fn install() -> spaceman.runtime.InstallOutcome fails { spaceman.runtime.LoopHost.Error } {
+        fail spaceman.runtime.LoopHost.Error { kind: .Ui, message: "unused in lifecycle test" }
+    }
+    fn install_on_quit() {}
+    fn step(_now: std.time.Instant) -> bool {
+        let (changed, wake_worker) = spy.with_mutex { mut s =>
+            let flag = s.updater_changed_next
+            s.updater_changed_next = false
+            let wake = s.set_worker_ready_in_updater
+            s.set_worker_ready_in_updater = false
+            (flag, wake)
+        }
+        if wake_worker {
+            worker_ready.with { cell => cell.store(true, .Release) }
+        }
+        changed
+    }
+    fn shutdown() {}
+}
+
+priv layer InputPort.LifecycleSpy(
+    move spy: std.sync.Shared<std.sync.Mutex<LifecycleSpyState>>,
+): spaceman.InputPort {
+    defer release_lifecycle_spy_state(move spy)
+
+    fn plan(
+        workspaces: [spaceman.WorkspaceId],
+        shortcuts: spaceman.Shortcuts,
+    ) -> spaceman.HotkeyPlan fails { spaceman.InputPort.Error } {
+        let modifier = shortcuts.modifier
+        spy.with_mutex { mut s =>
+            s.planned_modifiers.push(modifier)
+        }
+        let current = lifecycle_test_keyboard_layout()
+        match try spaceman.HotkeyPlan.build(current, workspaces, shortcuts) {
+            .Ok(planned) => move planned
+            .Err(error) => fail spaceman.InputPort.Error {
+                kind: .Plan
+                message: move error.message
+            }
+        }
+    }
+    fn register(
+        move plan: spaceman.HotkeyPlan,
+    ) -> (spaceman.HotkeyRegistrationId, spaceman.HotkeyTable) fails { spaceman.InputPort.Error } {
+        let id = spy.with_mutex { mut s =>
+            s.registrations += 1u64
+            s.trace.push("register")
+            spaceman.HotkeyRegistrationId.from_raw(s.registrations)
+        }
+        (id, spaceman.HotkeyTable.registered(move plan))
+    }
+    fn unregister(_id: spaceman.HotkeyRegistrationId) {
+        spy.with_mutex { mut s =>
+            s.trace.push("unregister")
+        }
+    }
+    fn layout() -> spaceman.KeyboardLayout.Fingerprint fails { spaceman.InputPort.Error } {
+        lifecycle_test_keyboard_layout().fingerprint().to_owned()
+    }
+    fn listen() {}
+    fn secure_input() -> bool { false }
+    fn secure_input_holder() -> Option<spaceman.SecureInputHolder> { .None }
+    fn modifiers() -> spaceman.InputPort.PointerModifiers {
+        spaceman.InputPort.PointerModifiers { modifiers: spaceman.Modifiers {} }
+    }
+    fn log(_line: str) {}
+    fn journal(move _event: spaceman.JournalEvent) {}
+    fn toast(_message: str) {}
+    fn menu_line(_line: Option<str>) {}
+}
+
+priv layer LoopHost.LifecycleTap(
+    move spy: std.sync.Shared<std.sync.Mutex<LifecycleSpyState>>,
+): spaceman.runtime.LoopHost needs { spaceman.runtime.LoopHost } {
+    defer release_lifecycle_spy_state(move spy)
+
+    fn try_recv_action() -> Option<spaceman.runtime.Action> {
+        let item = spaceman.runtime.LoopHost.try_recv_action()
+        if item is .Some(.Ui { action: .Quit }) {
+            spy.with_mutex { mut s => s.quit_actions_received += 1u64 }
+        }
+        item
+    }
+    ..
+}
+
+priv linear struct LifecyclePumpDriver {
+    priv spy: std.sync.Shared<std.sync.Mutex<LifecycleSpyState>>
+    priv now_ns: std.sync.Shared<std.sync.Atomic<u64>>
+    priv main_state: std.sync.Shared<std.sync.Mutex<MainHostState>>
+    priv worker_cmd_rx: std.sync.Channel<spaceman.runtime.WorkerCommand>
+    priv worker_res_tx: std.sync.Sink<spaceman.runtime.WorkerResult>
+    priv toast_tx: std.sync.Sink<spaceman.runtime.UiHudEvent.Toast>
+    priv probe_tx: std.sync.Sink<ProbeOutput>
+    priv worker_ready: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn release_lifecycle_pump_driver(move driver: LifecyclePumpDriver) {
+    let LifecyclePumpDriver {
+        spy,
+        now_ns,
+        main_state,
+        worker_cmd_rx,
+        worker_res_tx,
+        toast_tx,
+        probe_tx,
+        worker_ready,
+    } = move driver
+    std.sync.Shared.release_atomic(move worker_ready)
+    std.sync.Sink.release(move probe_tx)
+    std.sync.Sink.release(move toast_tx)
+    std.sync.Sink.release(move worker_res_tx)
+    std.sync.Channel.release(move worker_cmd_rx)
+    std.sync.Shared.release_mutex(move main_state)
+    std.sync.Shared.release_atomic(move now_ns)
+    std.sync.Shared.release_mutex(move spy)
+}
+
+priv fn lifecycle_drain_worker_commands(
+    driver: LifecyclePumpDriver,
+    auto_restore: LifecycleAutoRestore,
+) {
+    loop {
+        let .Some(cmd) = driver.worker_cmd_rx.try_recv().ok() else {
+            break
+        }
+        if cmd is .RestoreAll {
+            driver.spy.with_mutex { mut s => s.restore_sent_count += 1u64 }
+            if auto_restore is .Immediate {
+                match driver.worker_res_tx.send(.Restored { failed: 0u64, inaccessible: 0u64 }) {
+                    .Ok(()) | .Err(_) => {}
+                }
+                driver.worker_ready.with { cell => cell.store(true, .Release) }
+            }
+        }
+    }
+}
+
+priv layer Host.LifecycleSpy(
+    move driver: LifecyclePumpDriver,
+): spaceman.macos.Host needs { spaceman.macos.Host } {
+    defer release_lifecycle_pump_driver(move driver)
+
+    fn poll_events() -> spaceman.macos.EventBatch fails { spaceman.macos.Error } {
+        let step: LifecyclePollStep = driver.spy.with_mutex { mut s =>
+            if s.poll_index < s.polls.len() {
+                let chosen = s.polls[s.poll_index]
+                s.poll_index += 1u64
+                chosen
+            } else {
+                .Empty
+            }
+        }
+        match step {
+            .Empty => spaceman.macos.EventBatch.empty()
+            .Fail => fail spaceman.macos.Error.unsupported()
+            .Sticky { flags } => spaceman.macos.EventBatch {
+                sticky: flags
+                dropped: 0u32
+                malformed: 0u32
+                events: []
+            }
+        }
+    }
+
+    fn stop_requested() -> bool {
+        driver.spy.with_mutex { s => s.stop_requested }
+    }
+
+    fn apply_status_item(
+        snapshot: spaceman.macos.StatusItem.Snapshot,
+    ) fails { spaceman.macos.Error } {
+        if snapshot.status_line is .Some(line) {
+            let copied = line.clone()
+            driver.spy.with_mutex { mut s => s.status_lines.push(copied.clone()) }
+        }
+    }
+
+    fn apply_hud(command: spaceman.macos.Hud.Command) fails { spaceman.macos.Error } {
+        if command is .Toast { shown, toast, .. } && shown {
+            let copied = toast.clone()
+            driver.spy.with_mutex { mut s => s.toasts_shown.push(copied.clone()) }
+        }
+    }
+
+    fn apply_settings(
+        command: spaceman.macos.SettingsWindow.Command,
+    ) fails { spaceman.macos.Error } {
+        let open_pane: Option<Option<spaceman.DeepLink.Pane>> = match command {
+            .Open { pane, .. } => .Some(pane)
+            .Update | .Close => .None
+        }
+        let should_fail = driver.spy.with_mutex { mut s =>
+            if open_pane is .Some(pane) {
+                s.settings_opens.push(pane)
+                s.trace.push("open_settings")
+            }
+            s.fail_settings
+        }
+        if should_fail {
+            fail spaceman.macos.Error.unsupported()
+        }
+    }
+
+    fn apply_onboarding(
+        command: spaceman.macos.OnboardingWindow.Command,
+    ) fails { spaceman.macos.Error } {
+        let is_open = command is .Open
+        let should_fail = driver.spy.with_mutex { mut s =>
+            if is_open {
+                s.onboarding_opens += 1u64
+            }
+            s.fail_onboarding
+        }
+        if should_fail {
+            fail spaceman.macos.Error.unsupported()
+        }
+    }
+
+    fn pump(timeout_ms: u32, tolerance_ms: u32) fails { spaceman.macos.Error } {
+        let (step, auto_restore, capped, hard_capped, probe_seq) = driver.spy.with_mutex { mut s =>
+            let index = s.pumps.len()
+            s.pumps.push((timeout_ms, tolerance_ms))
+            s.displays_asleep_calls_at_pump.push(s.displays_asleep_calls)
+            let hit_cap = index >= LIFECYCLE_TEST_MAX_PUMPS
+            let over_hard_cap = index >= LIFECYCLE_TEST_MAX_PUMPS + 8u64
+            if hit_cap {
+                s.hit_safety_cap = true
+                s.stop_requested = true
+                s.auto_restore = .Immediate
+            }
+            let next: Option<LifecyclePumpStep> = if index < s.pump_steps.len() {
+                .Some(s.pump_steps[index].clone())
+            } else {
+                .None
+            }
+            if next is .Some(item) {
+                if item.set_stop_requested is .Some(flag) { s.stop_requested = flag }
+                if item.set_displays_asleep is .Some(flag) { s.displays_asleep = flag }
+                if item.set_updater_changed {
+                    s.updater_changed_next = true
+                    s.updater_revision += 1u64
+                }
+                if item.set_updater_status is .Some(status) {
+                    s.updater_status = status.clone()
+                }
+                if item.set_updater_detail is .Some(detail) {
+                    s.updater_detail = .Some(detail.clone())
+                }
+                if item.set_updater_switch_sha is .Some(sha) {
+                    s.updater_switch_sha = .Some(sha.clone())
+                }
+                if item.set_worker_ready_in_updater {
+                    s.set_worker_ready_in_updater = true
+                }
+                if item.next_poll is .Some(poll) {
+                    while s.polls.len() < s.poll_index {
+                        s.polls.push(.Empty)
+                    }
+                    if s.poll_index == s.polls.len() {
+                        s.polls.push(poll)
+                    } else {
+                        s.polls[s.poll_index] = poll
+                    }
+                }
+            }
+            let seq = s.probe_seq
+            s.probe_seq += 1i64
+            (move next, s.auto_restore, hit_cap, over_hard_cap, seq)
+        }
+        assert !hard_capped
+
+        let fail_pump = match move step {
+            .Some(item) => {
+                if item.advance_ms > 0u64 {
+                    let delta = item.advance_ms * LIFECYCLE_TEST_NS_PER_MS
+                    driver.now_ns.with { cell =>
+                        let cur = cell.load(.Acquire)
+                        cell.store(cur + delta, .Release)
+                    }
+                }
+                if item.set_recording is .Some(active) {
+                    driver.main_state.with_mutex { mut s =>
+                        s.settings.recording_active = active
+                        s.settings.recording_dirty = true
+                    }
+                }
+                if item.queue_open_settings_action {
+                    push_host_action(driver.main_state, .Ui { action: .OpenSettings })
+                }
+                if item.queue_toast is .Some(message) {
+                    match driver.toast_tx.send(spaceman.runtime.UiHudEvent.Toast.paused(message)) {
+                        .Ok(()) | .Err(_) => {}
+                    }
+                }
+                if item.queue_probe_config is .Some(source) {
+                    if (try spaceman.config.Config.parse(source)) is .Ok(parsed) {
+                        let output = ProbeOutput {
+                            probe: .Some(spaceman.runtime.HostProbe {
+                                launch_at_login: .None
+                                login_change_requested: false
+                                config_stamp: .Some(std.time.Timestamp {
+                                    ns: 1_700_000_000_000_000_000i64 + probe_seq * 1_000_000_000i64
+                                })
+                                config: .Some(spaceman.runtime.SettingsSnapshot.from_config(parsed))
+                            })
+                            hud_style: .Some(parsed.hud_style())
+                            hud_position: .Some(parsed.hud_position())
+                            handled_login_requests: 0u64
+                        }
+                        match driver.probe_tx.send(move output) {
+                            .Ok(()) | .Err(_) => {}
+                        }
+                    }
+                }
+                if item.queue_restored {
+                    match driver.worker_res_tx.send(.Restored { failed: 0u64, inaccessible: 0u64 }) {
+                        .Ok(()) | .Err(_) => {}
+                    }
+                    driver.worker_ready.with { cell => cell.store(true, .Release) }
+                }
+                item.fail_pump
+            }
+            .None => {
+                // Past the scripted steps, advance by one tick so an in-flight quit finishes fast.
+                let delta = if capped {
+                    60_000u64 * LIFECYCLE_TEST_NS_PER_MS
+                } else {
+                    spaceman.runtime.TICK_INTERVAL_MS * LIFECYCLE_TEST_NS_PER_MS
+                }
+                driver.now_ns.with { cell =>
+                    let cur = cell.load(.Acquire)
+                    cell.store(cur + delta, .Release)
+                }
+                false
+            }
+        }
+
+        lifecycle_drain_worker_commands(driver, auto_restore)
+        if capped {
+            match driver.worker_res_tx.send(.Restored { failed: 0u64, inaccessible: 0u64 }) {
+                .Ok(()) | .Err(_) => {}
+            }
+            driver.worker_ready.with { cell => cell.store(true, .Release) }
+        }
+        if fail_pump {
+            fail spaceman.macos.Error.unsupported()
+        }
+    }
+    ..
+}
+
+priv struct LifecycleScenario {
+    priv trusted: bool = true
+    priv paused_after_skip: bool = false
+    priv initial_step: Option<spaceman.OnboardingStep> = .None
+    priv initial_target: Option<spaceman.DeepLink.Target> = .None
+    priv initial_toasts: Vec<str> = []
+    priv spy: LifecycleSpyState = LifecycleSpyState {}
+}
+
+priv struct LifecycleReport {
+    priv outcome: spaceman.runtime.TickOutcome
+    priv spy: LifecycleSpyState
+    priv stop_signal_queued: bool
+    priv update_status: spaceman.runtime.UiUpdateStatus
+    priv update_rejection: Option<str>
+    priv update_switch_sha256: Option<str>
+    priv paused_after_skip_marker: bool
+    priv log_text: str
+}
+
+priv fn run_lifecycle_pump_inner(
+    move loop_init: LoopHostInit,
+    move spy_tap: std.sync.Shared<std.sync.Mutex<LifecycleSpyState>>,
+    move launch: MainLoopLaunch,
+    paths: AgentPaths,
+    handles: MainLoopHandles,
+) -> spaceman.runtime.TickOutcome needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    spaceman.InputPort,
+    Updater,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    provide { LoopHost.Live(move loop_init) } {
+        provide { LoopHost.LifecycleTap(move spy_tap) } {
+            pump_main_loop(move launch, paths, handles)
+        }
+    }
+}
+
+priv fn run_lifecycle_scenario(
+    prefix: str,
+    move scenario: LifecycleScenario,
+) -> LifecycleReport needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+} fails { std.sys.IoError, spaceman.control.Error } {
+    let tmp = open_host_test_socket_dir(prefix)?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let paths = backend_test_paths(tmp.path())
+    let sock = std.path.join(tmp.path(), spaceman.control.SOCKET_FILE)
+    let server = spaceman.control.Server.listen_at(sock)?
+    let waker = match try server.waker() {
+        .Ok(handle) => handle
+        .Err(error) => {
+            spaceman.control.Server.shutdown(move server)
+            fail error
+        }
+    }
+    defer spaceman.control.Server.shutdown(move server)
+
+    let LifecycleScenario {
+        trusted,
+        paused_after_skip,
+        initial_step,
+        initial_target,
+        initial_toasts,
+        spy: initial_spy,
+    } = move scenario
+    initial_spy.trusted = trusted
+
+    let start_ns = 1_000_000_000u64
+    let now_ns = std.sync.Shared.new_atomic<u64>(start_ns)
+    let start_instant = std.time.Instant { ns: start_ns }
+    let main_state = std.sync.Shared.new_mutex<MainHostState>(
+        backend_test_host_state(start_instant),
+    )
+    let spy = std.sync.Shared.new_mutex<LifecycleSpyState>(move initial_spy)
+    let base_host = std.sync.Shared.new_mutex<HostTestSpyState>(host_test_spy_state_new())
+    let base_platform = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+        host_platform_spy_state_new(),
+    )
+
+    let worker_cmd_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerCommand>()
+    let worker_cmd_tx = worker_cmd_rx.sink()
+    let worker_res_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerResult>()
+    let worker_res_tx = worker_res_rx.sink()
+    let control_req_rx = std.sync.Channel.unbounded<spaceman.runtime.ControlRequest>()
+    let control_reply_rx = std.sync.Channel.unbounded<ControlReply>()
+    defer std.sync.Channel.release(move control_reply_rx)
+    let probe_req_rx = std.sync.Channel.unbounded<spaceman.runtime.LoginRequest>()
+    defer std.sync.Channel.release(move probe_req_rx)
+    let has_subscribers = std.sync.Shared.new_atomic<bool>(false)
+
+    let toast_rx = std.sync.Channel.unbounded<spaceman.runtime.UiHudEvent.Toast>()
+    let toast_tx = toast_rx.sink()
+    for message in move initial_toasts {
+        match toast_tx.send(spaceman.runtime.UiHudEvent.Toast.paused(message)) {
+            .Ok(()) | .Err(_) => {}
+        }
+    }
+    let probe_rx = std.sync.Channel.unbounded<ProbeOutput>()
+    let probe_tx = probe_rx.sink()
+    let worker_ready = std.sync.Shared.new_atomic<bool>(false)
+    let control_ready = std.sync.Shared.new_atomic<bool>(false)
+
+    let loop_init = LoopHostInit {
+        paths: paths.clone()
+        state: main_state.share()
+        worker_tx: move worker_cmd_tx
+        worker_rx: move worker_res_rx
+        control_rx: move control_req_rx
+        control_reply_tx: control_reply_rx.sink()
+        control_waker: move waker
+        control_has_subscribers: move has_subscribers
+        probe_req_tx: probe_req_rx.sink()
+    }
+    let driver = LifecyclePumpDriver {
+        spy: spy.share()
+        now_ns: now_ns.share()
+        main_state: main_state.share()
+        worker_cmd_rx: move worker_cmd_rx
+        worker_res_tx: move worker_res_tx
+        toast_tx: move toast_tx
+        probe_tx: move probe_tx
+        worker_ready: worker_ready.share()
+    }
+    let handles = MainLoopHandles {
+        main_state: main_state.share()
+        toast_rx: move toast_rx
+        probe_rx: move probe_rx
+        worker_ready: worker_ready.share()
+        control_ready: move control_ready
+    }
+    let launch = MainLoopLaunch {
+        init: spaceman.runtime.AppLoopInit {
+            scope: .Both
+            hotkey_workspaces: [spaceman.WorkspaceId.one()]
+            settings: spaceman.runtime.SettingsSnapshot.from_config(
+                spaceman.config.Config.default(),
+            )
+            config_stamp: .None
+            trusted
+            setup_tour_open: initial_step.is_some()
+            paused_after_skip
+            paused_after_update: false
+            launch_status: .Ok(.Disabled)
+            build_version: VERSION
+        }
+        initial_target: move initial_target
+        initial_step
+    }
+
+    let spy_platform = spy.share()
+    let spy_updater = spy.share()
+    let spy_input = spy.share()
+    let spy_tap = spy.share()
+    let outcome = provide {
+        Clock.LifecycleManual(move now_ns),
+        Host.TestSpy(move base_host),
+        Platform.HostTestSpy(move base_platform),
+    } {
+        provide {
+            Host.LifecycleSpy(move driver),
+            Platform.LifecycleSpy(move spy_platform),
+            Updater.LifecycleSpy(move spy_updater, move worker_ready),
+            InputPort.LifecycleSpy(move spy_input),
+        } {
+            run_lifecycle_pump_inner(move loop_init, move spy_tap, move launch, paths, handles)
+        }
+    }
+
+    let MainLoopHandles {
+        main_state: handles_state,
+        toast_rx: handles_toasts,
+        probe_rx: handles_probes,
+        worker_ready: handles_worker_ready,
+        control_ready: handles_control_ready,
+    } = move handles
+    std.sync.Shared.release_atomic(move handles_control_ready)
+    std.sync.Shared.release_atomic(move handles_worker_ready)
+    std.sync.Channel.release(move handles_probes)
+    std.sync.Channel.release(move handles_toasts)
+    std.sync.Shared.release_mutex(move handles_state)
+
+    let (stop_signal_queued, update_status, update_rejection, update_switch_sha256) =
+        main_state.with_mutex { s =>
+            let published_update = match s.settings.last_snapshot {
+                .Some(snapshot) => snapshot.update.clone()
+                .None => s.update_status.clone()
+            }
+            (
+                s.stop_signal_queued,
+                published_update,
+                s.settings.update_rejection.clone(),
+                s.settings.update_switch_sha256.clone(),
+            )
+        }
+    std.sync.Shared.release_mutex(move main_state)
+    let final_spy = spy.with_mutex { s => s.clone() }
+    std.sync.Shared.release_mutex(move spy)
+    let paused_after_skip_marker = spaceman.store.is_paused_after_skip_at(paths.support_dir)
+    let log_text = test_read_text(paths.agent_log) ?? ""
+
+    LifecycleReport {
+        outcome
+        spy: move final_spy
+        stop_signal_queued
+        update_status
+        update_rejection
+        update_switch_sha256
+        paused_after_skip_marker
+        log_text
+    }
+}
+
+priv fn lifecycle_has_status_containing(lines: [str], needle: str) -> bool {
+    for line in lines {
+        if line.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lifecycle_trace_index(trace: [str], needle: str) -> Option<u64> {
+    for i in 0..trace.len() {
+        if trace[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "pump_main_loop_startup_untrusted_setup_failure_and_deep_link" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+    } {
+        // 1. Untrusted without a setup step sets the permission-paused status and opens Settings.
+        let untrusted_ok = run_lifecycle_scenario("sm-lc-untrust", LifecycleScenario {
+            trusted: false
+            spy: LifecycleSpyState {
+                pump_steps: [LifecyclePumpStep { set_stop_requested: .Some(true) }]
+            }
+        })?
+        assert !untrusted_ok.spy.hit_safety_cap
+        assert untrusted_ok.outcome is .Quit
+        assert untrusted_ok.spy.settings_opens.len() == 1u64
+        assert lifecycle_has_status_containing(
+            untrusted_ok.spy.status_lines.view_of(),
+            "Accessibility",
+        )
+
+        // 2. Untrusted when opening Settings fails surfaces the error in the status line.
+        let untrusted_fail = run_lifecycle_scenario("sm-lc-untrust-err", LifecycleScenario {
+            trusted: false
+            spy: LifecycleSpyState {
+                fail_settings: true
+                pump_steps: [LifecyclePumpStep { set_stop_requested: .Some(true) }]
+            }
+        })?
+        assert !untrusted_fail.spy.hit_safety_cap
+        assert untrusted_fail.outcome is .Quit
+        assert lifecycle_has_status_containing(
+            untrusted_fail.spy.status_lines.view_of(),
+            "Could not open Settings:",
+        )
+
+        // 3. Setup-tour open failure surfaces the error and queues `.SkipSetup`.
+        let setup_fail = run_lifecycle_scenario("sm-lc-setup-err", LifecycleScenario {
+            trusted: true
+            initial_step: .Some(.Welcome)
+            spy: LifecycleSpyState {
+                fail_onboarding: true
+                pump_steps: [LifecyclePumpStep { set_stop_requested: .Some(true) }]
+            }
+        })?
+        assert !setup_fail.spy.hit_safety_cap
+        assert setup_fail.outcome is .Quit
+        assert setup_fail.spy.onboarding_opens == 1u64
+        assert lifecycle_has_status_containing(
+            setup_fail.spy.status_lines.view_of(),
+            "Could not open Setup:",
+        )
+        assert setup_fail.paused_after_skip_marker
+
+        // 4. Initial deep-link target opens Settings on the requested pane.
+        let deep_link = run_lifecycle_scenario("sm-lc-link", LifecycleScenario {
+            trusted: true
+            paused_after_skip: true
+            initial_target: .Some(spaceman.DeepLink.Target { pane: .Some(.Shortcuts) })
+            spy: LifecycleSpyState {
+                pump_steps: [LifecyclePumpStep { set_stop_requested: .Some(true) }]
+            }
+        })?
+        assert !deep_link.spy.hit_safety_cap
+        assert deep_link.outcome is .Quit
+        assert deep_link.spy.settings_opens == [.Some(.Shortcuts)]
+    }
+}
+
+test "pump_main_loop_dedupes_poll_and_pump_errors_drains_toasts_and_queues_stop_once" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+    } {
+        let report = run_lifecycle_scenario("sm-lc-errs", LifecycleScenario {
+            trusted: true
+            paused_after_skip: true
+            initial_toasts: ["2 windows kept their tiled size"]
+            spy: LifecycleSpyState {
+                polls: [.Fail, .Fail, .Empty, .Fail]
+                auto_restore: .Hold
+                pump_steps: [
+                    LifecyclePumpStep { advance_ms: 25u64, fail_pump: true },
+                    LifecyclePumpStep { advance_ms: 25u64, fail_pump: true },
+                    LifecyclePumpStep { advance_ms: 25u64, fail_pump: false },
+                    LifecyclePumpStep {
+                        advance_ms: 25u64
+                        fail_pump: true
+                        set_stop_requested: .Some(true)
+                    },
+                    // Keep `stop_requested` true while `.RestoreAll` is still in flight.
+                    LifecyclePumpStep { advance_ms: 25u64 },
+                    LifecyclePumpStep { advance_ms: 25u64, queue_restored: true },
+                ]
+            }
+        })?
+        assert !report.spy.hit_safety_cap
+        assert report.outcome is .Quit
+        assert count_lines_containing(report.log_text, "event poll unavailable:") == 2u64
+        assert count_lines_containing(report.log_text, "host event pump") == 2u64
+        assert report.spy.toasts_shown == [
+            spaceman.runtime.UiHudEvent.Toast.paused("2 windows kept their tiled size"),
+        ]
+        assert report.stop_signal_queued
+        assert report.spy.quit_actions_received == 1u64
+        assert report.spy.restore_sent_count == 1u64
+    }
+}
+
+test "pump_main_loop_holds_hotkeys_before_fast_actions_and_releases_after_probe_tick" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+    } {
+        let updated_config = "version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n"
+        let report = run_lifecycle_scenario("sm-lc-hold", LifecycleScenario {
+            trusted: true
+            paused_after_skip: false
+            spy: LifecycleSpyState {
+                pump_steps: [
+                    // After initial tick registers default `alt` hotkeys, engage recording hold
+                    // alongside a fast action in the same iteration.
+                    LifecyclePumpStep {
+                        advance_ms: 25u64
+                        set_recording: .Some(true)
+                        queue_open_settings_action: true
+                    },
+                    // Release recording hold in the same iteration a new shortcut config probe
+                    // arrives; `AppLoop.tick()` must consume the probe before release so the new
+                    // table installs in a single registration (no stale `alt` re-register).
+                    LifecyclePumpStep {
+                        advance_ms: 5u64
+                        set_recording: .Some(false)
+                        queue_probe_config: .Some(updated_config)
+                    },
+                    LifecyclePumpStep {
+                        advance_ms: 25u64
+                        set_stop_requested: .Some(true)
+                    },
+                ]
+            }
+        })?
+        assert !report.spy.hit_safety_cap
+        assert report.outcome is .Quit
+        let .Some(unreg_at) = lifecycle_trace_index(report.spy.trace.view_of(), "unregister") else {
+            assert false
+            return
+        }
+        let .Some(open_at) = lifecycle_trace_index(report.spy.trace.view_of(), "open_settings") else {
+            assert false
+            return
+        }
+        assert unreg_at < open_at
+        assert report.spy.registrations == 2u64
+        assert report.spy.planned_modifiers.len() == 2u64
+        assert report.spy.planned_modifiers[0] == spaceman.Modifiers { option: true }
+        assert report.spy.planned_modifiers[1] == spaceman.Modifiers {
+            control: true
+            option: true
+        }
+    }
+}
+
+test "pump_main_loop_updater_step_syncs_rejection_and_forces_tick" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+    } {
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let switch_status: spaceman.runtime.UiUpdateStatus = .Switch {
+            channel: "stable"
+            version: "0.3.11"
+        }
+        let report = run_lifecycle_scenario("sm-lc-upd", LifecycleScenario {
+            trusted: true
+            paused_after_skip: true
+            spy: LifecycleSpyState {
+                pump_steps: [
+                    // Only 5 ms elapsed (< 25 ms tick interval), no updater change -> 20 ms left.
+                    LifecyclePumpStep { advance_ms: 5u64 },
+                    // Another 5 ms elapsed, updater reports a change -> forces an immediate tick
+                    // (resetting the next pump timeout back to 25 ms) and syncs rejection/sha.
+                    LifecyclePumpStep {
+                        advance_ms: 5u64
+                        set_updater_changed: true
+                        set_updater_status: .Some(switch_status.clone())
+                        set_updater_detail: .Some("switch requires confirmation")
+                        set_updater_switch_sha: .Some(sha.clone())
+                    },
+                    LifecyclePumpStep { set_stop_requested: .Some(true) },
+                ]
+            }
+        })?
+        assert !report.spy.hit_safety_cap
+        assert report.outcome is .Quit
+        assert report.spy.pumps.len() >= 3u64
+        assert report.spy.pumps[0].0 == 25u32
+        assert report.spy.pumps[1].0 == 20u32
+        assert report.spy.pumps[2].0 == 25u32
+        assert report.update_rejection == .Some("switch requires confirmation")
+        assert report.update_switch_sha256 == .Some(sha)
+        assert report.update_status == switch_status
+    }
+}
+
+test "pump_main_loop_paces_display_sleep_wake_grace_ui_cap_and_pending_wake" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+    } {
+        let report = run_lifecycle_scenario("sm-lc-sleep", LifecycleScenario {
+            trusted: true
+            paused_after_skip: true
+            spy: LifecycleSpyState {
+                pump_steps: [
+                    // Pump 0 (t=0): startup `.RestoreAll` is in flight (`can_pace_for_sleep` is
+                    // false); `pump` completes `.Restored` so Pump 1 is the first idle pump.
+                    LifecyclePumpStep { advance_ms: 25u64 },
+                    // Pump 1 (t=25): idle, awake probe #1 (false) -> 25 ms.
+                    // Step 1 -> Pump 2 (t=525): < 1_000 ms probe interval, so flipping
+                    // `displays_asleep = true` is not probed yet -> still 25 ms.
+                    LifecyclePumpStep {
+                        advance_ms: 500u64
+                        set_displays_asleep: .Some(true)
+                    },
+                    // Step 2 -> Pump 3 (t=1025): 1_000 ms elapsed -> probes asleep -> (250, 100).
+                    LifecyclePumpStep { advance_ms: 500u64 },
+                    // Step 3 -> Pump 4 (t=1275): host event arrives with displays awake -> drops
+                    // sleep pacing and starts a 1_000 ms grace interval at normal 25 ms cadence
+                    // (no second probe at the bottom of the iteration).
+                    LifecyclePumpStep {
+                        advance_ms: 250u64
+                        set_displays_asleep: .Some(false)
+                        next_poll: .Some(.Sticky {
+                            flags: spaceman.macos.StickyFlags { frontmost_changed: true }
+                        })
+                    },
+                    // Step 4 -> Pump 5 (t=1775): still inside the 1_000 ms wake grace, so even with
+                    // `displays_asleep = true` it does not re-probe -> 25 ms. Also trigger a HUD
+                    // toast whose hold expires at t = 1775 + HUD_TOAST_HOLD_MS.
+                    LifecyclePumpStep {
+                        advance_ms: 500u64
+                        set_displays_asleep: .Some(true)
+                        queue_toast: .Some("Paused")
+                    },
+                    // Step 5 -> Pump 6 (t=4175): grace expired, probes displays asleep, and toast
+                    // has 100 ms remaining (< 250 ms sleep tick) -> capped to (100, 0).
+                    LifecyclePumpStep {
+                        advance_ms: spaceman.macos.HUD_TOAST_HOLD_MS - 100u64
+                    },
+                    // Step 6 -> Pump 7 (t=4175): `worker_ready` set mid-iteration (before pump)
+                    // forces an immediate (0, 0) pump.
+                    LifecyclePumpStep {
+                        set_worker_ready_in_updater: true
+                    },
+                    LifecyclePumpStep { set_stop_requested: .Some(true) },
+                ]
+            }
+        })?
+        assert !report.spy.hit_safety_cap
+        assert report.outcome is .Quit
+        assert report.spy.pumps.len() >= 8u64
+        assert report.spy.pumps[0].0 == 25u32
+        assert report.spy.pumps[1].0 == 25u32
+        assert report.spy.pumps[2].0 == 25u32
+        assert report.spy.pumps[3] == (250u32, 100u32)
+        assert report.spy.pumps[4].0 == 25u32
+        assert report.spy.pumps[5].0 == 25u32
+        assert report.spy.pumps[6] == (100u32, 0u32)
+        assert report.spy.pumps[7] == (0u32, 0u32)
+        // Verify `displays_asleep` was not re-probed inside the 1 s awake or wake-grace windows.
+        let calls = report.spy.displays_asleep_calls_at_pump
+        assert calls[0] == 0u64
+        assert calls[1] == 1u64
+        assert calls[2] == 1u64
+        assert calls[3] == 2u64
+        assert calls[4] == 3u64
+        assert calls[5] == 3u64
+        assert calls[6] == 4u64
+    }
+}

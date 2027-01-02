@@ -2,7 +2,8 @@
 ///
 /// Cooperative cancellation is cleared by `WorkerDispatch` on the main thread strictly before
 /// `LoopHost.send_worker` (for non-`.Stop` commands) so a preemption or pause raised in flight is
-/// never wiped out here. Reloads `config.toml` when its mtime changes, logs commands taking
+/// never wiped out here. Reloads `config.toml` when its file stamp changes (leaving the stamp
+/// unchanged on transient read errors so later commands retry), logs commands taking
 /// `>= 2_000 ms`, forwards `undo_kept` toasts, and wakes the main AppKit loop after each result.
 /// `WorkspaceRuntime.execute(.Stop)` already journals `Stop` and flushes state, so this loop never
 /// double-journals `Stop`.
@@ -93,6 +94,52 @@ priv fn forward_undo_kept_toast(
     }
 }
 
+priv struct WorkerConfigCursor {
+    priv last_mtime: Option<std.time.Timestamp>
+    priv last_file_stamp: Option<SettingsFileStamp>
+    priv read_failure_logged: bool = false
+}
+
+/// Commits a completed worker `config.toml` read. Transient `Error.Kind.Read` failures leave the
+/// cursor stamp unchanged and log once per streak so a later command retries once readability
+/// recovers, even when `(file_id, modified, size)` is unchanged.
+priv fn commit_worker_config_read(
+    mut cursor: WorkerConfigCursor,
+    next_file_stamp: Option<SettingsFileStamp>,
+    move read_outcome: std.Result<spaceman.config.Config, spaceman.store.Error>,
+    log_path: str,
+) -> Option<spaceman.config.Config> needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let next_mtime = file_stamp_modified(next_file_stamp)
+    match move read_outcome {
+        .Ok(loaded) => {
+            cursor.last_file_stamp = next_file_stamp
+            cursor.last_mtime = next_mtime
+            cursor.read_failure_logged = false
+            .Some(move loaded)
+        }
+        .Err(error) => {
+            if error.kind is .Read {
+                if !cursor.read_failure_logged {
+                    cursor.read_failure_logged = true
+                    append_agent_log_line(
+                        log_path,
+                        "kept the previous config: ${error.to_str()}",
+                    )
+                }
+            } else {
+                cursor.last_file_stamp = next_file_stamp
+                cursor.last_mtime = next_mtime
+                cursor.read_failure_logged = false
+                append_agent_log_line(
+                    log_path,
+                    "kept the previous config: ${error.to_str()}",
+                )
+            }
+            .None
+        }
+    }
+}
+
 priv fn run_worker_loop(
     move init: WorkerInit,
     commands: std.sync.Channel<spaceman.runtime.WorkerCommand>,
@@ -121,8 +168,10 @@ priv fn run_worker_loop(
 
     let config_path = paths.config.clone()
     let log_path = paths.agent_log.clone()
-    let config_stamp = initial_stamp
-    let config_file_stamp = initial_file_stamp
+    let config_cursor = WorkerConfigCursor {
+        last_mtime: initial_stamp
+        last_file_stamp: initial_file_stamp
+    }
     let restore_on_start = workspace_state.is_none()
 
     let runtime = spaceman.runtime.WorkspaceRuntime.new(
@@ -165,21 +214,24 @@ priv fn run_worker_loop(
             if !(stamp_read is .Unreadable) {
                 let next_file_stamp = file_stamp_option(stamp_read)
                 let next_mtime = file_stamp_modified(next_file_stamp)
-                if next_file_stamp != config_file_stamp || next_mtime != config_stamp {
-                    config_file_stamp = next_file_stamp
-                    config_stamp = next_mtime
-                    match try load_config_or_default_at(config_path) {
-                        .Ok(loaded) => {
-                            runtime.replace_config(move loaded)
-                            append_agent_log_line(log_path, "reloaded config")
-                        }
-                        .Err(error) => {
-                            append_agent_log_line(
-                                log_path,
-                                "kept the previous config: ${error.to_str()}",
-                            )
-                        }
+                if next_file_stamp != config_cursor.last_file_stamp
+                    || next_mtime != config_cursor.last_mtime
+                {
+                    let read_outcome = try load_config_or_default_at(config_path)
+                    let reloaded = commit_worker_config_read(
+                        mut config_cursor,
+                        next_file_stamp,
+                        move read_outcome,
+                        log_path,
+                    )
+                    if move reloaded is .Some(loaded) {
+                        runtime.replace_config(move loaded)
+                        append_agent_log_line(log_path, "reloaded config")
                     }
+                } else {
+                    // File is back at the committed stamp (for example deleted after an unreadable
+                    // creation while `last_file_stamp` was `.None`), so reset the failure streak.
+                    config_cursor.read_failure_logged = false
                 }
             }
         }

@@ -411,6 +411,64 @@ test "non-Darwin Host.Live and Platform.Live link cleanly and return Unsupported
     }
 }
 
+@derive(Copy, Eq)
+priv enum StampedInfoMode {
+    Ok
+    FailChannel
+    FailVersion
+}
+
+priv layer Host.StampedBundleFixture(
+    channel: Option<str>,
+    version: Option<str>,
+    mode: StampedInfoMode,
+): Host needs { Host } {
+    fn bundle_info_string(key: str) -> Option<str> fails { Error } {
+        if key == "SpacemanReleaseChannel" {
+            if mode is .FailChannel {
+                fail Error.unsupported()
+            }
+            channel.clone()
+        } else if key == "CFBundleShortVersionString" {
+            if mode is .FailVersion {
+                fail Error.unsupported()
+            }
+            version.clone()
+        } else {
+            .None
+        }
+    }
+    ..
+}
+
+test "stamped_bundle_version and stamped_beta_bundle_version filter release channel" {
+    provide { MainNative, WorkerNative, Host.Live } {
+        provide { Host.StampedBundleFixture(.Some("beta"), .Some("0.4.0-beta.7"), .Ok) } {
+            assert stamped_bundle_version() == .Some("0.4.0-beta.7")
+            assert stamped_beta_bundle_version() == .Some("0.4.0-beta.7")
+        }
+        for other in ["stable", "dev"] {
+            provide { Host.StampedBundleFixture(.Some(other.clone()), .Some("0.4.0"), .Ok) } {
+                assert stamped_bundle_version() == .Some("0.4.0")
+                assert stamped_beta_bundle_version().is_none()
+            }
+        }
+        for (channel, version, mode) in [
+            (Option<str>.None, Option<str>.Some("0.4.0-beta.7"), StampedInfoMode.Ok),
+            (Option<str>.Some("nightly"), Option<str>.Some("0.4.0-beta.7"), StampedInfoMode.Ok),
+            (Option<str>.Some("beta"), Option<str>.Some(""), StampedInfoMode.Ok),
+            (Option<str>.Some("beta"), Option<str>.None, StampedInfoMode.Ok),
+            (Option<str>.Some("beta"), Option<str>.Some("0.4.0-beta.7"), StampedInfoMode.FailChannel),
+            (Option<str>.Some("beta"), Option<str>.Some("0.4.0-beta.7"), StampedInfoMode.FailVersion),
+        ] {
+            provide { Host.StampedBundleFixture(channel.clone(), version.clone(), mode) } {
+                assert stamped_bundle_version().is_none()
+                assert stamped_beta_bundle_version().is_none()
+            }
+        }
+    }
+}
+
 test "StatusItem row key equivalents gate numbers on section binding and keep named" {
     let one = spaceman.WorkspaceId.one()
     assert StatusItem.key_equivalent(one) == "1"
